@@ -74,15 +74,19 @@ step limit.
 1. Roots: the global object, every value on the interpreter stack, every live
    environment, pending timers and promise reactions, and host handles that
    Sangre keeps (for example wrapper objects for DOM nodes, and event
-   listener functions).
+   listener functions). A DOM wrapper stays rooted while its node is
+   attached to the document or has listeners, so script can find it again
+   through the DOM; Sangre tells the engine when a node is destroyed, and the
+   engine then drops that root.
 2. Mark: walk from the roots, following object properties, prototypes,
    array elements, closure environments and parent environments. Each arena
    entry gets a mark bit.
 3. Sweep: unmarked entries become free slots on a free list and their handles
    are reused. Handles are plain indices, so reuse does not move anything.
 
-Because the host can hold handles, the host interface (section 4) includes
-explicit root/unroot calls so Sangre can keep a JS value alive across calls.
+Callbacks the host holds for later (timer callbacks, event listeners, fetch
+completions) are kept alive by the engine as roots until the host reports
+they are no longer needed, so Sangre never has to manage JS roots itself.
 
 Tuning (when to collect, generational collection, incremental marking) is
 Stage 2 work and will be measured, not assumed.
@@ -117,122 +121,43 @@ only replaces the evaluator.
 
 **Draft, pending agreement with the Sangre browser lead.**
 
-### What Sangre has today
+The Sangre lead is writing the shared interface as
+`docs/dom-binding-interface.md` in the sangre repo. That file did not exist
+yet when this was written; once it does, this section will be aligned with it
+and will point to it. Until then, this section follows the engine constraints
+agreed so far.
 
-- The DOM is `sangre.html.Doc { nodes: Vec<Node> }`, an arena. Each
-  `Node` has `kind` (Root, Element, Text), `tag`, `text`, `attrs`,
-  `parent` and `children: Vec<u64>`. Node ids are `u64` indices, and 0 is
-  the root.
-- `Doc` offers `attr`, `attr_or`, `has_attr`, `set_attr`, `find_all`,
-  `first`, `text_of`, `title` and `ancestor`.
-- A loaded page is `sangre.doc.Document { url, base, status, html, dom, title, css }`.
-- Layout produces `sangre.layout.Page`, whose items carry the DOM node they
-  belong to; `Page.hit(x, y)` returns the node under a point.
-- `sangre.app.App` owns tabs and handles clicks and keys; `sangre.net.fetch`
-  does HTTP with `Limits`.
-- Sangre runs no JavaScript today, and `<script>` contents are kept as raw
-  text by the HTML parser but never executed.
+Sangre's DOM today is `sangre.html.Doc { nodes: Vec<Node> }`, an arena whose
+nodes are addressed by `u64` index (0 is the root). Layout items carry their
+DOM node, and `Page.hit(x, y)` maps a point to a node. Sangre runs no
+JavaScript yet.
 
-So the DOM is already addressed by stable integer ids, which fits the
-engine's handle style.
+Agreed constraints and how the engine meets them:
 
-### Principles
+1. **Sangre owns nodes.** The engine never stores or copies the tree. It sees
+   each node as an opaque, stable `NodeId` that carries a generation counter,
+   so an id for a destroyed node cannot silently name a reused slot.
+2. **One wrapper per NodeId per realm.** The engine keeps a map from
+   `NodeId` to its JS wrapper object, so two accesses to the same node give
+   the same object (`a === b`).
+3. **GC and wrappers.** The engine's tracing GC keeps a wrapper rooted while
+   its node is attached or has listeners. Sangre tells the engine when a node
+   is destroyed; the engine drops the root and marks the wrapper's id stale,
+   so later use fails cleanly.
+4. **Synchronous host calls** for tree, attribute and style reads, and for
+   mutation. Mutations mark layout dirty.
+5. **Asynchronous completion by queued tasks.** `fetch` and timers do not
+   block or call back directly: Sangre finishes the work and queues a task,
+   and the engine runs it later through `run_task`.
+6. **Engine API: one realm per page**, with `eval`, `run_microtasks`,
+   `run_task`, `dispatch_event(NodeId, event)`, and memory limits. Sangre
+   drives the loop: run script, drain microtasks, run queued tasks, dispatch
+   input events.
+7. **Lazy layout with dirty marking.** Script reads that need geometry make
+   Sangre lay out if the tree is dirty; otherwise layout waits until the next
+   paint.
 
-1. **Sangre owns the DOM.** The engine never copies or owns the tree. A DOM
-   node appears in JavaScript as a host object that stores the node id.
-2. **Only ids and plain data cross the boundary.** No Blood references into
-   either side's storage.
-3. **Sangre drives the event loop.** The engine never blocks and never owns
-   timers or the network; it asks the host, and the host calls back later.
-4. **The engine is a library.** Sangre depends on sangre-js; sangre-js does
-   not depend on Sangre, so it can be tested on its own with a fake host.
-
-### Engine side: host objects and callbacks
-
-The engine defines a Blood `service` that describes what it needs from a
-host. Sangre provides a `layer` for it that forwards to its `Doc`. Tests use
-a small in-memory fake layer.
-
-```blood
-// Names are proposals.
-pub service sangre_js.Host {
-    // DOM reads
-    fn document_root() -> u64
-    fn node_kind(id: u64) -> HostNodeKind          // element, text, document
-    fn tag_name(id: u64) -> str
-    fn parent(id: u64) -> Option<u64>
-    fn children(id: u64) -> Vec<u64>
-    fn attribute(id: u64, name: str) -> Option<str>
-    fn attributes(id: u64) -> Vec<(str, str)>
-    fn text(id: u64) -> str
-
-    // DOM writes (Sangre marks the page dirty)
-    fn set_attribute(mut id: u64, name: str, value: str)
-    fn remove_attribute(mut id: u64, name: str)
-    fn set_text(mut id: u64, text: str)
-    fn create_element(mut tag: str) -> u64
-    fn create_text(mut text: str) -> u64
-    fn append_child(mut parent: u64, child: u64)
-    fn remove_child(mut parent: u64, child: u64)
-
-    // Scheduling and network: the host owns them
-    fn set_timer(mut callback: CallbackId, delay_ms: u64, repeat: bool) -> u64
-    fn clear_timer(mut timer: u64)
-    fn fetch(mut request: HostRequest) -> u64       // returns a request id
-    fn console_message(level: str, text: str)
-}
-```
-
-- **Host objects.** When script touches `document` or an element, the engine
-  creates (or reuses) a JS object whose internal slot holds the node id and a
-  host-object tag. Property access on it (`el.textContent`,
-  `el.getAttribute`, `el.appendChild`, ...) is dispatched by the engine to
-  the matching `Host` operation. One wrapper per node id is kept in a map so
-  `a === b` holds when both refer to the same node.
-- **Callbacks.** A JS function kept for later (an event listener, a timer
-  callback, a fetch completion) is stored in the engine and handed to the
-  host as a `CallbackId` (a `u32`). The host only stores and returns that id;
-  it never inspects the function. Callbacks are GC roots while registered.
-- **Entry points Sangre calls** on a per-page `Realm`:
-  - `Realm.new(host)` and install `document`, `window`, `console`.
-  - `Realm.run_script(source)` for each `<script>` in document order.
-  - `Realm.dispatch_event(node_id, event)` returns whether the default action
-    was prevented and whether the DOM changed.
-  - `Realm.call_callback(id, args)` for timers.
-  - `Realm.settle_fetch(request_id, result)` for finished requests.
-  - `Realm.take_dirty()` tells Sangre whether to restyle and lay out again.
-
-### How Sangre's pieces plug in
-
-- **DOM tree.** Sangre writes a `layer` that maps each `Host` operation to
-  `sangre.html.Doc` (`attr`, `set_attr`, `children`, `parent`, `text_of`,
-  and new node-creation and insertion helpers that Sangre adds). Node ids are
-  passed through unchanged.
-- **Scripts.** After parsing, Sangre collects `<script>` elements in tree
-  order and runs their text with `Realm.run_script`. External scripts are
-  fetched by Sangre with `sangre.net` and then run.
-- **Events.** On a click, Sangre finds the node with `Page.hit(x, y)` and
-  calls `Realm.dispatch_event(node, click)`. The engine walks ancestors by
-  calling `Host.parent` (bubbling), runs listeners, and reports whether the
-  DOM changed. Keyboard and input events work the same way from `App.key`.
-  Inline attributes such as `onclick` are compiled by the engine on first use.
-- **Timers.** `setTimeout`/`setInterval` call `Host.set_timer`. Sangre keeps
-  the timer list with its own clock and, when a timer is due, calls
-  `Realm.call_callback`. In the window this fits the existing event loop; in
-  headless and MCP modes Sangre decides how long to keep running timers.
-- **Fetch.** `fetch()` in Stage 2 (with promises) calls `Host.fetch`, and
-  Sangre performs the request with `sangre.net.fetch` under its `Limits`
-  (timeouts, size cap, http/https only, private-address rules). When it
-  finishes, Sangre calls `Realm.settle_fetch`. Stage 1 can leave `fetch` out.
-- **Rendering.** After any engine call that changed the DOM, Sangre checks
-  `Realm.take_dirty()` and reruns style, layout and paint.
-
-### Open questions for the Sangre browser lead
-
-1. Should DOM mutation helpers (create, insert, remove) live in
-   `sangre.html` or in a new Sangre module?
-2. Should `Host` be a Blood `service`, or a plain struct of node ids plus
-   direct calls, if services turn out to be awkward across package
-   boundaries?
-3. How should headless and MCP modes decide when scripts and timers are done?
-4. Should `innerHTML` parsing reuse `sangre.html.parse`?
+The host side is a Blood `service` defined by the engine, with a `layer`
+written by Sangre over its `Doc`, and a fake layer for engine tests. Only
+ids and plain data cross the boundary. Exact operation names and signatures
+will follow the shared interface document.
