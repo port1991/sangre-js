@@ -1,0 +1,87 @@
+namespace sangre_js
+
+/// Renders tokens as "kind:text" items separated by spaces, for compact assertions.
+priv fn lex_show(src: str) -> str fails { SyntaxError } {
+    let toks = tokenize(src)?
+    let out = ""
+    for t in toks {
+        if !out.is_empty() { out.push(" ") }
+        match t.kind {
+            .Eof => out.push("eof"),
+            .Ident => { out.push("id:"); out.push(t.text) },
+            .Keyword => { out.push("kw:"); out.push(t.text) },
+            .Number => { out.push("num:"); out.push(t.text) },
+            .Str => { out.push("str:"); out.push(t.value) },
+            .TemplateNoSub => { out.push("tpl:"); out.push(t.cooked ?? "<bad>") },
+            .TemplateHead => { out.push("head:"); out.push(t.cooked ?? "<bad>") },
+            .TemplateMiddle => { out.push("mid:"); out.push(t.cooked ?? "<bad>") },
+            .TemplateTail => { out.push("tail:"); out.push(t.cooked ?? "<bad>") },
+            .Punct => out.push(t.text),
+        }
+    }
+    out
+}
+
+priv fn lex_error(src: str) -> str {
+    try { let _ = tokenize(src)?; "no error" } catch { e => e.format() }
+}
+
+test "lexer identifiers and keywords" {
+    assert lex_show("abc _x $$y if let of")? == "id:abc id:_x id:$$y kw:if id:let id:of eof"
+    assert lex_show("caf\u{e9} \\u0069f \\u0041")? == "id:caf\u{e9} id:if id:A eof"
+}
+
+test "lexer numbers" {
+    assert lex_show("0 42 3.25 .5 1. 1e3 2.5E-2 0xFF 0b101 0o17 1_000 1_0.5_5")? == "num:0 num:42 num:3.25 num:.5 num:1. num:1e3 num:2.5E-2 num:0xFF num:0b101 num:0o17 num:1_000 num:1_0.5_5 eof"
+    assert lex_show("010 08 1e+21")? == "num:010 num:08 num:1e+21 eof"
+}
+
+test "lexer strings and escapes" {
+    assert lex_show(r#""a\n\t\\\"" 'x\x41\u0042\u{43}'"#)? == r#"str:a
+	\" str:xABC eof"#
+    assert lex_show("'\\101'")? == "str:A eof"
+}
+
+test "lexer templates" {
+    assert lex_show("`ab`")? == "tpl:ab eof"
+    assert lex_show("`a$${x + {b: 1}.b}c$${y}`")? == "head:a id:x + { id:b : num:1 } . id:b mid:c id:y tail: eof"
+    assert lex_show("`o$${`i$${1}`}`")? == "head:o head:i num:1 tail: tail: eof"
+}
+
+test "lexer punctuators and comments" {
+    assert lex_show("a >>>= b // c\n d /* e */ === f")? == "id:a >>>= id:b id:d === id:f eof"
+    assert lex_show("a?.b ?? c")? == "id:a ?. id:b ?? id:c eof"
+}
+
+test "lexer line terminators for ASI" {
+    let toks = tokenize("a\nb\r\nc")?
+    assert !toks[0].newline_before
+    assert toks[1].newline_before
+    assert toks[2].newline_before
+    assert toks[2].line == 3
+    assert toks[2].column == 1
+}
+
+test "lexer errors carry positions" {
+    assert lex_error("a\n  'abc") == "SyntaxError: unterminated string literal at 2:3"
+    assert lex_error("/* x") == "SyntaxError: unterminated block comment at 1:1"
+    assert lex_error(r#"`a\unicode`"#) == "SyntaxError: invalid unicode escape at 1:5"
+    assert lex_error("#!ok\n@") == "SyntaxError: unexpected character '@' at 2:1"
+    assert lex_error("1__0") == "SyntaxError: numeric separator must be between digits at 1:3"
+    assert lex_show("/ab/")? == "/ id:ab / eof"
+}
+
+priv fn num_values(src: str) -> Vec<f64> fails { SyntaxError } {
+    let toks = tokenize(src)?
+    [t.number for t in toks if t.kind == .Number]
+}
+
+test "lexer number values" {
+    let v = num_values("0 42 3.25 .5 1. 1e3 2.5E-2 0xFF 0b101 0o17 1_000 1_0.5_5 010 08 1e+21 0.1")?
+    let want: Vec<f64> = [0.0, 42.0, 3.25, 0.5, 1.0, 1000.0, 0.025, 255.0, 5.0, 15.0, 1000.0, 10.55, 8.0, 8.0, 1e21, 0.1]
+    assert v.len() == want.len()
+    for i in 0..v.len() { assert v[i] == want[i] }
+    let big = num_values("1e400 0xFFFFFFFFFFFFFFFFFF")?
+    assert std.f64.is_infinite(big[0])
+    assert big[1] == 4722366482869645213695.0
+}
