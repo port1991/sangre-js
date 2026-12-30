@@ -6,17 +6,29 @@ A from-scratch JavaScript engine for the [Sangre](https://github.com/port1991/sa
 
 ## Status
 
-Early Stage 1. What exists and is tested today:
+Stage 1 in progress. What exists and is tested today:
 
-- **Lexer** for a core ECMAScript subset: identifiers (including Unicode letters and `\u` escapes), reserved words, numeric literals (decimal, fractions, exponents, hex, binary, octal, legacy octal, numeric separators), string literals with all standard escapes, basic template literals (including nested templates and substitutions), punctuators and operators, line comments, block comments, HTML-like comments and hashbang comments, and line-terminator tracking for automatic semicolon insertion.
-- **Parser** that builds an AST: `var`/`let`/`const`, function declarations and expressions, arrow functions, `return`, `if`/`else`, `for`, `for-in`, `for-of`, `while`, `do-while`, `break`/`continue` (including labels), labeled statements, `throw`, `try`/`catch`/`finally`, blocks, empty statements, and expressions with JavaScript precedence and associativity: assignment and compound assignment, the comma operator, the conditional operator, `??`, `||`, `&&`, bitwise operators, equality, relational operators (`<`, `>`, `<=`, `>=`, `in`, `instanceof`), shifts, `+`, `-`, `*`, `/`, `%`, `**`, unary `+`, `-`, `!`, `~`, `typeof`, `void`, `delete`, prefix and postfix `++`/`--`, member access, calls, and `new`. Also object literals (including methods and spread), array literals (including holes and spread), and template literals. Basic automatic semicolon insertion is implemented, including the restricted `return`, `throw`, `break` and `continue`. Syntax errors report a message with line and column.
+- **Lexer** for a core ECMAScript subset: identifiers (including Unicode letters and `\u` escapes), reserved words, numeric literals (decimal, fractions, exponents, hex, binary, octal, legacy octal, numeric separators), string literals with all standard escapes, basic template literals (including nested templates and substitutions), punctuators and operators, comments, and line-terminator tracking for automatic semicolon insertion.
+- **Parser** that builds an AST: `var`/`let`/`const`, function declarations and expressions, arrow functions, `return`, `if`/`else`, `for`, `for-in`, `for-of`, `while`, `do-while`, `switch`, `break`/`continue` (including labels), labeled statements, `throw`, `try`/`catch`/`finally`, blocks, and expressions with JavaScript precedence and associativity, including assignment, logical and nullish operators, `in`, `instanceof`, `typeof`, `delete`, `new`, member access and calls. Object literals support methods, getters, setters, shorthand and spread; array literals support holes and spread. Syntax errors report a message with line and column.
+- **Tree-walking interpreter**: values with arena-backed objects and prototypes, property attributes, lexical environments for `var`, `let` and `const` (including the temporal dead zone and hoisting), closures, `this`, `new`, `arguments`, getters and setters, all control flow the parser accepts, labeled `break`/`continue`, exceptions, and sloppy-mode rules for `this` and undeclared assignment. Coercion, `==`/`===`, `typeof` and number-to-string follow ECMAScript for the common cases. A call-depth limit turns runaway recursion into a catchable `RangeError`, and a step limit stops runaway loops.
+- **Built-ins**: `Object` (keys, values, entries, assign, create, defineProperty, defineProperties, getOwnPropertyDescriptor, getOwnPropertyDescriptors, freeze, seal, preventExtensions, isFrozen, isSealed, isExtensible, getPrototypeOf, setPrototypeOf, is), `Function` (call, apply, bind), `Array` (push, pop, shift, unshift, slice, splice, indexOf, lastIndexOf, includes, join, map, filter, reduce, reduceRight, forEach, some, every, find, findIndex, sort, concat, reverse, isArray), `String` (the common methods, charCodeAt, charAt, fromCharCode, split, trim), `Number` (isNaN, isFinite, isInteger, parseInt, parseFloat, toFixed, toString with radix, numeric constants), `Math`, `JSON.parse` and `JSON.stringify` (replacer, reviver, indent), `Boolean`, the `Error` types (Error, TypeError, RangeError, SyntaxError, ReferenceError), `console.log`, and `globalThis`.
+- **Command-line runner**: `blood build sangre_js.main`, then `./sangre_js file.js` prints `console.log` output. An uncaught error goes to stderr and exits with 1.
 - **Design doc**: [docs/DESIGN.md](docs/DESIGN.md) covers value representation, garbage collection, interpreter style, and the DOM binding interface agreed with Sangre.
+
+Test results with Blood 0.0.26:
+
+- `blood test`: 29 passed, 0 failed. This includes the parse corpus (29 of 29) and the execution corpus.
+- `corpus/run/`: 33 of 33 scripts match their expected output. Expected output was generated with Node.js.
+- test262 subset in `test262/`: 8186 of 9097 passed (911 failed), run with `python3 tools/test262.py`. See [test262/README.md](test262/README.md) for how the subset was chosen and for attribution.
 
 Not done yet:
 
-- No interpreter or evaluator yet, so no JavaScript runs. There is no test262 conformance number yet.
-- Regular expression literals, BigInt literals, classes, modules, `switch`, destructuring, default parameters, computed property names, getters/setters, optional chaining, tagged templates, generators and `async` are not supported; most of these give a clear "not supported yet" syntax error.
+- Default parameters, destructuring, rest parameters, computed property names, regular expressions, tagged templates, classes, optional chaining, modules, generators, promises and `async`.
+- `eval`, `Date`, `RegExp`, `Symbol`, `Map`, `Set`, `Proxy`, `Array.from`, and some methods such as `String.prototype.match` and locale methods.
+- Some early errors are not enforced, for example function declarations in some statement positions, and some sloppy-mode failed assignments are silent.
+- No garbage collector yet; objects live until the realm is dropped.
 - Lone surrogate escapes are stored as U+FFFD, because strings are kept as UTF-8.
+- `Error.stack` is not provided. `console.log` prints array holes as `<empty>`.
 - No DOM bindings yet.
 
 ## Build and test
@@ -35,7 +47,9 @@ The parse corpus in `corpus/parse/` is run by `blood test` and can also be run w
 tools/corpus.sh
 ```
 
-Each corpus file starts with `# ok <expected S-expression>` or `# error <text that the error must contain>`.
+Build the runner with `blood build sangre_js.main`. Run the execution corpus through `blood test`, and the test262 subset with `python3 tools/test262.py` (add `-v` to list failures).
+
+Each parse corpus file starts with `# ok <expected S-expression>` or `# error <text that the error must contain>`.
 
 ## Layout
 
@@ -43,10 +57,17 @@ Each corpus file starts with `# ok <expected S-expression>` or `# error <text th
 - `ast.blood`: AST node types
 - `parser.blood`: parser
 - `print.blood`: S-expression printer used by tests
-- `*_tests.blood`: unit tests and the corpus runner
+- `value.blood`, `heap.blood`, `interp.blood`, `expr.blood`, `ops.blood`, `stmt.blood`, `convert.blood`, `number.blood`: interpreter
+- `builtins.blood`, `native.blood`, `*_builtins.blood`, `json.blood`, `bigint.blood`: built-ins
+- `run.blood`, `main.blood`: script runner and command-line interface
+- `*_tests.blood`: unit tests and the corpus runners
+- `corpus/run/`: execution tests, each with a `.expected` file
 - `corpus/parse/`: hand-written parse tests
+- `test262/`: vendored test262 subset (BSD license)
+- `tools/test262.py`: test262 subset runner
 - `docs/DESIGN.md`: design notes
-- `ci/github-workflow.yml`: CI workflow, to be copied to `.github/workflows/ci.yml`
+- `.github/workflows/ci.yml`: CI workflow (check, lint, test, parse corpus)
+- `ci/github-workflow.yml`: copy of the CI workflow
 
 ## License
 
