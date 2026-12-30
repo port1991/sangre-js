@@ -1,0 +1,86 @@
+namespace sangre_js
+
+@derive(Copy, Eq, Show)
+pub enum DeclKind { Var, Let, Const }
+
+pub struct Declarator {
+    pub name: str,
+    pub init: Option<u32> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PropKind { Init, Method, Get, Set }
+
+pub struct Prop {
+    /// Key text: identifier name, decoded string, or number source text.
+    pub key: str,
+    pub value: u32,
+    pub computed: bool = false,
+    pub shorthand: bool = false,
+    pub kind: PropKind = .Init,
+}
+
+/// A function: declaration, expression, or arrow.
+pub struct Func {
+    pub name: str = "",
+    pub params: Vec<str> = [],
+    /// Body node: a Block, or for arrows also an expression.
+    pub body: u32,
+    pub arrow: bool = false,
+    pub expression_body: bool = false,
+}
+
+pub enum Node {
+    Program(Vec<u32>),
+    Empty,
+    Block(Vec<u32>),
+    VarDecl { kind: DeclKind, decls: Vec<Declarator> },
+    Function(Func),
+    Return(Option<u32>),
+    If { cond: u32, cons: u32, alt: Option<u32> },
+    While { cond: u32, body: u32 },
+    DoWhile { body: u32, cond: u32 },
+    /// Classic for loop. init may be a VarDecl or an expression.
+    For { init: Option<u32>, cond: Option<u32>, update: Option<u32>, body: u32 },
+    /// for-in (of_loop false) or for-of (of_loop true). left may be a VarDecl.
+    ForIn { left: u32, right: u32, body: u32, of_loop: bool },
+    Break,
+    Continue,
+    Throw(u32),
+    Try { block: u32, catch_param: Option<str>, catch_body: Option<u32>, finally_body: Option<u32> },
+    ExprStmt(u32),
+    Debugger,
+    Labeled { label: str, body: u32 },
+    /// break/continue with an optional label.
+    Jump { is_break: bool, label: Option<str> },
+
+    Ident(str),
+    Number(f64),
+    Str(str),
+    Bool(bool),
+    Null,
+    This,
+    Template { quasis: Vec<str>, exprs: Vec<u32> },
+    /// Elements; None is a hole.
+    Array(Vec<Option<u32>>),
+    Object(Vec<Prop>),
+    FunctionExpr(Func),
+    Unary { op: str, arg: u32 },
+    Update { op: str, arg: u32, prefix: bool },
+    Binary { op: str, left: u32, right: u32 },
+    Assign { op: str, target: u32, value: u32 },
+    Cond { cond: u32, cons: u32, alt: u32 },
+    Member { object: u32, property: u32, computed: bool },
+    Call { callee: u32, args: Vec<u32> },
+    New { callee: u32, args: Vec<u32> },
+    Seq(Vec<u32>),
+    Spread(u32),
+}
+
+/// A parsed program: nodes in an arena, referred to by index.
+pub struct Program {
+    pub nodes: Vec<Node>,
+    pub root: u32,
+}
+
+pub fn Program.node(p: Program, id: u32) -> Node { p.nodes[id.to_u64()].clone() }

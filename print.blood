@@ -1,0 +1,201 @@
+namespace sangre_js
+
+priv fn quote(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn num_text(n: f64) -> str {
+    if std.f64.is_infinite(n) { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    if n == std.f64.trunc(n) && std.f64.abs(n) < 1e15 {
+        let s = ""
+        if n < 0.0 {
+            s.push("-")
+            std.text.push_u64(mut s, (-n).to_u64())
+        } else {
+            std.text.push_u64(mut s, n.to_u64())
+        }
+        return s
+    }
+    "$n"
+}
+
+priv fn Program.kid(p: Program, mut out: str, id: u32) {
+    out.push(" ")
+    p.write(mut out, id)
+}
+
+priv fn Program.opt(p: Program, mut out: str, id: Option<u32>) {
+    out.push(" ")
+    if id is .Some(i) { p.write(mut out, i) } else { out.push("nil") }
+}
+
+priv fn Program.list(p: Program, mut out: str, ids: Vec<u32>) {
+    for id in ids { p.kid(mut out, id) }
+}
+
+/// Writes a node as an S-expression, for tests and debugging.
+priv fn Program.write(p: Program, mut out: str, id: u32) {
+    let n = p.nodes[id.to_u64()].clone()
+    match n {
+        .Program(body) => { out.push("(program"); p.list(mut out, body); out.push(")") },
+        .Empty => out.push("(empty)"),
+        .Block(body) => { out.push("(block"); p.list(mut out, body); out.push(")") },
+        .VarDecl { kind, decls } => {
+            out.push("(decl ")
+            match kind {
+                .Var => out.push("var"),
+                .Let => out.push("let"),
+                .Const => out.push("const"),
+            }
+            for d in decls {
+                out.push(" (")
+                out.push(d.name)
+                p.opt(mut out, d.init)
+                out.push(")")
+            }
+            out.push(")")
+        },
+        .Function(f) => p.write_func(mut out, f, "function"),
+        .FunctionExpr(f) => p.write_func(mut out, f, if f.arrow { "arrow" } else { "function-expr" }),
+        .Return(v) => { out.push("(return"); p.opt(mut out, v); out.push(")") },
+        .If { cond, cons, alt } => {
+            out.push("(if")
+            p.kid(mut out, cond)
+            p.kid(mut out, cons)
+            if alt is .Some(a) { p.kid(mut out, a) }
+            out.push(")")
+        },
+        .While { cond, body } => { out.push("(while"); p.kid(mut out, cond); p.kid(mut out, body); out.push(")") },
+        .DoWhile { body, cond } => { out.push("(do-while"); p.kid(mut out, body); p.kid(mut out, cond); out.push(")") },
+        .For { init, cond, update, body } => {
+            out.push("(for")
+            p.opt(mut out, init)
+            p.opt(mut out, cond)
+            p.opt(mut out, update)
+            p.kid(mut out, body)
+            out.push(")")
+        },
+        .ForIn { left, right, body, of_loop } => {
+            out.push(if of_loop { "(for-of" } else { "(for-in" })
+            p.kid(mut out, left)
+            p.kid(mut out, right)
+            p.kid(mut out, body)
+            out.push(")")
+        },
+        .Break => out.push("(break)"),
+        .Continue => out.push("(continue)"),
+        .Labeled { label, body } => { out.push("(label "); out.push(label); p.kid(mut out, body); out.push(")") },
+        .Jump { is_break, label } => {
+            out.push(if is_break { "(break" } else { "(continue" })
+            if label is .Some(l) { out.push(" "); out.push(l) }
+            out.push(")")
+        },
+        .Throw(e) => { out.push("(throw"); p.kid(mut out, e); out.push(")") },
+        .Try { block, catch_param, catch_body, finally_body } => {
+            out.push("(try")
+            p.kid(mut out, block)
+            if catch_body is .Some(c) {
+                out.push(" (catch ")
+                if catch_param is .Some(name) { out.push(name) } else { out.push("nil") }
+                p.kid(mut out, c)
+                out.push(")")
+            }
+            if finally_body is .Some(f) { out.push(" (finally"); p.kid(mut out, f); out.push(")") }
+            out.push(")")
+        },
+        .ExprStmt(e) => { out.push("(expr"); p.kid(mut out, e); out.push(")") },
+        .Debugger => out.push("(debugger)"),
+        .Ident(s) => { out.push("(id "); out.push(s); out.push(")") },
+        .Number(v) => { out.push("(num "); out.push(num_text(v)); out.push(")") },
+        .Str(s) => { out.push("(str "); out.push(quote(s)); out.push(")") },
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Null => out.push("null"),
+        .This => out.push("this"),
+        .Template { quasis, exprs } => {
+            out.push("(template")
+            for i in 0..quasis.len() {
+                out.push(" ")
+                out.push(quote(quasis[i]))
+                if i < exprs.len() { p.kid(mut out, exprs[i]) }
+            }
+            out.push(")")
+        },
+        .Array(items) => {
+            out.push("(array")
+            for it in items {
+                out.push(" ")
+                if it is .Some(i) { p.write(mut out, i) } else { out.push("hole") }
+            }
+            out.push(")")
+        },
+        .Object(props) => {
+            out.push("(object")
+            for pr in props {
+                out.push(" (")
+                match pr.kind {
+                    .Init => out.push(if pr.shorthand { "shorthand " } else { "prop " }),
+                    .Method => out.push("method "),
+                    .Get => out.push("get "),
+                    .Set => out.push("set "),
+                }
+                if pr.key == "..." && !pr.shorthand {
+                    out.push("spread")
+                } else {
+                    out.push(quote(pr.key))
+                }
+                p.kid(mut out, pr.value)
+                out.push(")")
+            }
+            out.push(")")
+        },
+        .Unary { op, arg } => { out.push("("); out.push(op); p.kid(mut out, arg); out.push(")") },
+        .Update { op, arg, prefix } => {
+            out.push(if prefix { "(pre-" } else { "(post" })
+            out.push(op)
+            p.kid(mut out, arg)
+            out.push(")")
+        },
+        .Binary { op, left, right } => { out.push("("); out.push(op); p.kid(mut out, left); p.kid(mut out, right); out.push(")") },
+        .Assign { op, target, value } => { out.push("("); out.push(op); p.kid(mut out, target); p.kid(mut out, value); out.push(")") },
+        .Cond { cond, cons, alt } => { out.push("(?"); p.kid(mut out, cond); p.kid(mut out, cons); p.kid(mut out, alt); out.push(")") },
+        .Member { object, property, computed } => {
+            out.push(if computed { "(index" } else { "(." })
+            p.kid(mut out, object)
+            p.kid(mut out, property)
+            out.push(")")
+        },
+        .Call { callee, args } => { out.push("(call"); p.kid(mut out, callee); p.list(mut out, args); out.push(")") },
+        .New { callee, args } => { out.push("(new"); p.kid(mut out, callee); p.list(mut out, args); out.push(")") },
+        .Seq(items) => { out.push("(seq"); p.list(mut out, items); out.push(")") },
+        .Spread(e) => { out.push("(spread"); p.kid(mut out, e); out.push(")") },
+    }
+}
+
+priv fn Program.write_func(p: Program, mut out: str, f: Func, label: str) {
+    out.push("(")
+    out.push(label)
+    out.push(" ")
+    out.push(if f.name.is_empty() { "nil" } else { f.name.clone() })
+    out.push(" (")
+    for i in 0..f.params.len() {
+        if i > 0 { out.push(" ") }
+        out.push(f.params[i])
+    }
+    out.push(")")
+    p.kid(mut out, f.body)
+    out.push(")")
+}
+
+/// Parses source and returns its S-expression form.
+pub fn parse_to_sexpr(src: str) -> str fails { SyntaxError } {
+    let prog = parse(src)?
+    let out = ""
+    prog.write(mut out, prog.root)
+    out
+}

@@ -1,0 +1,117 @@
+namespace sangre_js
+
+priv fn sx(src: str) -> str {
+    try { parse_to_sexpr(src)? } catch { e => e.format() }
+}
+
+priv fn perr(src: str) -> str {
+    try { let _ = parse(src)?; "no error" } catch { e => e.format() }
+}
+
+test "parser declarations" {
+    assert sx("var a = 1, b; let c; const d = 'x'") == r#"(program (decl var (a (num 1)) (b nil)) (decl let (c nil)) (decl const (d (str "x"))))"#
+    assert sx("let") == "(program (expr (id let)))"
+    assert sx("let\nx = 1") == "(program (decl let (x (num 1))))"
+}
+
+test "parser precedence and associativity" {
+    assert sx("a + b * c") == "(program (expr (+ (id a) (* (id b) (id c)))))"
+    assert sx("a - b - c") == "(program (expr (- (- (id a) (id b)) (id c))))"
+    assert sx("a ** b ** c") == "(program (expr (** (id a) (** (id b) (id c)))))"
+    assert sx("a = b = c") == "(program (expr (= (id a) (= (id b) (id c)))))"
+    assert sx("a ? b : c ? d : e") == "(program (expr (? (id a) (id b) (? (id c) (id d) (id e)))))"
+    assert sx("a || b && c | d ^ e & f == g < h << i + j * k") == "(program (expr (|| (id a) (&& (id b) (| (id c) (^ (id d) (& (id e) (== (id f) (< (id g) (<< (id h) (+ (id i) (* (id j) (id k)))))))))))))"
+    assert sx("a ?? b ?? c") == "(program (expr (?? (?? (id a) (id b)) (id c))))"
+    assert sx("x += 1, y <<= 2") == "(program (expr (seq (+= (id x) (num 1)) (<<= (id y) (num 2)))))"
+    assert sx("(a, b)") == "(program (expr (seq (id a) (id b))))"
+}
+
+test "parser unary update and member calls" {
+    assert sx("typeof -x; void 0; delete a.b; !a; ~b") == "(program (expr (typeof (- (id x)))) (expr (void (num 0))) (expr (delete (. (id a) (id b)))) (expr (! (id a))) (expr (~ (id b))))"
+    assert sx("++a; b--; a.b[c](d).e") == "(program (expr (pre-++ (id a))) (expr (post-- (id b))) (expr (. (call (index (. (id a) (id b)) (id c)) (id d)) (id e))))"
+    assert sx("new a.B(1); new new C; new D") == "(program (expr (new (. (id a) (id B)) (num 1))) (expr (new (new (id C)))) (expr (new (id D))))"
+    assert sx("f(...a, 2)") == "(program (expr (call (id f) (spread (id a)) (num 2))))"
+    assert sx("a.default.in") == "(program (expr (. (. (id a) (id default)) (id in))))"
+}
+
+test "parser literals" {
+    assert sx("[1, , 2, ...a]") == "(program (expr (array (num 1) hole (num 2) (spread (id a)))))"
+    assert sx("({a: 1, b, 'c': 2, 3: d, m() { return 1 }, ...e})") == r#"(program (expr (object (prop "a" (num 1)) (shorthand "b" (id b)) (prop "c" (num 2)) (prop "3" (id d)) (method "m" (function-expr nil () (block (return (num 1))))) (prop spread (spread (id e))))))"#
+    assert sx(r#"`a${x}b${y + 1}c`"#) == r#"(program (expr (template "a" (id x) "b" (+ (id y) (num 1)) "c")))"#
+    assert sx("`plain`") == r#"(program (expr (template "plain")))"#
+    assert sx("this; true; false; null") == "(program (expr this) (expr true) (expr false) (expr null))"
+}
+
+test "parser functions and arrows" {
+    assert sx("function f(a, b, ...c) { return a }") == "(program (function f (a b ...c) (block (return (id a)))))"
+    assert sx("var g = function (x) { x }; var h = function named() {}") == "(program (decl var (g (function-expr nil (x) (block (expr (id x)))))) (decl var (h (function-expr named () (block)))))"
+    assert sx("var a = x => x + 1; var b = (x, y) => { return x }; var c = () => ({})") == "(program (decl var (a (arrow nil (x) (+ (id x) (num 1))))) (decl var (b (arrow nil (x y) (block (return (id x)))))) (decl var (c (arrow nil () (object)))))"
+    assert sx("(a) + (b)") == "(program (expr (+ (id a) (id b))))"
+}
+
+test "parser control flow" {
+    assert sx("if (a) b; else if (c) d; else e;") == "(program (if (id a) (expr (id b)) (if (id c) (expr (id d)) (expr (id e)))))"
+    assert sx("while (a) { break; continue }") == "(program (while (id a) (block (break) (continue))))"
+    assert sx("do x++; while (y)") == "(program (do-while (expr (post++ (id x))) (id y)))"
+    assert sx("for (var i = 0; i < 3; i++) {}") == "(program (for (decl var (i (num 0))) (< (id i) (num 3)) (post++ (id i)) (block)))"
+    assert sx("for (;;) ;") == "(program (for nil nil nil (empty)))"
+    assert sx("for (var k in o) ; for (x of xs) ;") == "(program (for-in (decl var (k nil)) (id o) (empty)) (for-of (id x) (id xs) (empty)))"
+    assert sx("for (var i = 0 in o) ;") == "(program (for-in (decl var (i (num 0))) (id o) (empty)))"
+}
+
+test "parser exceptions" {
+    assert sx("try { throw e } catch (err) { } finally { }") == "(program (try (block (throw (id e))) (catch err (block)) (finally (block))))"
+    assert sx("try {} catch {}") == "(program (try (block) (catch nil (block))))"
+    assert sx("try {} finally {}") == "(program (try (block) (finally (block))))"
+}
+
+test "parser ASI" {
+    assert sx("a\nb") == "(program (expr (id a)) (expr (id b)))"
+    assert sx("a b") != "no error"
+    assert perr("a b") == "SyntaxError: unexpected identifier 'b', expected ';' at 1:3"
+    assert sx("function f() { return\n1 } ") == "(program (function f () (block (return nil) (expr (num 1)))))"
+    assert sx("a\n{}") == "(program (expr (id a)) (block))"
+    assert sx("{ a: 1 }") == "(program (block (label a (expr (num 1)))))"
+    assert sx("a = b\n(c)") == "(program (expr (= (id a) (call (id b) (id c)))))"
+    assert sx("x\n++y") == "(program (expr (id x)) (expr (pre-++ (id y))))"
+}
+
+test "parser errors with positions" {
+    assert perr("var 1") == "SyntaxError: unexpected number 1, expected a variable name at 1:5"
+    assert perr("if (a b") == "SyntaxError: unexpected identifier 'b', expected ')' at 1:7"
+    assert perr("\n\n  }") == "SyntaxError: unexpected '}', expected an expression at 3:3"
+    assert perr("1 = 2") == "SyntaxError: invalid assignment target at 1:5"
+    assert perr("try {}") == "SyntaxError: missing catch or finally after try at 1:7"
+    assert perr("return 1") == "SyntaxError: 'return' outside of function at 1:8"
+    assert perr("break") == "SyntaxError: 'break' outside of loop at 1:6"
+    assert perr("(a || b ?? c)") == "SyntaxError: cannot mix '??' with '||' or '&&' without parentheses at 1:13"
+    assert perr("throw\n1") == "SyntaxError: line break not allowed after 'throw' at 2:1"
+    assert perr("(a") == "SyntaxError: unexpected end of input, expected ')' at 1:3"
+    assert perr("switch (a) {}") == "SyntaxError: switch statements are not supported yet at 1:1"
+}
+
+test "parser labels" {
+    assert sx("outer: for (;;) { inner: while (a) { continue outer; break inner } break }") == "(program (label outer (for nil nil nil (block (label inner (while (id a) (block (continue outer) (break inner)))) (break)))))"
+    assert perr("break nowhere") == "SyntaxError: undefined label at 1:14"
+    assert perr("a: { continue a }") == "SyntaxError: continue label does not name a loop at 1:17"
+    assert perr("a: { a: ; }") == "SyntaxError: duplicate label at 1:9"
+    assert sx("block: { break block }") == "(program (label block (block (break block))))"
+}
+
+test "parser deep nesting is rejected" {
+    let src = ""
+    for _ in 0..600 { src.push("(") }
+    src.push("1")
+    for _ in 0..600 { src.push(")") }
+    assert perr(src) == "SyntaxError: nesting is too deep at 1:200"
+}
+
+test "parser exponentiation and coalescing restrictions" {
+    assert perr("-a ** b") == "SyntaxError: unary operator before '**' needs parentheses at 1:1"
+    assert perr("typeof a ** b") == "SyntaxError: unary operator before '**' needs parentheses at 1:1"
+    assert sx("(-a) ** b") == "(program (expr (** (- (id a)) (id b))))"
+    assert sx("a ** -b") == "(program (expr (** (id a) (- (id b)))))"
+    assert perr("a ?? b || c") == "SyntaxError: cannot mix '??' with '||' or '&&' without parentheses at 1:12"
+    assert perr("a ?? b && c") == "SyntaxError: cannot mix '??' with '||' or '&&' without parentheses at 1:12"
+    assert sx("a ?? b | c") == "(program (expr (?? (id a) (| (id b) (id c)))))"
+}

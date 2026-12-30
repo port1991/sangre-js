@@ -1,0 +1,1020 @@
+namespace sangre_js
+
+pub struct Parser {
+    toks: Vec<Token>,
+    pos: u64 = 0,
+    nodes: Vec<Node> = [],
+    depth: u64 = 0,
+    /// True inside the init of a classic for loop, where `in` is not an operator.
+    no_in: bool = false,
+    loops: u64 = 0,
+    functions: u64 = 0,
+    /// Labels of enclosing labeled statements in this function.
+    labels: Vec<str> = [],
+    /// For each label, whether it labels a loop (directly or through nested labels).
+    label_on_loop: Vec<bool> = [],
+}
+
+priv const MAX_DEPTH: u64 = 400
+
+priv fn Parser.add(mut p: Parser, move n: Node) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+// ---------------------------------------------------------------- token access
+
+priv fn Parser.cur(p: Parser) -> Token { p.toks[p.pos].clone() }
+
+priv fn Parser.kind(p: Parser) -> TokenKind { p.toks[p.pos].kind }
+
+priv fn Parser.text(p: Parser) -> str { p.toks[p.pos].text.clone() }
+
+priv fn Parser.kind_at(p: Parser, off: u64) -> TokenKind {
+    let i = p.pos + off
+    if i >= p.toks.len() { return .Eof }
+    p.toks[i].kind
+}
+
+priv fn Parser.text_at(p: Parser, off: u64) -> str {
+    let i = p.pos + off
+    if i >= p.toks.len() { return "" }
+    p.toks[i].text.clone()
+}
+
+priv fn Parser.is_punct(p: Parser, s: str) -> bool {
+    p.kind() == .Punct && p.toks[p.pos].text == s
+}
+
+priv fn Parser.is_punct_at(p: Parser, off: u64, s: str) -> bool {
+    p.kind_at(off) == .Punct && p.text_at(off) == s
+}
+
+priv fn Parser.is_kw(p: Parser, s: str) -> bool {
+    p.kind() == .Keyword && p.toks[p.pos].text == s
+}
+
+/// Contextual keyword: an identifier with this spelling and no escapes.
+priv fn Parser.is_ident_named(p: Parser, s: str) -> bool {
+    p.kind() == .Ident && !p.toks[p.pos].escaped && p.toks[p.pos].text == s
+}
+
+priv fn Parser.is_eof(p: Parser) -> bool { p.kind() == .Eof }
+
+priv fn Parser.next(mut p: Parser) -> Token {
+    let t = p.cur()
+    if p.pos + 1 < p.toks.len() { p.pos = p.pos + 1 }
+    t
+}
+
+/// Human-readable description of the current token for error messages.
+priv fn Parser.describe(p: Parser) -> str {
+    let t = p.cur()
+    let out = ""
+    match t.kind {
+        .Eof => out.push("end of input"),
+        .Ident => { out.push("identifier '"); out.push(t.text); out.push("'") },
+        .Keyword => { out.push("'"); out.push(t.text); out.push("'") },
+        .Number => { out.push("number "); out.push(t.text) },
+        .Str => out.push("string"),
+        .TemplateNoSub | .TemplateHead | .TemplateMiddle | .TemplateTail => out.push("template literal"),
+        .Punct => { out.push("'"); out.push(t.text); out.push("'") },
+    }
+    out
+}
+
+priv fn Parser.error(p: Parser, message: str) -> SyntaxError {
+    let t = p.cur()
+    SyntaxError { message: message.clone(), line: t.line, column: t.column }
+}
+
+priv fn Parser.error_here(p: Parser, what: str) -> SyntaxError {
+    let msg = "unexpected "
+    msg.push(p.describe())
+    if !what.is_empty() {
+        msg.push(", expected ")
+        msg.push(what)
+    }
+    p.error(msg)
+}
+
+priv fn Parser.expect_punct(mut p: Parser, s: str) -> () fails { SyntaxError } {
+    if p.is_punct(s) {
+        let _ = p.next()
+        return
+    }
+    let want = "'"
+    want.push(s)
+    want.push("'")
+    fail p.error_here(want)
+}
+
+priv fn Parser.eat_punct(mut p: Parser, s: str) -> bool {
+    if p.is_punct(s) {
+        let _ = p.next()
+        return true
+    }
+    false
+}
+
+/// True when a statement may end here by ASI rules.
+priv fn Parser.can_end(p: Parser) -> bool {
+    p.is_eof() || p.is_punct("}") || p.cur().newline_before
+}
+
+/// Consumes a statement-ending semicolon, or applies ASI.
+priv fn Parser.semicolon(mut p: Parser) -> () fails { SyntaxError } {
+    if p.eat_punct(";") { return }
+    if p.can_end() { return }
+    fail p.error_here("';'")
+}
+
+priv fn Parser.enter(mut p: Parser) -> () fails { SyntaxError } {
+    p.depth = p.depth + 1
+    if p.depth > MAX_DEPTH { fail p.error("nesting is too deep") }
+}
+
+priv fn Parser.leave(mut p: Parser) { p.depth = p.depth - 1 }
+
+// ---------------------------------------------------------------- expressions
+
+priv fn is_assign_op(s: str) -> bool {
+    match s {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" => true,
+        "<<=" | ">>=" | ">>>=" | "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" => true,
+        _ => false,
+    }
+}
+
+/// Binary operator precedence, or 0 when the token is not a binary operator.
+priv fn Parser.binary_prec(p: Parser) -> u64 {
+    if p.kind() == .Keyword {
+        let t = p.text()
+        if t == "instanceof" { return 11 }
+        if t == "in" && !p.no_in { return 11 }
+        return 0
+    }
+    if p.kind() != .Punct { return 0 }
+    match p.toks[p.pos].text {
+        "??" => 4,
+        "||" => 5,
+        "&&" => 6,
+        "|" => 7,
+        "^" => 8,
+        "&" => 9,
+        "==" | "!=" | "===" | "!==" => 10,
+        "<" | ">" | "<=" | ">=" => 11,
+        "<<" | ">>" | ">>>" => 12,
+        "+" | "-" => 13,
+        "*" | "/" | "%" => 14,
+        "**" => 15,
+        _ => 0,
+    }
+}
+
+/// Expression including the comma operator.
+priv fn Parser.expression(mut p: Parser) -> u32 fails { SyntaxError } {
+    let first = p.assignment()? 
+    if !p.is_punct(",") { return first }
+    let items: Vec<u32> = [first]
+    while p.eat_punct(",") {
+        items.push(p.assignment()?)
+    }
+    p.add(.Seq(items))
+}
+
+/// Looks ahead from a '(' to see whether the matching ')' is followed by '=>'.
+priv fn Parser.paren_starts_arrow(p: Parser) -> bool {
+    let depth: u64 = 0
+    let i = p.pos
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind == .Punct {
+            if t.text == "(" || t.text == "[" || t.text == "{" { depth = depth + 1 }
+            if t.text == ")" || t.text == "]" || t.text == "}" {
+                depth = depth - 1
+                if depth == 0 {
+                    return i + 1 < p.toks.len() && p.toks[i + 1].kind == .Punct && p.toks[i + 1].text == "=>"
+                }
+            }
+        }
+        if t.kind == .Eof { return false }
+        i = i + 1
+    }
+    false
+}
+
+priv fn Parser.assignment(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.enter()?
+    let r = p.assignment_inner()?
+    p.leave()
+    r
+}
+
+priv fn Parser.assignment_inner(mut p: Parser) -> u32 fails { SyntaxError } {
+    // Arrow functions.
+    if p.kind() == .Ident && p.is_punct_at(1, "=>") {
+        return p.arrow_function()?
+    }
+    if p.is_punct("(") && p.paren_starts_arrow() {
+        return p.arrow_function()?
+    }
+    if p.is_ident_named("async") && (p.kind_at(1) == .Ident || p.is_punct_at(1, "(")) && !p.cur().newline_before {
+        if p.is_punct_at(2, "=>") || p.kind_at(1) == .Ident {
+            fail p.error("async functions are not supported yet")
+        }
+    }
+    let left = p.conditional()?
+    if p.kind() == .Punct && is_assign_op(p.text()) {
+        let op = p.next().text
+        if !p.is_assignable(left) {
+            fail p.error("invalid assignment target")
+        }
+        if op == "=" {
+            // Destructuring assignment is not supported yet.
+            let ln = p.nodes[left.to_u64()].clone()
+            if ln is .Array(_) || ln is .Object(_) {
+                fail p.error("destructuring assignment is not supported yet")
+            }
+        }
+        let value = p.assignment()?
+        return p.add(.Assign { op, target: left, value })
+    }
+    left
+}
+
+priv fn Parser.is_assignable(p: Parser, id: u32) -> bool {
+    let n = p.nodes[id.to_u64()].clone()
+    match n {
+        .Ident(_) | .Member { .. } => true,
+        .Array(_) | .Object(_) => true,
+        _ => false,
+    }
+}
+
+priv fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
+    let cond = p.binary(4)?
+    if p.eat_punct("?") {
+        let saved = p.no_in
+        p.no_in = false
+        let cons = p.assignment()?
+        p.no_in = saved
+        p.expect_punct(":")?
+        let alt = p.assignment()?
+        return p.add(.Cond { cond, cons, alt })
+    }
+    cond
+}
+
+priv fn Parser.binary(mut p: Parser, min_prec: u64) -> u32 fails { SyntaxError } {
+    let left = p.unary()?
+    loop {
+        let prec = p.binary_prec()
+        if prec < min_prec { break }
+        let op = p.next().text
+        // Exponentiation is right-associative.
+        let next_min = if op == "**" { prec } else { prec + 1 }
+        let right = p.binary(next_min)?
+        if op == "??" {
+            let l = p.nodes[left.to_u64()].clone()
+            let rr = p.nodes[right.to_u64()].clone()
+            if l is .Binary { op: "||" | "&&", .. } { fail p.error("cannot mix '??' with '||' or '&&' without parentheses") }
+            if rr is .Binary { op: "||" | "&&", .. } { fail p.error("cannot mix '??' with '||' or '&&' without parentheses") }
+        }
+        if (op == "||" || op == "&&") {
+            let rr = p.nodes[right.to_u64()].clone()
+            if rr is .Binary { op: "??", .. } { fail p.error("cannot mix '??' with '||' or '&&' without parentheses") }
+        }
+        left = p.add(.Binary { op, left, right })
+    }
+    left
+}
+
+priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.enter()?
+    let r = p.unary_inner()?
+    p.leave()
+    r
+}
+
+priv fn Parser.unary_inner(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.kind() == .Punct {
+        let t = p.text()
+        if t == "++" || t == "--" {
+            let _ = p.next()
+            let arg = p.unary()?
+            if !p.is_simple_target(arg) { fail p.error("invalid prefix operation target") }
+            return p.add(.Update { op: t, arg, prefix: true })
+        }
+        if t == "+" || t == "-" || t == "!" || t == "~" {
+            let line = p.cur().line
+            let column = p.cur().column
+            let _ = p.next()
+            let arg = p.unary()?
+            let node = p.add(.Unary { op: t, arg })
+            // UnaryExpression cannot be the left operand of '**'.
+            if p.is_punct("**") { fail SyntaxError { message: "unary operator before '**' needs parentheses", line, column } }
+            return node
+        }
+    }
+    if p.kind() == .Keyword {
+        let t = p.text()
+        if t == "typeof" || t == "void" || t == "delete" {
+            let line = p.cur().line
+            let column = p.cur().column
+            let _ = p.next()
+            let arg = p.unary()?
+            let node = p.add(.Unary { op: t, arg })
+            if p.is_punct("**") { fail SyntaxError { message: "unary operator before '**' needs parentheses", line, column } }
+            return node
+        }
+    }
+    if p.is_ident_named("await") && p.functions == 0 {
+        // Top-level await is not supported; `await` is otherwise an identifier.
+    }
+    p.postfix()?
+}
+
+priv fn Parser.is_simple_target(p: Parser, id: u32) -> bool {
+    let n = p.nodes[id.to_u64()].clone()
+    match n {
+        .Ident(_) | .Member { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn Parser.postfix(mut p: Parser) -> u32 fails { SyntaxError } {
+    let arg = p.lhs()?
+    if (p.is_punct("++") || p.is_punct("--")) && !p.cur().newline_before {
+        let op = p.next().text
+        if !p.is_simple_target(arg) { fail p.error("invalid postfix operation target") }
+        return p.add(.Update { op, arg, prefix: false })
+    }
+    arg
+}
+
+/// Left-hand side: members and calls, including `new`.
+priv fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.is_kw("new") {
+        let _ = p.next()
+        if p.is_punct(".") { fail p.error("new.target is not supported yet") }
+        let callee = p.member_only()?
+        let args: Vec<u32> = []
+        if p.is_punct("(") { args = p.arguments()? }
+        let n = p.add(.New { callee, args: move args })
+        return p.suffixes(n, true)?
+    }
+    let e = p.member()?
+    e
+}
+
+/// Member expression without calls (for the callee of `new` without parentheses).
+priv fn Parser.member_only(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.is_kw("new") {
+        let _ = p.next()
+        let callee = p.member_only()?
+        let args: Vec<u32> = []
+        if p.is_punct("(") { args = p.arguments()? }
+        let n = p.add(.New { callee, args: move args })
+        return p.suffixes(n, false)?
+    }
+    let base = p.primary()?
+    p.suffixes(base, false)?
+}
+
+priv fn Parser.member(mut p: Parser) -> u32 fails { SyntaxError } {
+    let base = p.primary()?
+    p.suffixes(base, true)?
+}
+
+/// Parses '.', '[]', '()' and template suffixes. With calls false, stops before '('.
+priv fn Parser.suffixes(mut p: Parser, base: u32, calls: bool) -> u32 fails { SyntaxError } {
+    let e = base
+    loop {
+        if p.eat_punct(".") {
+            let t = p.cur()
+            if t.kind != .Ident && t.kind != .Keyword {
+                if t.kind == .Punct && t.text == "#" { fail p.error("private names are not supported yet") }
+                fail p.error_here("a property name")
+            }
+            let _ = p.next()
+            let property = p.add(.Ident(t.text))
+            e = p.add(.Member { object: e, property, computed: false })
+        } else if p.eat_punct("[") {
+            let saved = p.no_in
+            p.no_in = false
+            let property = p.expression()?
+            p.no_in = saved
+            p.expect_punct("]")?
+            e = p.add(.Member { object: e, property, computed: true })
+        } else if p.is_punct("?.") {
+            fail p.error("optional chaining is not supported yet")
+        } else if calls && p.is_punct("(") {
+            let args = p.arguments()?
+            e = p.add(.Call { callee: e, args: move args })
+        } else if p.kind() == .TemplateNoSub || p.kind() == .TemplateHead {
+            fail p.error("tagged template literals are not supported yet")
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn Parser.arguments(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    p.expect_punct("(")?
+    let args: Vec<u32> = []
+    let saved = p.no_in
+    p.no_in = false
+    while !p.is_punct(")") {
+        if p.eat_punct("...") {
+            let a = p.assignment()?
+            args.push(p.add(.Spread(a)))
+        } else {
+            args.push(p.assignment()?)
+        }
+        if !p.eat_punct(",") { break }
+    }
+    p.no_in = saved
+    p.expect_punct(")")?
+    args
+}
+
+priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
+    let t = p.cur()
+    match t.kind {
+        .Ident => {
+            let _ = p.next()
+            return p.add(.Ident(t.text))
+        },
+        .Number => {
+            let _ = p.next()
+            return p.add(.Number(t.number))
+        },
+        .Str => {
+            let _ = p.next()
+            return p.add(.Str(t.value))
+        },
+        .Keyword => {
+            if t.text == "this" {
+                let _ = p.next()
+                return p.add(.This)
+            }
+            if t.text == "true" || t.text == "false" {
+                let _ = p.next()
+                return p.add(.Bool(t.text == "true"))
+            }
+            if t.text == "null" {
+                let _ = p.next()
+                return p.add(.Null)
+            }
+            if t.text == "function" {
+                let _ = p.next()
+                return p.function_rest(true)?
+            }
+            if t.text == "class" { fail p.error("classes are not supported yet") }
+            if t.text == "super" { fail p.error("'super' is only valid inside classes") }
+            if t.text == "import" { fail p.error("import is not supported yet") }
+        },
+        .TemplateNoSub | .TemplateHead => return p.template()?,
+        .Punct => {
+            if t.text == "(" {
+                let _ = p.next()
+                let saved = p.no_in
+                p.no_in = false
+                let e = p.expression()?
+                p.no_in = saved
+                p.expect_punct(")")?
+                return e
+            }
+            if t.text == "[" { return p.array_literal()? }
+            if t.text == "{" { return p.object_literal()? }
+            if t.text == "/" || t.text == "/=" {
+                fail p.error("regular expression literals are not supported yet")
+            }
+        },
+        _ => {},
+    }
+    fail p.error_here("an expression")
+}
+
+priv fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
+    let quasis: Vec<str> = []
+    let exprs: Vec<u32> = []
+    let t = p.next()
+    quasis.push(t.cooked ?? "")
+    if t.kind == .TemplateNoSub { return p.add(.Template { quasis: move quasis, exprs: move exprs }) }
+    loop {
+        let saved = p.no_in
+        p.no_in = false
+        exprs.push(p.expression()?)
+        p.no_in = saved
+        let part = p.cur()
+        if part.kind == .TemplateTail {
+            let _ = p.next()
+            quasis.push(part.cooked ?? "")
+            break
+        }
+        if part.kind == .TemplateMiddle {
+            let _ = p.next()
+            quasis.push(part.cooked ?? "")
+            continue
+        }
+        fail p.error_here("'}' to continue the template literal")
+    }
+    p.add(.Template { quasis: move quasis, exprs: move exprs })
+}
+
+priv fn Parser.array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect_punct("[")?
+    let items: Vec<Option<u32>> = []
+    let saved = p.no_in
+    p.no_in = false
+    while !p.is_punct("]") {
+        if p.eat_punct(",") {
+            items.push(.None)
+            continue
+        }
+        if p.eat_punct("...") {
+            let a = p.assignment()?
+            items.push(.Some(p.add(.Spread(a))))
+        } else {
+            items.push(.Some(p.assignment()?))
+        }
+        if p.is_punct("]") { break }
+        p.expect_punct(",")?
+    }
+    p.no_in = saved
+    p.expect_punct("]")?
+    p.add(.Array(items))
+}
+
+priv fn Parser.property_key(mut p: Parser) -> (str, bool) fails { SyntaxError } {
+    if p.eat_punct("[") {
+        fail p.error("computed property names are not supported yet")
+    }
+    let t = p.cur()
+    match t.kind {
+        .Ident | .Keyword => {
+            let _ = p.next()
+            (t.text, false)
+        },
+        .Str => {
+            let _ = p.next()
+            (t.value, false)
+        },
+        .Number => {
+            let _ = p.next()
+            (t.text, false)
+        },
+        _ => {
+            fail p.error_here("a property name")
+        },
+    }
+}
+
+priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect_punct("{")?
+    let props: Vec<Prop> = []
+    let saved = p.no_in
+    p.no_in = false
+    while !p.is_punct("}") {
+        if p.eat_punct("...") {
+            // Spread property: stored as a property with key "..." whose value is the spread.
+            let a = p.assignment()?
+            props.push(Prop { key: "...", value: p.add(.Spread(a)) })
+        } else {
+            let (key, computed) = p.property_key()?
+            if p.eat_punct(":") {
+                let value = p.assignment()?
+                props.push(Prop { key, value, computed })
+            } else if p.is_punct("(") {
+                let f = p.method_function()?
+                props.push(Prop { key, value: f, computed, kind: .Method })
+            } else {
+                // Shorthand.
+                let t = p.toks[p.pos - 1]
+                if t.kind != .Ident { fail p.error_here("':' after property name") }
+                let value = p.add(.Ident(key.clone()))
+                props.push(Prop { key, value, shorthand: true })
+            }
+        }
+        if p.is_punct("}") { break }
+        p.expect_punct(",")?
+    }
+    p.no_in = saved
+    p.expect_punct("}")?
+    p.add(.Object(props))
+}
+
+// ---------------------------------------------------------------- functions
+
+/// Parses parameters in parentheses and the body. The 'function' keyword is consumed.
+priv fn Parser.function_rest(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxError } {
+    let name = ""
+    if p.eat_punct("*") { fail p.error("generator functions are not supported yet") }
+    if p.kind() == .Ident {
+        name = p.next().text
+    } else if !is_expr {
+        fail p.error_here("a function name")
+    }
+    let params = p.params()?
+    if !p.is_punct("{") { fail p.error_here("'{'") }
+    p.functions = p.functions + 1
+    let saved_loops = p.loops
+    p.loops = 0
+    let saved_labels = p.labels.clone()
+    let saved_label_loops = p.label_on_loop.clone()
+    p.labels = []
+    p.label_on_loop = []
+    let body = p.block()?
+    p.loops = saved_loops
+    p.labels = saved_labels
+    p.label_on_loop = saved_label_loops
+    p.functions = p.functions - 1
+    let f = Func { name, params: move params, body }
+    if is_expr { return p.add(.FunctionExpr(f)) }
+    p.add(.Function(f))
+}
+
+priv fn Parser.method_function(mut p: Parser) -> u32 fails { SyntaxError } {
+    let params = p.params()?
+    p.functions = p.functions + 1
+    let saved_loops = p.loops
+    p.loops = 0
+    let saved_labels = p.labels.clone()
+    let saved_label_loops = p.label_on_loop.clone()
+    p.labels = []
+    p.label_on_loop = []
+    let body = p.block()?
+    p.loops = saved_loops
+    p.labels = saved_labels
+    p.label_on_loop = saved_label_loops
+    p.functions = p.functions - 1
+    p.add(.FunctionExpr(Func { name: "", params: move params, body }))
+}
+
+priv fn Parser.params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
+    p.expect_punct("(")?
+    let params: Vec<str> = []
+    while !p.is_punct(")") {
+        let rest = p.eat_punct("...")
+        if p.kind() != .Ident {
+            if p.is_punct("{") || p.is_punct("[") { fail p.error("destructuring parameters are not supported yet") }
+            fail p.error_here("a parameter name")
+        }
+        let name = p.next().text
+        if p.is_punct("=") { fail p.error("default parameters are not supported yet") }
+        if rest {
+            let r = "..."
+            r.push(name)
+            params.push(r)
+            if !p.is_punct(")") { fail p.error("rest parameter must be last") }
+            break
+        }
+        params.push(name)
+        if !p.eat_punct(",") { break }
+    }
+    p.expect_punct(")")?
+    params
+}
+
+priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
+    let params: Vec<str> = []
+    if p.kind() == .Ident {
+        params.push(p.next().text.clone())
+    } else {
+        params = p.params()?
+    }
+    if p.cur().newline_before { fail p.error("line break not allowed before '=>'") }
+    p.expect_punct("=>")?
+    p.functions = p.functions + 1
+    let saved_loops = p.loops
+    p.loops = 0
+    let saved_labels = p.labels.clone()
+    let saved_label_loops = p.label_on_loop.clone()
+    p.labels = []
+    p.label_on_loop = []
+    let expression_body = !p.is_punct("{")
+    let body = if expression_body { p.assignment()? } else { p.block()? }
+    p.loops = saved_loops
+    p.labels = saved_labels
+    p.label_on_loop = saved_label_loops
+    p.functions = p.functions - 1
+    p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body }))
+}
+
+// ---------------------------------------------------------------- statements
+
+/// True when the current token starts a loop, or a label chain that ends in one.
+priv fn Parser.labels_loop(p: Parser) -> bool {
+    let off: u64 = 0
+    loop {
+        let k = p.kind_at(off)
+        if k == .Keyword {
+            let t = p.text_at(off)
+            if t == "for" || t == "while" || t == "do" { return true }
+            return false
+        }
+        if k == .Ident && p.is_punct_at(off + 1, ":") {
+            off = off + 2
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn Parser.block(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect_punct("{")?
+    let body: Vec<u32> = []
+    while !p.is_punct("}") {
+        if p.is_eof() { fail p.error_here("'}'") }
+        body.push(p.statement()?)
+    }
+    p.expect_punct("}")?
+    p.add(.Block(body))
+}
+
+/// Parses a statement. allow_decl is false in positions that forbid declarations
+/// (bodies of if, loops, with).
+priv fn Parser.statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.enter()?
+    let r = p.statement_inner()?
+    p.leave()
+    r
+}
+
+priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.is_punct("{") { return p.block()? }
+    if p.is_punct(";") {
+        let _ = p.next()
+        return p.add(.Empty)
+    }
+    if p.is_kw("var") { return p.var_statement(.Var)? }
+    if p.is_ident_named("let") && p.let_starts_declaration() { return p.var_statement(.Let)? }
+    if p.is_kw("const") { return p.var_statement(.Const)? }
+    if p.is_kw("function") {
+        let _ = p.next()
+        return p.function_rest(false)?
+    }
+    if p.is_kw("if") { return p.if_statement()? }
+    if p.is_kw("while") { return p.while_statement()? }
+    if p.is_kw("do") { return p.do_statement()? }
+    if p.is_kw("for") { return p.for_statement()? }
+    if p.is_kw("return") { return p.return_statement()? }
+    if p.is_kw("break") || p.is_kw("continue") { return p.break_statement()? }
+    if p.is_kw("throw") { return p.throw_statement()? }
+    if p.is_kw("try") { return p.try_statement()? }
+    if p.is_kw("debugger") {
+        let _ = p.next()
+        p.semicolon()?
+        return p.add(.Debugger)
+    }
+    if p.is_kw("switch") { fail p.error("switch statements are not supported yet") }
+    if p.is_kw("class") { fail p.error("classes are not supported yet") }
+    if p.is_kw("import") || p.is_kw("export") { fail p.error("modules are not supported yet") }
+    if p.is_kw("with") { fail p.error("'with' statements are not supported") }
+    // Labeled statement.
+    if p.kind() == .Ident && p.is_punct_at(1, ":") {
+        let label = p.next().text
+        let _ = p.next()
+        for l in p.labels {
+            if l == label { fail p.error("duplicate label") }
+        }
+        let on_loop = p.labels_loop()
+        p.labels.push(label.clone())
+        p.label_on_loop.push(on_loop)
+        let body = p.statement()?
+        p.labels.truncate(p.labels.len() - 1)
+        p.label_on_loop.truncate(p.label_on_loop.len() - 1)
+        return p.add(.Labeled { label, body })
+    }
+    let e = p.expression()?
+    p.semicolon()?
+    p.add(.ExprStmt(e))
+}
+
+/// `let` starts a declaration when followed by a binding name, '[' or '{'.
+priv fn Parser.let_starts_declaration(p: Parser) -> bool {
+    let k = p.kind_at(1)
+    if k == .Ident { return true }
+    if k == .Keyword && (p.text_at(1) == "yield" || p.text_at(1) == "let") { return false }
+    p.is_punct_at(1, "[") || p.is_punct_at(1, "{")
+}
+
+priv fn Parser.var_statement(mut p: Parser, kind: DeclKind) -> u32 fails { SyntaxError } {
+    let d = p.declaration(kind)?
+    p.semicolon()?
+    d
+}
+
+/// Parses a declaration without the trailing semicolon.
+priv fn Parser.declaration(mut p: Parser, kind: DeclKind) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    let decls: Vec<Declarator> = []
+    loop {
+        if p.kind() != .Ident {
+            if p.is_punct("{") || p.is_punct("[") { fail p.error("destructuring declarations are not supported yet") }
+            fail p.error_here("a variable name")
+        }
+        let name = p.next().text
+        let init: Option<u32> = .None
+        if p.eat_punct("=") {
+            init = .Some(p.assignment()?)
+        } else if kind == .Const && !p.no_in {
+            fail p.error_here("'=' in const declaration")
+        }
+        decls.push(Declarator { name, init: move init })
+        if !p.eat_punct(",") { break }
+    }
+    p.add(.VarDecl { kind, decls: move decls })
+}
+
+priv fn Parser.if_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    p.expect_punct("(")?
+    let cond = p.expression()?
+    p.expect_punct(")")?
+    let cons = p.statement()?
+    let alt: Option<u32> = .None
+    if p.is_kw("else") {
+        let _ = p.next()
+        alt = .Some(p.statement()?)
+    }
+    p.add(.If { cond, cons, alt: move alt })
+}
+
+priv fn Parser.while_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    p.expect_punct("(")?
+    let cond = p.expression()?
+    p.expect_punct(")")?
+    p.loops = p.loops + 1
+    let body = p.statement()?
+    p.loops = p.loops - 1
+    p.add(.While { cond, body })
+}
+
+priv fn Parser.do_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    p.loops = p.loops + 1
+    let body = p.statement()?
+    p.loops = p.loops - 1
+    if !p.is_kw("while") { fail p.error_here("'while'") }
+    let _ = p.next()
+    p.expect_punct("(")?
+    let cond = p.expression()?
+    p.expect_punct(")")?
+    // A semicolon is optional after do-while, even without a line break.
+    let _ = p.eat_punct(";")
+    p.add(.DoWhile { body, cond })
+}
+
+priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    if p.is_ident_named("await") { fail p.error("for-await loops are not supported yet") }
+    p.expect_punct("(")?
+    let init: Option<u32> = .None
+    let decl_kind: Option<DeclKind> = .None
+    if p.eat_punct(";") {
+        return p.for_classic(.None)?
+    }
+    if p.is_kw("var") { decl_kind = .Some(.Var) }
+    if p.is_ident_named("let") && p.let_starts_declaration() { decl_kind = .Some(.Let) }
+    if p.is_kw("const") { decl_kind = .Some(.Const) }
+    p.no_in = true
+    if decl_kind is .Some(k) {
+        init = .Some(p.declaration(k)?)
+    } else {
+        init = .Some(p.expression()?)
+    }
+    p.no_in = false
+    // for-in / for-of
+    let is_in = p.is_kw("in")
+    let is_of = p.is_ident_named("of")
+    if is_in || is_of {
+        let _ = p.next()
+        let left = init ?? 0
+        if decl_kind is .Some(_) {
+            let d = p.nodes[left.to_u64()].clone()
+            if d is .VarDecl { decls, .. } {
+                if decls.len() != 1 { fail p.error("for-in/of loop must declare exactly one variable") }
+                if decls[0].init is .Some(_) && !(is_in && decl_kind is .Some(.Var)) {
+                    fail p.error("for-in/of loop variable cannot have an initializer")
+                }
+            }
+        } else if !p.is_assignable(left) {
+            fail p.error("invalid left-hand side in for-in/of loop")
+        }
+        let right = if is_in { p.expression()? } else { p.assignment()? }
+        p.expect_punct(")")?
+        p.loops = p.loops + 1
+        let body = p.statement()?
+        p.loops = p.loops - 1
+        return p.add(.ForIn { left, right, body, of_loop: is_of })
+    }
+    p.expect_punct(";")?
+    p.for_classic(init)?
+}
+
+priv fn Parser.for_classic(mut p: Parser, init: Option<u32>) -> u32 fails { SyntaxError } {
+    let cond: Option<u32> = .None
+    if !p.is_punct(";") { cond = .Some(p.expression()?) }
+    p.expect_punct(";")?
+    let update: Option<u32> = .None
+    if !p.is_punct(")") { update = .Some(p.expression()?) }
+    p.expect_punct(")")?
+    p.loops = p.loops + 1
+    let body = p.statement()?
+    p.loops = p.loops - 1
+    p.add(.For { init, cond: move cond, update: move update, body })
+}
+
+priv fn Parser.return_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    if p.functions == 0 { fail p.error("'return' outside of function") }
+    let value: Option<u32> = .None
+    if !p.is_punct(";") && !p.can_end() {
+        value = .Some(p.expression()?)
+    }
+    p.semicolon()?
+    p.add(.Return(move value))
+}
+
+priv fn Parser.break_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let is_break = p.is_kw("break")
+    let _ = p.next()
+    let label: Option<str> = .None
+    if p.kind() == .Ident && !p.cur().newline_before {
+        let name = p.next().text
+        let found = false
+        for i in 0..p.labels.len() {
+            if p.labels[i] == name {
+                found = true
+                if !is_break && !p.label_on_loop[i] {
+                    fail p.error("continue label does not name a loop")
+                }
+            }
+        }
+        if !found { fail p.error("undefined label") }
+        label = .Some(name)
+    } else if is_break {
+        if p.loops == 0 && p.labels.is_empty() { fail p.error("'break' outside of loop") }
+    } else if p.loops == 0 {
+        fail p.error("'continue' outside of loop")
+    }
+    p.semicolon()?
+    p.add(.Jump { is_break, label: move label })
+}
+
+priv fn Parser.throw_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    if p.cur().newline_before { fail p.error("line break not allowed after 'throw'") }
+    let e = p.expression()?
+    p.semicolon()?
+    p.add(.Throw(e))
+}
+
+priv fn Parser.try_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    if !p.is_punct("{") { fail p.error_here("'{'") }
+    let block = p.block()?
+    let catch_param: Option<str> = .None
+    let catch_body: Option<u32> = .None
+    let finally_body: Option<u32> = .None
+    if p.is_kw("catch") {
+        let _ = p.next()
+        if p.eat_punct("(") {
+            if p.kind() != .Ident {
+                if p.is_punct("{") || p.is_punct("[") { fail p.error("destructuring catch parameters are not supported yet") }
+                fail p.error_here("a catch parameter name")
+            }
+            catch_param = .Some(p.next().text)
+            p.expect_punct(")")?
+        }
+        if !p.is_punct("{") { fail p.error_here("'{'") }
+        catch_body = .Some(p.block()?)
+    }
+    if p.is_kw("finally") {
+        let _ = p.next()
+        if !p.is_punct("{") { fail p.error_here("'{'") }
+        finally_body = .Some(p.block()?)
+    }
+    if catch_body is .None && finally_body is .None {
+        fail p.error("missing catch or finally after try")
+    }
+    p.add(.Try { block, catch_param: move catch_param, catch_body: move catch_body, finally_body: move finally_body })
+}
+
+/// Parses a whole script.
+pub fn parse(src: str) -> Program fails { SyntaxError } {
+    let toks = tokenize(src)?
+    let p = Parser { toks: move toks }
+    let body: Vec<u32> = []
+    while !p.is_eof() {
+        body.push(p.statement()?)
+    }
+    let root = p.add(.Program(body))
+    Program { nodes: move p.nodes, root }
+}
