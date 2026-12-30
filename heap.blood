@@ -61,6 +61,13 @@ pub struct Rt {
     pub promise_proto: u32 = 0,
     pub promise_ctor: u32 = 0,
     pub aggregate_error_proto: u32 = 0,
+    /// Generator and async function execution states.
+    pub gens: Vec<GenState> = [],
+    pub gen_proto: u32 = 0,
+    pub gen_fn_proto: u32 = 0,
+    pub gen_fn_ctor: u32 = 0,
+    pub async_fn_proto: u32 = 0,
+    pub async_fn_ctor: u32 = 0,
     pub dom: Dom = Dom {},
 }
 

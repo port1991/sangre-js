@@ -9,13 +9,20 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         .Null => .Null,
         .This => it.eval_this(mut host, env)?,
         .NewTarget => it.eval_new_target(mut host, env),
+        .Yield { .. } => fail it.type_error(mut host, "yield outside generator"),
+        .Await(_) => fail it.type_error(mut host, "await outside async function"),
         .ClassExpr(c) => it.eval_class(mut host, c, env, "")?,
         .Ident(name) => it.get_ident(mut host, env, name)?,
         .Template { quasis, exprs } => it.eval_template(mut host, quasis, exprs, env)?,
         .Array(items) => it.eval_array(mut host, items, env)?,
         .Object(props) => it.eval_object(mut host, props, env)?,
         .FunctionExpr(f) => {
-            let _ = f
+            if !f.name.is_empty() && (f.is_generator || f.is_async) {
+                let fscope = it.rt.new_env(.Some(env), false)
+                let fv = it.make_function(mut host, id, fscope, "")
+                it.create_binding(mut host, fscope, f.name, .Constant, fv)
+                return fv
+            }
             it.make_function(mut host, id, env, "")
         },
         .Unary { op, arg } => it.eval_unary(mut host, op, arg, env)?,

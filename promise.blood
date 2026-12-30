@@ -295,7 +295,7 @@ priv fn Interp.new_promise_capability<H: sangre_js.binding.Host>(mut it: Interp,
     PromiseCap { promise, resolve, reject }
 }
 
-priv fn Interp.promise_resolve_with<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, x: Value) -> Value fails { Thrown } {
+pub fn Interp.promise_resolve_with<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, x: Value) -> Value fails { Thrown } {
     if it.is_promise(x) {
         let xc = it.get_property(mut host, x, "constructor")?
         if xc is .Obj(a) && ctor is .Obj(b) && a == b { return x }
@@ -311,7 +311,7 @@ priv fn Interp.call_reject<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
 
 // ------------------------------------------------------------ reactions
 
-priv fn Interp.perform_promise_then<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, on_ok: Value, on_err: Value, cap: Option<PromiseCap>) {
+pub fn Interp.perform_promise_then<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, on_ok: Value, on_err: Value, cap: Option<PromiseCap>) {
     let ok = if it.rt.is_callable(on_ok) { on_ok } else { Value.Undefined }
     let err = if it.rt.is_callable(on_err) { on_err } else { Value.Undefined }
     let resolve = if cap is .Some(c) { c.resolve } else { Value.Undefined }

@@ -64,6 +64,8 @@ pub struct UserFn {
     pub implicit_ctor: bool = false,
     pub home_obj: Option<u32> = .None,
     pub strict: bool = false,
+    pub is_generator: bool = false,
+    pub is_async: bool = false,
 }
 
 pub struct Obj {
@@ -90,6 +92,8 @@ pub struct Obj {
     pub presult: Value = .Undefined,
     pub reactions: Vec<Reaction> = [],
     pub promise_handled: bool = false,
+    /// Generator/async execution state id in Rt.gens.
+    pub gen_id: Option<u32> = .None,
     /// Event state.
     pub ev: Option<EventState> = .None,
     /// Built-in iterator state: 0 none, 1 array values, 2 array keys, 3 array entries, 4 string.

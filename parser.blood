@@ -24,6 +24,14 @@ pub struct Parser {
     allow_super_call: bool = false,
     /// Nesting depth inside class bodies (strict mode).
     in_class: u64 = 0,
+    /// True inside a generator function/method body (where `yield` is an expression).
+    in_generator: bool = false,
+    /// True inside an async function/arrow/method body (where `await` is an expression).
+    in_async: bool = false,
+    /// True while parsing generator parameter defaults (`yield` forbidden).
+    in_gen_params: bool = false,
+    /// True while parsing async parameter defaults (`await` forbidden).
+    in_async_params: bool = false,
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -63,6 +71,10 @@ priv fn Parser.is_punct_at(p: Parser, off: u64, s: str) -> bool {
 
 priv fn Parser.is_kw(p: Parser, s: str) -> bool {
     p.kind() == .Keyword && p.toks[p.pos].text == s
+}
+
+priv fn Parser.is_kw_at(p: Parser, off: u64, s: str) -> bool {
+    p.kind_at(off) == .Keyword && p.text_at(off) == s
 }
 
 /// Contextual keyword: an identifier with this spelling and no escapes.
@@ -196,8 +208,12 @@ priv fn Parser.expression(mut p: Parser) -> u32 fails { SyntaxError } {
 
 /// Looks ahead from a '(' to see whether the matching ')' is followed by '=>'.
 priv fn Parser.paren_starts_arrow(p: Parser) -> bool {
+    p.paren_starts_arrow_at(p.pos)
+}
+
+priv fn Parser.paren_starts_arrow_at(p: Parser, start: u64) -> bool {
     let depth: u64 = 0
-    let i = p.pos
+    let i = start
     while i < p.toks.len() {
         let t = p.toks[i]
         if t.kind == .Punct {
@@ -205,12 +221,21 @@ priv fn Parser.paren_starts_arrow(p: Parser) -> bool {
             if t.text == ")" || t.text == "]" || t.text == "}" {
                 depth = depth - 1
                 if depth == 0 {
-                    return i + 1 < p.toks.len() && p.toks[i + 1].kind == .Punct && p.toks[i + 1].text == "=>"
+                    return i + 1 < p.toks.len() && p.toks[i + 1].kind == .Punct && p.toks[i + 1].text == "=>" && !p.toks[i + 1].newline_before
                 }
             }
         }
         if t.kind == .Eof { return false }
         i = i + 1
+    }
+    false
+}
+
+priv fn Parser.is_yield_end(p: Parser) -> bool {
+    if p.is_eof() { return true }
+    if p.kind() == .Punct {
+        let t = p.text()
+        return t == ";" || t == "}" || t == ")" || t == "]" || t == "," || t == ":"
     }
     false
 }
@@ -253,16 +278,37 @@ priv fn Parser.text_at_abs(p: Parser, i: u64) -> str {
 }
 
 priv fn Parser.assignment_inner(mut p: Parser) -> u32 fails { SyntaxError } {
+    // Yield expressions inside generators.
+    if p.in_generator && p.is_ident_named("yield") {
+        let _ = p.next()
+        if !p.cur().newline_before && p.eat_punct("*") {
+            let arg = p.assignment()?
+            return p.add(.Yield { arg: .Some(arg), delegate: true })
+        }
+        if !p.cur().newline_before && !p.is_yield_end() {
+            let arg = p.assignment()?
+            return p.add(.Yield { arg: .Some(arg), delegate: false })
+        }
+        return p.add(.Yield { arg: .None, delegate: false })
+    }
+    if p.in_gen_params && p.is_ident_named("yield") {
+        fail p.error("'yield' is not allowed in generator parameters")
+    }
     // Arrow functions.
-    if p.kind() == .Ident && p.is_punct_at(1, "=>") {
-        return p.arrow_function()?
+    if p.kind() == .Ident && p.is_punct_at(1, "=>") && !p.toks[p.pos + 1].newline_before {
+        return p.arrow_function_with(false)?
     }
     if p.is_punct("(") && p.paren_starts_arrow() {
-        return p.arrow_function()?
+        return p.arrow_function_with(false)?
     }
-    if p.is_ident_named("async") && (p.kind_at(1) == .Ident || p.is_punct_at(1, "(")) && !p.cur().newline_before {
-        if p.is_punct_at(2, "=>") || p.kind_at(1) == .Ident {
-            fail p.error("async functions are not supported yet")
+    if p.is_ident_named("async") && p.pos + 1 < p.toks.len() && !p.toks[p.pos + 1].newline_before {
+        if p.kind_at(1) == .Ident && p.is_punct_at(2, "=>") && !p.toks[p.pos + 2].newline_before {
+            let _ = p.next()
+            return p.arrow_function_with(true)?
+        }
+        if p.is_punct_at(1, "(") && p.paren_starts_arrow_at(p.pos + 1) {
+            let _ = p.next()
+            return p.arrow_function_with(true)?
         }
     }
     let start = p.pos
@@ -375,8 +421,17 @@ priv fn Parser.unary_inner(mut p: Parser) -> u32 fails { SyntaxError } {
             return node
         }
     }
-    if p.is_ident_named("await") && p.functions == 0 {
-        // Top-level await is not supported; `await` is otherwise an identifier.
+    if p.in_async && p.is_ident_named("await") {
+        let line = p.cur().line
+        let column = p.cur().column
+        let _ = p.next()
+        let arg = p.unary()?
+        let node = p.add(.Await(arg))
+        if p.is_punct("**") { fail SyntaxError { message: "unary operator before '**' needs parentheses", line, column } }
+        return node
+    }
+    if p.in_async_params && p.is_ident_named("await") {
+        fail p.error("'await' is not allowed in async function parameters")
     }
     p.postfix()?
 }
@@ -506,6 +561,18 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
     let t = p.cur()
     match t.kind {
         .Ident => {
+            if p.is_ident_named("async") && p.is_kw_at(1, "function") && !p.toks[p.pos + 1].newline_before {
+                let _ = p.next()
+                let _ = p.next()
+                if p.is_punct("*") { fail p.error("async generator functions are not supported yet") }
+                return p.function_rest(true, true)?
+            }
+            if (p.in_generator || p.in_gen_params) && t.text == "yield" {
+                fail p.error("'yield' cannot be used as an identifier here")
+            }
+            if (p.in_async || p.in_async_params) && t.text == "await" {
+                fail p.error("'await' cannot be used as an identifier here")
+            }
             let _ = p.next()
             return p.add(.Ident(t.text))
         },
@@ -532,7 +599,7 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             }
             if t.text == "function" {
                 let _ = p.next()
-                return p.function_rest(true)?
+                return p.function_rest(true, false)?
             }
             if t.text == "class" {
                 let _ = p.next()
@@ -672,6 +739,24 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
             let a = p.assignment()?
             props.push(Prop { key: "...", value: p.add(.Spread(a)) })
         } else {
+            if p.eat_punct("*") {
+                let (mkey, mcomputed, mkey_expr) = p.property_key()?
+                let mf = p.method_function_ext(true, false, true, false)?
+                props.push(Prop { key: mkey, key_expr: mkey_expr, value: mf, computed: mcomputed, kind: .Method })
+                if p.is_punct("}") { break }
+                p.expect_punct(",")?
+                continue
+            }
+            if p.is_ident_named("async") && p.pos + 1 < p.toks.len() && !p.toks[p.pos + 1].newline_before && !p.is_punct_at(1, ":") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ",") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") {
+                let _ = p.next()
+                if p.is_punct("*") { fail p.error("async generator methods are not supported yet") }
+                let (mkey, mcomputed, mkey_expr) = p.property_key()?
+                let mf = p.method_function_ext(true, false, false, true)?
+                props.push(Prop { key: mkey, key_expr: mkey_expr, value: mf, computed: mcomputed, kind: .Method })
+                if p.is_punct("}") { break }
+                p.expect_punct(",")?
+                continue
+            }
             let accessor = p.accessor_kind()
             if accessor is .Some(ak) {
                 let _ = p.next()
@@ -720,16 +805,35 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
 // ---------------------------------------------------------------- functions
 
 /// Parses parameters in parentheses and the body. The 'function' keyword is consumed.
-priv fn Parser.function_rest(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u32 fails { SyntaxError } {
     let name = ""
-    if p.eat_punct("*") { fail p.error("generator functions are not supported yet") }
+    let is_gen = p.eat_punct("*")
+    if is_gen && is_async { fail p.error("async generator functions are not supported yet") }
     if p.kind() == .Ident {
+        if is_gen && p.text() == "yield" && is_expr { fail p.error("'yield' cannot be used as generator name") }
+        if is_async && p.text() == "await" && is_expr { fail p.error("'await' cannot be used as async function name") }
         name = p.next().text
     } else if !is_expr {
         fail p.error_here("a function name")
     }
+    let saved_gen = p.in_generator
+    let saved_async = p.in_async
+    let saved_gp = p.in_gen_params
+    let saved_ap = p.in_async_params
+    p.in_generator = false
+    p.in_async = false
+    p.in_gen_params = is_gen
+    p.in_async_params = is_async
     let params = p.params()?
-    if !p.is_punct("{") { fail p.error_here("'{'") }
+    p.in_gen_params = false
+    p.in_async_params = false
+    if !p.is_punct("{") {
+        p.in_generator = saved_gen
+        p.in_async = saved_async
+        p.in_gen_params = saved_gp
+        p.in_async_params = saved_ap
+        fail p.error_here("'{'")
+    }
     p.functions = p.functions + 1
     let saved_loops = p.loops
     p.loops = 0
@@ -741,7 +845,14 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool) -> u32 fails { Syntax
     p.label_on_loop = []
     p.allow_super_prop = false
     p.allow_super_call = false
+    p.in_generator = is_gen
+    p.in_async = is_async
+    let body_start = p.pos
     let body = p.block()?
+    p.in_generator = saved_gen
+    p.in_async = saved_async
+    p.in_gen_params = saved_gp
+    p.in_async_params = saved_ap
     p.loops = saved_loops
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
@@ -749,21 +860,36 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool) -> u32 fails { Syntax
     p.allow_super_call = saved_sc
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
-    let f = Func { name, params: move params, body, strict: p.in_class > 0 }
+    let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
+    let f = Func { name, params: move params, body, strict: is_strict, is_generator: is_gen, is_async }
     if is_expr { return p.add(.FunctionExpr(f)) }
     p.add(.Function(f))
 }
 
 priv fn Parser.method_function(mut p: Parser) -> u32 fails { SyntaxError } {
-    p.method_function_with(true, false)?
+    p.method_function_ext(true, false, false, false)?
 }
 
 priv fn Parser.method_function_with(mut p: Parser, super_prop: bool, super_call: bool) -> u32 fails { SyntaxError } {
+    p.method_function_ext(super_prop, super_call, false, false)?
+}
+
+priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: bool, is_gen: bool, is_async: bool) -> u32 fails { SyntaxError } {
     let saved_sp = p.allow_super_prop
     let saved_sc = p.allow_super_call
+    let saved_gen = p.in_generator
+    let saved_async = p.in_async
+    let saved_gp = p.in_gen_params
+    let saved_ap = p.in_async_params
     p.allow_super_prop = super_prop
     p.allow_super_call = super_call
+    p.in_generator = false
+    p.in_async = false
+    p.in_gen_params = is_gen
+    p.in_async_params = is_async
     let params = p.params()?
+    p.in_gen_params = false
+    p.in_async_params = false
     p.functions = p.functions + 1
     let saved_loops = p.loops
     p.loops = 0
@@ -771,7 +897,14 @@ priv fn Parser.method_function_with(mut p: Parser, super_prop: bool, super_call:
     let saved_label_loops = p.label_on_loop.clone()
     p.labels = []
     p.label_on_loop = []
+    p.in_generator = is_gen
+    p.in_async = is_async
+    let body_start = p.pos
     let body = p.block()?
+    p.in_generator = saved_gen
+    p.in_async = saved_async
+    p.in_gen_params = saved_gp
+    p.in_async_params = saved_ap
     p.loops = saved_loops
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
@@ -779,7 +912,8 @@ priv fn Parser.method_function_with(mut p: Parser, super_prop: bool, super_call:
     p.allow_super_call = saved_sc
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
-    p.add(.FunctionExpr(Func { name: "", params: move params, body, is_method: true, strict: p.in_class > 0 }))
+    let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
+    p.add(.FunctionExpr(Func { name: "", params: move params, body, is_method: true, strict: is_strict, is_generator: is_gen, is_async }))
 }
 
 priv fn Parser.params(mut p: Parser) -> Vec<Param> fails { SyntaxError } {
@@ -815,14 +949,24 @@ priv fn Parser.check_params(p: Parser, params: Vec<Param>) -> () fails { SyntaxE
     if !simple || p.in_class > 0 { p.check_duplicate_names(names)? }
 }
 
-priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.arrow_function_with(mut p: Parser, is_async: bool) -> u32 fails { SyntaxError } {
+    let saved_gen = p.in_generator
+    let saved_async = p.in_async
+    let saved_gp = p.in_gen_params
+    let saved_ap = p.in_async_params
+    p.in_generator = false
+    p.in_async = false
+    p.in_gen_params = false
+    p.in_async_params = is_async
     let params: Vec<Param> = []
     if p.kind() == .Ident {
+        if is_async && p.text() == "await" { fail p.error("'await' is not allowed as async arrow parameter") }
         let nm = p.next().text.clone()
         params.push(Param { pattern: p.add(.PatIdent(nm)) })
     } else {
         params = p.params()?
     }
+    p.in_async_params = false
     if p.cur().newline_before { fail p.error("line break not allowed before '=>'") }
     p.expect_punct("=>")?
     p.functions = p.functions + 1
@@ -832,14 +976,24 @@ priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
     let saved_label_loops = p.label_on_loop.clone()
     p.labels = []
     p.label_on_loop = []
+    p.in_async = is_async
     let expression_body = !p.is_punct("{")
+    let body_start = p.pos
     let body = if expression_body { p.assignment()? } else { p.block()? }
+    p.in_generator = saved_gen
+    p.in_async = saved_async
+    p.in_gen_params = saved_gp
+    p.in_async_params = saved_ap
     p.loops = saved_loops
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
     p.functions = p.functions - 1
+    let anames: Vec<str> = []
+    for prm in params { p.pattern_names(prm.pattern, mut anames) }
+    p.check_duplicate_names(anames)?
     if !expression_body { p.check_strict_params(params, body)? }
-    p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body, strict: p.in_class > 0 }))
+    let is_strict = p.in_class > 0 || (!expression_body && p.block_has_use_strict(body_start))
+    p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body, strict: is_strict, is_async }))
 }
 
 // ---------------------------------------------------------------- statements
@@ -894,7 +1048,13 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_kw("const") { return p.var_statement(.Const)? }
     if p.is_kw("function") {
         let _ = p.next()
-        return p.function_rest(false)?
+        return p.function_rest(false, false)?
+    }
+    if p.is_ident_named("async") && p.is_kw_at(1, "function") && !p.toks[p.pos + 1].newline_before {
+        let _ = p.next()
+        let _ = p.next()
+        if p.is_punct("*") { fail p.error("async generator functions are not supported yet") }
+        return p.function_rest(false, true)?
     }
     if p.is_kw("if") { return p.if_statement()? }
     if p.is_kw("while") { return p.while_statement()? }
@@ -919,6 +1079,8 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
     // Labeled statement.
     if p.kind() == .Ident && p.is_punct_at(1, ":") {
         let label = p.next().text
+        if p.in_generator && label == "yield" { fail p.error("'yield' cannot be used as a label in a generator") }
+        if p.in_async && label == "await" { fail p.error("'await' cannot be used as a label in an async function") }
         let _ = p.next()
         for l in p.labels {
             if l == label { fail p.error("duplicate label") }
@@ -927,6 +1089,7 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
         p.labels.push(label.clone())
         p.label_on_loop.push(on_loop)
         let body = p.statement()?
+        p.reject_lexical_or_special_decl(body)?
         p.labels.truncate(p.labels.len() - 1)
         p.label_on_loop.truncate(p.label_on_loop.len() - 1)
         return p.add(.Labeled { label, body })
@@ -934,6 +1097,15 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
     let e = p.expression()?
     p.semicolon()?
     p.add(.ExprStmt(e))
+}
+
+/// Rejects generator/async function declarations in single-statement positions (if/while/for/labeled).
+priv fn Parser.reject_lexical_or_special_decl(p: Parser, id: u32) -> () fails { SyntaxError } {
+    if p.nodes[id.to_u64()].clone() is .Function(f) {
+        if f.is_generator || f.is_async {
+            fail p.error("generator or async function declaration is not allowed in single-statement context")
+        }
+    }
 }
 
 /// `let` starts a declaration when followed by a binding name, '[' or '{'.
@@ -982,10 +1154,13 @@ priv fn Parser.if_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     let cond = p.expression()?
     p.expect_punct(")")?
     let cons = p.statement()?
+    p.reject_lexical_or_special_decl(cons)?
     let alt: Option<u32> = .None
     if p.is_kw("else") {
         let _ = p.next()
-        alt = .Some(p.statement()?)
+        let a = p.statement()?
+        p.reject_lexical_or_special_decl(a)?
+        alt = .Some(a)
     }
     p.add(.If { cond, cons, alt: move alt })
 }
@@ -998,6 +1173,7 @@ priv fn Parser.while_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     p.loops = p.loops + 1
     let body = p.statement()?
     p.loops = p.loops - 1
+    p.reject_lexical_or_special_decl(body)?
     p.add(.While { cond, body })
 }
 
@@ -1006,6 +1182,7 @@ priv fn Parser.do_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     p.loops = p.loops + 1
     let body = p.statement()?
     p.loops = p.loops - 1
+    p.reject_lexical_or_special_decl(body)?
     if !p.is_kw("while") { fail p.error_here("'while'") }
     let _ = p.next()
     p.expect_punct("(")?
@@ -1232,9 +1409,15 @@ priv fn Parser.accessor_kind(p: Parser) -> Option<PropKind> {
 
 /// True when the token can be a binding identifier (identifier or non-reserved word).
 priv fn Parser.at_binding_name(p: Parser) -> bool {
-    if p.kind() == .Ident { return true }
+    if p.kind() == .Ident {
+        let t = p.text()
+        if (p.in_generator || p.in_gen_params) && t == "yield" { return false }
+        if (p.in_async || p.in_async_params) && t == "await" { return false }
+        return true
+    }
     if p.kind() == .Keyword {
         let t = p.text()
+        if (p.in_generator || p.in_gen_params) && t == "yield" { return false }
         return t == "let" || t == "yield"
     }
     false
@@ -1550,6 +1733,21 @@ priv fn Parser.check_rest_comma(p: Parser, id: u32) -> () fails { SyntaxError } 
     }
 }
 
+/// True when a block starting at '{' (token index start) has an unescaped "use strict" directive.
+priv fn Parser.block_has_use_strict(p: Parser, start: u64) -> bool {
+    let i = start + 1
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind != .Str { return false }
+        let next_is_sep = i + 1 >= p.toks.len() || p.toks[i + 1].text == ";" || p.toks[i + 1].text == "}" || p.toks[i + 1].newline_before
+        if !next_is_sep { return false }
+        if t.text == "\"use strict\"" || t.text == "'use strict'" { return true }
+        i = i + 1
+        if i < p.toks.len() && p.toks[i].text == ";" { i = i + 1 }
+    }
+    false
+}
+
 /// True when the function body starts with a "use strict" directive.
 priv fn Parser.body_use_strict(p: Parser, body: u32) -> bool {
     let stmts = match p.nodes[body.to_u64()].clone() {
@@ -1646,18 +1844,24 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
             let _ = p.next()
             is_static = true
         }
-        if p.is_punct("*") {
-            p.in_class = p.in_class - 1
-            fail p.error("generator methods are not supported yet")
-        }
-        if p.is_ident_named("async") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.toks[p.pos + 1].newline_before {
-            p.in_class = p.in_class - 1
-            fail p.error("async methods are not supported yet")
+        let is_gen = false
+        let is_async = false
+        if p.eat_punct("*") {
+            is_gen = true
+        } else if p.is_ident_named("async") && p.pos + 1 < p.toks.len() && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") && !p.toks[p.pos + 1].newline_before {
+            let _ = p.next()
+            if p.is_punct("*") {
+                p.in_class = p.in_class - 1
+                fail p.error("async generator methods are not supported yet")
+            }
+            is_async = true
         }
         let kind = PropKind.Method
-        if p.accessor_kind() is .Some(ak) {
-            let _ = p.next()
-            kind = ak
+        if !is_gen && !is_async {
+            if p.accessor_kind() is .Some(ak) {
+                let _ = p.next()
+                kind = ak
+            }
         }
         let (key, computed, key_expr) = p.property_key()?
         if !p.is_punct("(") {
@@ -1666,9 +1870,9 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
         }
         let is_ctor = !is_static && !computed && key == "constructor"
         if is_ctor {
-            if kind != .Method {
+            if kind != .Method || is_gen || is_async {
                 p.in_class = p.in_class - 1
-                fail p.error("class constructor may not be an accessor")
+                fail p.error("class constructor may not be an accessor, generator, or async method")
             }
             if has_ctor {
                 p.in_class = p.in_class - 1
@@ -1680,7 +1884,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
             p.in_class = p.in_class - 1
             fail p.error("classes may not have a static property named 'prototype'")
         }
-        let fn_node = p.method_function_with(true, is_ctor && derived)?
+        let fn_node = p.method_function_ext(true, is_ctor && derived, is_gen, is_async)?
         if kind == .Get || kind == .Set { p.check_accessor_params(kind, fn_node)? }
         body.push(ClassElem { key, key_expr, computed, is_static, kind, value: fn_node })
     }

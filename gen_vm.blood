@@ -1,0 +1,1576 @@
+namespace sangre_js
+
+/// Bytecode instruction for the explicit-stack VM used exclusively by
+/// generator and async function bodies.
+pub enum Op {
+    /// Evaluates a pure AST expression (containing no yield/await) with eval_expr.
+    EvalExpr(u32),
+    PushUndef,
+    PushVal(Value),
+    PushStr(str),
+    Pop,
+    Dup,
+    Swap,
+
+    // Environments and bindings
+    PushEnv { var_scope: bool },
+    PopEnv,
+    HoistBlock(Vec<u32>),
+    CloneLoopEnv(Vec<str>),
+    Bind { name: str, mode: BindMode },
+    BindPattern { pat: u32, kind: BindKind },
+    GetVar(str),
+    SetVar { name: str, op: str },
+
+    // Expressions containing yield/await
+    Unary(str),
+    Binary(str),
+    GetProp { computed: bool, name: str },
+    SetProp { computed: bool, name: str, op: str },
+    DeleteProp { computed: bool, name: str },
+    UpdateVar { name: str, op: str, prefix: bool },
+    UpdateProp { computed: bool, name: str, op: str, prefix: bool },
+    Call { argc: u64, has_this: bool },
+    CallSpread { has_this: bool },
+    New { argc: u64 },
+    NewSpread,
+    NewEmptyArray,
+    ArrayPush,
+    ArrayPushHole,
+    ArraySpread,
+    NewEmptyObject,
+    ObjSetData { name: str, computed: bool },
+    ObjSpread,
+    ObjSetAccessor { kind: PropKind, name: str, computed: bool },
+    ConcatStr(u64),
+
+    // Control flow
+    Jump(u64),
+    JumpIfFalse(u64),
+    JumpIfTrue(u64),
+    JumpIfFalseKeep(u64),
+    JumpIfTrueKeep(u64),
+    JumpIfNotNullishKeep(u64),
+    StrictEqCase(u64),
+    UnwindJump { target: u64, handler_depth: u64, env_depth: u64 },
+
+    // Exception, finally, and iterator handlers
+    PushHandler { kind: u8, catch_pc: u64, finally_pc: u64 },
+    PopHandler,
+    BindCatch(Option<u32>),
+    EnterFinally,
+    EndFinally,
+    Throw,
+    Return,
+
+    // Loops
+    ForOfInit,
+    ForOfNext(u64),
+    ForInInit,
+    ForInNext(u64),
+
+    // Suspension
+    Yield,
+    YieldStar,
+    Await,
+}
+
+@derive(Copy)
+pub struct GenHandler {
+    /// 0 = Try, 1 = ForOf
+    pub kind: u8 = 0,
+    pub catch_pc: u64 = 0,
+    pub finally_pc: u64 = 0,
+    pub stack_depth: u64 = 0,
+    pub env_depth: u64 = 0,
+    pub pending_depth: u64 = 0,
+    pub iter_depth: u64 = 0,
+    pub in_finally: bool = false,
+}
+
+@derive(Copy)
+pub enum Pending {
+    Normal,
+    Return(Value),
+    Throw(Value),
+    Jump { target: u64, handler_depth: u64, env_depth: u64 },
+}
+
+/// Resumable execution state for a generator or async function invocation.
+pub struct GenState {
+    /// 0 = suspendedStart, 1 = suspendedYield, 2 = executing, 3 = completed.
+    pub state: u8 = 0,
+    /// True for async functions, false for generators.
+    pub is_async: bool = false,
+    /// Program index (it.src) this function belongs to.
+    pub source: u32 = 0,
+    pub code: Vec<Op> = [],
+    pub pc: u64 = 0,
+    pub stack: Vec<Value> = [],
+    pub envs: Vec<u32> = [],
+    pub handlers: Vec<GenHandler> = [],
+    pub pending: Vec<Pending> = [],
+    pub iters: Vec<IteratorRecord> = [],
+    pub for_in_keys: Vec<Vec<str>> = [],
+    /// Active delegated iterator for `yield*`.
+    pub delegate: Option<IteratorRecord> = .None,
+    /// Promise object id for async functions.
+    pub async_promise: u32 = 0,
+}
+
+/// Result of stepping the generator/async VM until suspension or completion.
+@derive(Copy)
+pub enum StepResult {
+    Yielded(Value),
+    /// Direct iterator result object from `yield*`.
+    YieldedRaw(Value),
+    Awaited(Value),
+    Returned(Value),
+    Threw(Value),
+}
+
+// ------------------------------------------------------------ suspend detection
+
+/// True when an AST subtree contains `yield` or `await` (not crossing nested function boundaries).
+pub fn node_has_suspend(prog: Program, id: u32) -> bool {
+    match prog.node(id) {
+        .Yield { .. } | .Await(_) => true,
+        .Function(_) | .FunctionExpr(_) => false,
+        .Program(s) | .Block(s) | .Seq(s) => {
+            for x in s { if node_has_suspend(prog, x) { return true } }
+            false
+        },
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                if d.target != 0 && node_has_suspend(prog, d.target) { return true }
+                if d.init is .Some(e) && node_has_suspend(prog, e) { return true }
+            }
+            false
+        },
+        .Return(v) => if v is .Some(e) { node_has_suspend(prog, e) } else { false },
+        .If { cond, cons, alt } => {
+            node_has_suspend(prog, cond) || node_has_suspend(prog, cons) || (if alt is .Some(a) { node_has_suspend(prog, a) } else { false })
+        },
+        .While { cond, body } | .DoWhile { body, cond } => node_has_suspend(prog, cond) || node_has_suspend(prog, body),
+        .For { init, cond, update, body } => {
+            (if init is .Some(x) { node_has_suspend(prog, x) } else { false })
+                || (if cond is .Some(x) { node_has_suspend(prog, x) } else { false })
+                || (if update is .Some(x) { node_has_suspend(prog, x) } else { false })
+                || node_has_suspend(prog, body)
+        },
+        .ForIn { left, right, body, .. } => node_has_suspend(prog, left) || node_has_suspend(prog, right) || node_has_suspend(prog, body),
+        .Throw(e) | .ExprStmt(e) | .Spread(e) => node_has_suspend(prog, e),
+        .Try { block, catch_body, finally_body, .. } => {
+            node_has_suspend(prog, block)
+                || (if catch_body is .Some(c) { node_has_suspend(prog, c) } else { false })
+                || (if finally_body is .Some(f) { node_has_suspend(prog, f) } else { false })
+        },
+        .Switch { cond, cases } => {
+            if node_has_suspend(prog, cond) { return true }
+            for c in cases {
+                if c.cond is .Some(ce) && node_has_suspend(prog, ce) { return true }
+                for s in c.body { if node_has_suspend(prog, s) { return true } }
+            }
+            false
+        },
+        .Labeled { body, .. } => node_has_suspend(prog, body),
+        .Template { exprs, .. } => {
+            for e in exprs { if node_has_suspend(prog, e) { return true } }
+            false
+        },
+        .Array(items) => {
+            for item in items {
+                if item is .Some(e) && node_has_suspend(prog, e) { return true }
+            }
+            false
+        },
+        .Object(props) => {
+            for pr in props {
+                if pr.computed && node_has_suspend(prog, pr.key_expr) { return true }
+                if node_has_suspend(prog, pr.value) { return true }
+            }
+            false
+        },
+        .Unary { arg, .. } | .Update { arg, .. } => node_has_suspend(prog, arg),
+        .Binary { left, right, .. } => node_has_suspend(prog, left) || node_has_suspend(prog, right),
+        .Assign { target, value, .. } => node_has_suspend(prog, target) || node_has_suspend(prog, value),
+        .Cond { cond, cons, alt } => node_has_suspend(prog, cond) || node_has_suspend(prog, cons) || node_has_suspend(prog, alt),
+        .Member { object, property, computed } => node_has_suspend(prog, object) || (computed && node_has_suspend(prog, property)),
+        .Call { callee, args } | .New { callee, args } => {
+            if node_has_suspend(prog, callee) { return true }
+            for a in args { if node_has_suspend(prog, a) { return true } }
+            false
+        },
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) {
+                    if node_has_suspend(prog, el.target) { return true }
+                    if el.default is .Some(d) && node_has_suspend(prog, d) { return true }
+                }
+            }
+            false
+        },
+        .PatObject(elems) => {
+            for el in elems {
+                if el.computed && node_has_suspend(prog, el.key_expr) { return true }
+                if node_has_suspend(prog, el.target) { return true }
+                if el.default is .Some(d) && node_has_suspend(prog, d) { return true }
+            }
+            false
+        },
+        .ClassDecl(c) | .ClassExpr(c) => {
+            if c.super_class is .Some(sc) && node_has_suspend(prog, sc) { return true }
+            for el in c.body {
+                if el.computed && node_has_suspend(prog, el.key_expr) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// ------------------------------------------------------------ compiler
+
+priv struct LoopCtx {
+    label: str = "",
+    is_loop: bool = false,
+    handler_depth: u64 = 0,
+    env_depth: u64 = 0,
+    break_patches: Vec<u64> = [],
+    cont_patches: Vec<u64> = [],
+}
+
+priv struct GenCompiler {
+    prog: Program,
+    code: Vec<Op> = [],
+    loops: Vec<LoopCtx> = [],
+    handler_depth: u64 = 0,
+    env_depth: u64 = 1,
+}
+
+priv fn GenCompiler.emit(mut c: GenCompiler, move op: Op) -> u64 {
+    let idx = c.code.len()
+    c.code.push(op)
+    idx
+}
+
+priv fn GenCompiler.patch_jump(mut c: GenCompiler, idx: u64, target: u64) {
+    match c.code[idx] {
+        .Jump(_) => c.code[idx] = .Jump(target),
+        .JumpIfFalse(_) => c.code[idx] = .JumpIfFalse(target),
+        .JumpIfTrue(_) => c.code[idx] = .JumpIfTrue(target),
+        .JumpIfFalseKeep(_) => c.code[idx] = .JumpIfFalseKeep(target),
+        .JumpIfTrueKeep(_) => c.code[idx] = .JumpIfTrueKeep(target),
+        .JumpIfNotNullishKeep(_) => c.code[idx] = .JumpIfNotNullishKeep(target),
+        .StrictEqCase(_) => c.code[idx] = .StrictEqCase(target),
+        .ForOfNext(_) => c.code[idx] = .ForOfNext(target),
+        .ForInNext(_) => c.code[idx] = .ForInNext(target),
+        .UnwindJump { handler_depth, env_depth, .. } => c.code[idx] = .UnwindJump { target, handler_depth, env_depth },
+        _ => {},
+    }
+}
+
+priv fn GenCompiler.patch_handler(mut c: GenCompiler, idx: u64, catch_pc: u64, finally_pc: u64) {
+    if c.code[idx] is .PushHandler { kind, .. } {
+        c.code[idx] = .PushHandler { kind, catch_pc, finally_pc }
+    }
+}
+
+/// Compiles a generator or async function body into bytecode ops.
+pub fn compile_gen_body(prog: Program, body: u32, expression_body: bool) -> Vec<Op> {
+    let c = GenCompiler { prog: prog.clone() }
+    if expression_body {
+        c.compile_expr(body)
+        let _ = c.emit(.Return)
+    } else {
+        match c.prog.node(body) {
+            .Block(stmts) => {
+                for s in stmts { c.compile_stmt(s, "") }
+            },
+            _ => c.compile_stmt(body, ""),
+        }
+        let _ = c.emit(.PushUndef)
+        let _ = c.emit(.Return)
+    }
+    c.code
+}
+
+priv fn GenCompiler.compile_stmt(mut c: GenCompiler, id: u32, label: str) {
+    match c.prog.node(id) {
+        .Empty | .Debugger | .Function(_) => {},
+        .Block(stmts) => {
+            let _ = c.emit(.PushEnv { var_scope: false })
+            c.env_depth = c.env_depth + 1
+            let _ = c.emit(.HoistBlock(stmts.clone()))
+            for s in stmts { c.compile_stmt(s, "") }
+            let _ = c.emit(.PopEnv)
+            c.env_depth = c.env_depth - 1
+        },
+        .VarDecl { kind, decls } => {
+            c.compile_var_decl(kind, decls)
+        },
+        .ExprStmt(e) => {
+            c.compile_expr(e)
+            let _ = c.emit(.Pop)
+        },
+        .Return(opt) => {
+            if opt is .Some(e) {
+                c.compile_expr(e)
+            } else {
+                let _ = c.emit(.PushUndef)
+            }
+            let _ = c.emit(.Return)
+        },
+        .Throw(e) => {
+            c.compile_expr(e)
+            let _ = c.emit(.Throw)
+        },
+        .If { cond, cons, alt } => {
+            c.compile_expr(cond)
+            let j_false = c.emit(.JumpIfFalse(0))
+            c.compile_stmt(cons, "")
+            if alt is .Some(a) {
+                let j_end = c.emit(.Jump(0))
+                let alt_pc = c.code.len()
+                c.patch_jump(j_false, alt_pc)
+                c.compile_stmt(a, "")
+                let end_pc = c.code.len()
+                c.patch_jump(j_end, end_pc)
+            } else {
+                let end_pc = c.code.len()
+                c.patch_jump(j_false, end_pc)
+            }
+        },
+        .While { cond, body } => {
+            let start = c.code.len()
+            c.loops.push(LoopCtx { label: label.clone(), is_loop: true, handler_depth: c.handler_depth, env_depth: c.env_depth })
+            c.compile_expr(cond)
+            let j_exit = c.emit(.JumpIfFalse(0))
+            c.compile_stmt(body, "")
+            let _ = c.emit(.Jump(start))
+            let end_pc = c.code.len()
+            c.patch_jump(j_exit, end_pc)
+            let ctx = c.pop_loop()
+            for idx in ctx.cont_patches { c.patch_jump(idx, start) }
+            for idx in ctx.break_patches { c.patch_jump(idx, end_pc) }
+        },
+        .DoWhile { body, cond } => {
+            let start = c.code.len()
+            c.loops.push(LoopCtx { label: label.clone(), is_loop: true, handler_depth: c.handler_depth, env_depth: c.env_depth })
+            c.compile_stmt(body, "")
+            let cont_pc = c.code.len()
+            c.compile_expr(cond)
+            let _ = c.emit(.JumpIfTrue(start))
+            let end_pc = c.code.len()
+            let ctx = c.pop_loop()
+            for idx in ctx.cont_patches { c.patch_jump(idx, cont_pc) }
+            for idx in ctx.break_patches { c.patch_jump(idx, end_pc) }
+        },
+        .For { init, cond, update, body } => {
+            let lex_names = c.for_lexical_names(init)
+            let has_lex = lex_names.len() > 0
+            if has_lex {
+                let _ = c.emit(.PushEnv { var_scope: false })
+                c.env_depth = c.env_depth + 1
+            }
+            if init is .Some(i) {
+                match c.prog.node(i) {
+                    .VarDecl { kind, decls } => c.compile_var_decl(kind, decls),
+                    _ => {
+                        c.compile_expr(i)
+                        let _ = c.emit(.Pop)
+                    },
+                }
+            }
+            c.loops.push(LoopCtx { label: label.clone(), is_loop: true, handler_depth: c.handler_depth, env_depth: c.env_depth })
+            let cond_pc = c.code.len()
+            let j_exit: Option<u64> = if cond is .Some(ce) {
+                c.compile_expr(ce)
+                .Some(c.emit(.JumpIfFalse(0)))
+            } else { .None }
+            c.compile_stmt(body, "")
+            let cont_pc = c.code.len()
+            if has_lex { let _ = c.emit(.CloneLoopEnv(lex_names)) }
+            if update is .Some(u) {
+                c.compile_expr(u)
+                let _ = c.emit(.Pop)
+            }
+            let _ = c.emit(.Jump(cond_pc))
+            let end_pc = c.code.len()
+            if j_exit is .Some(jx) { c.patch_jump(jx, end_pc) }
+            let ctx = c.pop_loop()
+            for idx in ctx.cont_patches { c.patch_jump(idx, cont_pc) }
+            for idx in ctx.break_patches { c.patch_jump(idx, end_pc) }
+            if has_lex {
+                let _ = c.emit(.PopEnv)
+                c.env_depth = c.env_depth - 1
+            }
+        },
+        .ForIn { left, right, body, of_loop } => {
+            c.compile_expr(right)
+            if of_loop {
+                let _ = c.emit(.ForOfInit)
+                c.handler_depth = c.handler_depth + 1
+            } else {
+                let _ = c.emit(.ForInInit)
+            }
+            let start = c.code.len()
+            c.loops.push(LoopCtx { label: label.clone(), is_loop: true, handler_depth: c.handler_depth, env_depth: c.env_depth })
+            let j_exit = if of_loop { c.emit(.ForOfNext(0)) } else { c.emit(.ForInNext(0)) }
+            let pushed = c.compile_for_in_bind(left)
+            c.compile_stmt(body, "")
+            if pushed {
+                let _ = c.emit(.PopEnv)
+                c.env_depth = c.env_depth - 1
+            }
+            let _ = c.emit(.Jump(start))
+            let end_pc = c.code.len()
+            c.patch_jump(j_exit, end_pc)
+            if of_loop { c.handler_depth = c.handler_depth - 1 }
+            let ctx = c.pop_loop()
+            for idx in ctx.cont_patches { c.patch_jump(idx, start) }
+            for idx in ctx.break_patches {
+                // Breaking out of for-of must unwind its ForOf handler (handler_depth - 1).
+                let target_hd = if of_loop { c.handler_depth } else { ctx.handler_depth }
+                c.code[idx] = .UnwindJump { target: end_pc, handler_depth: target_hd, env_depth: ctx.env_depth }
+            }
+        },
+        .Switch { cond, cases } => {
+            c.compile_expr(cond)
+            c.loops.push(LoopCtx { label: label.clone(), is_loop: false, handler_depth: c.handler_depth, env_depth: c.env_depth })
+            let case_jumps: Vec<u64> = []
+            let def_idx: Option<u64> = .None
+            for i in 0..cases.len() {
+                if cases[i].cond is .Some(ce) {
+                    c.compile_expr(ce)
+                    case_jumps.push(c.emit(.StrictEqCase(0)))
+                } else {
+                    def_idx = .Some(i)
+                    case_jumps.push(0)
+                }
+            }
+            let _ = c.emit(.Pop) // pop switch discriminant if no case matched
+            let j_default = c.emit(.Jump(0))
+            let def_pc: u64 = 0
+            for i in 0..cases.len() {
+                let body_pc = c.code.len()
+                if cases[i].cond is .Some(_) {
+                    c.patch_jump(case_jumps[i], body_pc)
+                } else {
+                    def_pc = body_pc
+                }
+                for s in cases[i].body { c.compile_stmt(s, "") }
+            }
+            let end_pc = c.code.len()
+            if def_idx is .Some(_) {
+                c.patch_jump(j_default, def_pc)
+            } else {
+                c.patch_jump(j_default, end_pc)
+            }
+            let ctx = c.pop_loop()
+            for idx in ctx.break_patches { c.patch_jump(idx, end_pc) }
+        },
+        .Try { block, catch_param, catch_body, finally_body } => {
+            let has_finally = finally_body is .Some(_)
+            let h_idx = c.emit(.PushHandler { kind: 0, catch_pc: 0, finally_pc: 0 })
+            c.handler_depth = c.handler_depth + 1
+            c.compile_stmt(block, "")
+            let j_after_try: u64 = 0
+            if has_finally {
+                let _ = c.emit(.EnterFinally)
+                j_after_try = c.emit(.Jump(0))
+            } else {
+                let _ = c.emit(.PopHandler)
+                j_after_try = c.emit(.Jump(0))
+            }
+            let catch_pc: u64 = 0
+            if catch_body is .Some(cb) {
+                catch_pc = c.code.len()
+                let _ = c.emit(.PushEnv { var_scope: false })
+                c.env_depth = c.env_depth + 1
+                let _ = c.emit(.BindCatch(catch_param))
+                c.compile_stmt(cb, "")
+                let _ = c.emit(.PopEnv)
+                c.env_depth = c.env_depth - 1
+                if has_finally {
+                    let _ = c.emit(.EnterFinally)
+                }
+            }
+            let finally_pc: u64 = 0
+            if finally_body is .Some(fb) {
+                finally_pc = c.code.len()
+                c.patch_jump(j_after_try, finally_pc)
+                c.compile_stmt(fb, "")
+                let _ = c.emit(.EndFinally)
+            } else {
+                let end_pc = c.code.len()
+                c.patch_jump(j_after_try, end_pc)
+            }
+            c.handler_depth = c.handler_depth - 1
+            c.patch_handler(h_idx, catch_pc, finally_pc)
+        },
+        .Labeled { label: lbl, body } => {
+            match c.prog.node(body) {
+                .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .Switch { .. } => {
+                    c.compile_stmt(body, lbl)
+                },
+                _ => {
+                    c.loops.push(LoopCtx { label: lbl, is_loop: false, handler_depth: c.handler_depth, env_depth: c.env_depth })
+                    c.compile_stmt(body, "")
+                    let end_pc = c.code.len()
+                    let ctx = c.pop_loop()
+                    for idx in ctx.break_patches { c.patch_jump(idx, end_pc) }
+                },
+            }
+        },
+        .Break => c.emit_jump(true, ""),
+        .Continue => c.emit_jump(false, ""),
+        .Jump { is_break, label: lbl } => {
+            let target_lbl = if lbl is .Some(s) { s } else { "" }
+            c.emit_jump(is_break, target_lbl)
+        },
+        .ClassDecl(_) => {
+            let _ = c.emit(.EvalExpr(id))
+            let _ = c.emit(.Pop)
+        },
+        _ => {
+            c.compile_expr(id)
+            let _ = c.emit(.Pop)
+        },
+    }
+}
+
+priv fn GenCompiler.pop_loop(mut c: GenCompiler) -> LoopCtx {
+    let idx = c.loops.len() - 1
+    let ctx = c.loops[idx].clone()
+    c.loops.truncate(idx)
+    ctx
+}
+
+priv fn GenCompiler.emit_jump(mut c: GenCompiler, is_break: bool, label: str) {
+    let i = c.loops.len()
+    while i > 0 {
+        i = i - 1
+        let matched = if !label.is_empty() {
+            c.loops[i].label == label
+        } else if is_break {
+            true
+        } else {
+            c.loops[i].is_loop
+        }
+        if matched {
+            let hd = c.loops[i].handler_depth
+            let ed = c.loops[i].env_depth
+            let idx = c.emit(.UnwindJump { target: 0, handler_depth: hd, env_depth: ed })
+            if is_break {
+                c.loops[i].break_patches.push(idx)
+            } else {
+                c.loops[i].cont_patches.push(idx)
+            }
+            return
+        }
+    }
+}
+
+priv fn GenCompiler.for_lexical_names(c: GenCompiler, init: Option<u32>) -> Vec<str> {
+    let names: Vec<str> = []
+    if init is .Some(i) {
+        if c.prog.node(i) is .VarDecl { kind, decls } {
+            if kind == .Let || kind == .Const {
+                for d in decls {
+                    if !d.name.is_empty() {
+                        names.push(d.name.clone())
+                    } else if d.target != 0 {
+                        pattern_bound_names(c.prog, d.target, mut names)
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn GenCompiler.compile_var_decl(mut c: GenCompiler, kind: DeclKind, decls: Vec<Declarator>) {
+    let bmode = match kind {
+        .Var => BindMode.Mutable,
+        .Let => BindMode.Mutable,
+        .Const => BindMode.Constant,
+    }
+    let bkind = match kind {
+        .Var => BindKind.Var,
+        .Let => BindKind.LexInit,
+        .Const => BindKind.ConstInit,
+    }
+    for d in decls {
+        if d.init is .Some(init_expr) {
+            c.compile_expr(init_expr)
+            if !d.name.is_empty() {
+                if kind == .Var {
+                    let _ = c.emit(.SetVar { name: d.name.clone(), op: "=" })
+                    let _ = c.emit(.Pop)
+                } else {
+                    let _ = c.emit(.Bind { name: d.name.clone(), mode: bmode })
+                }
+            } else if d.target != 0 {
+                let _ = c.emit(.BindPattern { pat: d.target, kind: bkind })
+            } else {
+                let _ = c.emit(.Pop)
+            }
+        } else if kind != .Var {
+            let _ = c.emit(.PushUndef)
+            if !d.name.is_empty() {
+                let _ = c.emit(.Bind { name: d.name.clone(), mode: bmode })
+            } else if d.target != 0 {
+                let _ = c.emit(.BindPattern { pat: d.target, kind: bkind })
+            } else {
+                let _ = c.emit(.Pop)
+            }
+        }
+    }
+}
+
+/// Compiles binding of a for-in / for-of iteration value (already on top of stack).
+/// Returns true if a per-iteration lexical env was pushed.
+priv fn GenCompiler.compile_for_in_bind(mut c: GenCompiler, left: u32) -> bool {
+    match c.prog.node(left) {
+        .VarDecl { kind, decls } => {
+            let pushed = kind == .Let || kind == .Const
+            if pushed {
+                let _ = c.emit(.PushEnv { var_scope: false })
+                c.env_depth = c.env_depth + 1
+            }
+            if decls.len() > 0 {
+                let d = decls[0].clone()
+                let bmode = if kind == .Const { BindMode.Constant } else { BindMode.Mutable }
+                let bkind = match kind { .Var => BindKind.Var, .Let => BindKind.LexInit, .Const => BindKind.ConstInit }
+                if !d.name.is_empty() {
+                    if kind == .Var {
+                        let _ = c.emit(.SetVar { name: d.name, op: "=" })
+                        let _ = c.emit(.Pop)
+                    } else {
+                        let _ = c.emit(.Bind { name: d.name, mode: bmode })
+                    }
+                } else if d.target != 0 {
+                    let _ = c.emit(.BindPattern { pat: d.target, kind: bkind })
+                } else {
+                    let _ = c.emit(.Pop)
+                }
+            } else {
+                let _ = c.emit(.Pop)
+            }
+            pushed
+        },
+        .Ident(name) => {
+            let _ = c.emit(.SetVar { name, op: "=" })
+            let _ = c.emit(.Pop)
+            false
+        },
+        .PatArray(_) | .PatObject(_) => {
+            let _ = c.emit(.BindPattern { pat: left, kind: .Assign })
+            false
+        },
+        _ => {
+            let _ = c.emit(.Pop)
+            false
+        },
+    }
+}
+
+priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
+    // Fast path: any pure expression subtree without yield/await delegates directly to eval_expr.
+    if !node_has_suspend(c.prog, id) {
+        let _ = c.emit(.EvalExpr(id))
+        return
+    }
+    match c.prog.node(id) {
+        .Yield { arg, delegate } => {
+            if arg is .Some(a) {
+                c.compile_expr(a)
+            } else {
+                let _ = c.emit(.PushUndef)
+            }
+            if delegate {
+                let _ = c.emit(.YieldStar)
+            } else {
+                let _ = c.emit(.Yield)
+            }
+        },
+        .Await(a) => {
+            c.compile_expr(a)
+            let _ = c.emit(.Await)
+        },
+        .Seq(items) => {
+            for i in 0..items.len() {
+                c.compile_expr(items[i])
+                if i + 1 < items.len() { let _ = c.emit(.Pop) }
+            }
+            if items.len() == 0 { let _ = c.emit(.PushUndef) }
+        },
+        .Unary { op, arg } => {
+            if op == "delete" {
+                if c.prog.node(arg) is .Member { object, property, computed } {
+                    c.compile_expr(object)
+                    if computed {
+                        c.compile_expr(property)
+                        let _ = c.emit(.DeleteProp { computed: true, name: "" })
+                    } else {
+                        let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                        let _ = c.emit(.DeleteProp { computed: false, name: pname })
+                    }
+                    return
+                }
+            }
+            c.compile_expr(arg)
+            let _ = c.emit(.Unary(op))
+        },
+        .Update { op, arg, prefix } => {
+            match c.prog.node(arg) {
+                .Ident(name) => { let _ = c.emit(.UpdateVar { name, op, prefix }) },
+                .Member { object, property, computed } => {
+                    c.compile_expr(object)
+                    if computed {
+                        c.compile_expr(property)
+                        let _ = c.emit(.UpdateProp { computed: true, name: "", op, prefix })
+                    } else {
+                        let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                        let _ = c.emit(.UpdateProp { computed: false, name: pname, op, prefix })
+                    }
+                },
+                _ => { let _ = c.emit(.EvalExpr(id)) },
+            }
+        },
+        .Binary { op, left, right } => {
+            if op == "&&" {
+                c.compile_expr(left)
+                let j = c.emit(.JumpIfFalseKeep(0))
+                let _ = c.emit(.Pop)
+                c.compile_expr(right)
+                let end_pc = c.code.len()
+                c.patch_jump(j, end_pc)
+            } else if op == "||" {
+                c.compile_expr(left)
+                let j = c.emit(.JumpIfTrueKeep(0))
+                let _ = c.emit(.Pop)
+                c.compile_expr(right)
+                let end_pc = c.code.len()
+                c.patch_jump(j, end_pc)
+            } else if op == "??" {
+                c.compile_expr(left)
+                let j = c.emit(.JumpIfNotNullishKeep(0))
+                let _ = c.emit(.Pop)
+                c.compile_expr(right)
+                let end_pc = c.code.len()
+                c.patch_jump(j, end_pc)
+            } else {
+                c.compile_expr(left)
+                c.compile_expr(right)
+                let _ = c.emit(.Binary(op))
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            c.compile_expr(cond)
+            let j_alt = c.emit(.JumpIfFalse(0))
+            c.compile_expr(cons)
+            let j_end = c.emit(.Jump(0))
+            let alt_pc = c.code.len()
+            c.patch_jump(j_alt, alt_pc)
+            c.compile_expr(alt)
+            let end_pc = c.code.len()
+            c.patch_jump(j_end, end_pc)
+        },
+        .Member { object, property, computed } => {
+            c.compile_expr(object)
+            if computed {
+                c.compile_expr(property)
+                let _ = c.emit(.GetProp { computed: true, name: "" })
+            } else {
+                let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                let _ = c.emit(.GetProp { computed: false, name: pname })
+            }
+        },
+        .Assign { op, target, value } => {
+            match c.prog.node(target) {
+                .Ident(name) => {
+                    c.compile_expr(value)
+                    let _ = c.emit(.SetVar { name, op })
+                },
+                .Member { object, property, computed } => {
+                    c.compile_expr(object)
+                    if computed {
+                        c.compile_expr(property)
+                        c.compile_expr(value)
+                        let _ = c.emit(.SetProp { computed: true, name: "", op })
+                    } else {
+                        let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                        c.compile_expr(value)
+                        let _ = c.emit(.SetProp { computed: false, name: pname, op })
+                    }
+                },
+                .PatArray(_) | .PatObject(_) => {
+                    c.compile_expr(value)
+                    let _ = c.emit(.Dup)
+                    let _ = c.emit(.BindPattern { pat: target, kind: .Assign })
+                },
+                _ => { let _ = c.emit(.EvalExpr(id)) },
+            }
+        },
+        .Call { callee, args } => {
+            let has_this = false
+            if c.prog.node(callee) is .Member { object, property, computed } {
+                has_this = true
+                c.compile_expr(object)
+                let _ = c.emit(.Dup)
+                if computed {
+                    c.compile_expr(property)
+                    let _ = c.emit(.GetProp { computed: true, name: "" })
+                } else {
+                    let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                    let _ = c.emit(.GetProp { computed: false, name: pname })
+                }
+            } else {
+                c.compile_expr(callee)
+            }
+            let has_spread = false
+            for a in args { if c.prog.node(a) is .Spread(_) { has_spread = true } }
+            if has_spread {
+                let _ = c.emit(.NewEmptyArray)
+                for a in args {
+                    if c.prog.node(a) is .Spread(se) {
+                        c.compile_expr(se)
+                        let _ = c.emit(.ArraySpread)
+                    } else {
+                        c.compile_expr(a)
+                        let _ = c.emit(.ArrayPush)
+                    }
+                }
+                let _ = c.emit(.CallSpread { has_this })
+            } else {
+                for a in args { c.compile_expr(a) }
+                let _ = c.emit(.Call { argc: args.len(), has_this })
+            }
+        },
+        .New { callee, args } => {
+            c.compile_expr(callee)
+            let has_spread = false
+            for a in args { if c.prog.node(a) is .Spread(_) { has_spread = true } }
+            if has_spread {
+                let _ = c.emit(.NewEmptyArray)
+                for a in args {
+                    if c.prog.node(a) is .Spread(se) {
+                        c.compile_expr(se)
+                        let _ = c.emit(.ArraySpread)
+                    } else {
+                        c.compile_expr(a)
+                        let _ = c.emit(.ArrayPush)
+                    }
+                }
+                let _ = c.emit(.NewSpread)
+            } else {
+                for a in args { c.compile_expr(a) }
+                let _ = c.emit(.New { argc: args.len() })
+            }
+        },
+        .Array(items) => {
+            let _ = c.emit(.NewEmptyArray)
+            for item in items {
+                match item {
+                    .None => { let _ = c.emit(.ArrayPushHole) },
+                    .Some(e) => {
+                        if c.prog.node(e) is .Spread(se) {
+                            c.compile_expr(se)
+                            let _ = c.emit(.ArraySpread)
+                        } else {
+                            c.compile_expr(e)
+                            let _ = c.emit(.ArrayPush)
+                        }
+                    },
+                }
+            }
+        },
+        .Object(props) => {
+            let _ = c.emit(.NewEmptyObject)
+            for pr in props {
+                if pr.key == "..." && c.prog.node(pr.value) is .Spread(se) {
+                    c.compile_expr(se)
+                    let _ = c.emit(.ObjSpread)
+                } else if pr.kind == .Get || pr.kind == .Set {
+                    if pr.computed { c.compile_expr(pr.key_expr) }
+                    c.compile_expr(pr.value)
+                    let _ = c.emit(.ObjSetAccessor { kind: pr.kind, name: pr.key.clone(), computed: pr.computed })
+                } else {
+                    if pr.computed { c.compile_expr(pr.key_expr) }
+                    c.compile_expr(pr.value)
+                    let _ = c.emit(.ObjSetData { name: pr.key.clone(), computed: pr.computed })
+                }
+            }
+        },
+        .Template { quasis, exprs } => {
+            let count: u64 = 0
+            for i in 0..quasis.len() {
+                if !quasis[i].is_empty() {
+                    let _ = c.emit(.PushStr(quasis[i].clone()))
+                    count = count + 1
+                }
+                if i < exprs.len() {
+                    c.compile_expr(exprs[i])
+                    count = count + 1
+                }
+            }
+            let _ = c.emit(.ConcatStr(count))
+        },
+        _ => {
+            let _ = c.emit(.EvalExpr(id))
+        },
+    }
+}
+
+// ------------------------------------------------------------ VM execution
+
+priv fn Interp.gen_pop(mut it: Interp, gid: u32) -> Value {
+    let g = gid.to_u64()
+    let n = it.rt.gens[g].stack.len()
+    if n == 0 { return .Undefined }
+    let v = it.rt.gens[g].stack[n - 1]
+    it.rt.gens[g].stack.truncate(n - 1)
+    v
+}
+
+priv fn Interp.gen_peek(it: Interp, gid: u32) -> Value {
+    let g = gid.to_u64()
+    let n = it.rt.gens[g].stack.len()
+    if n == 0 { return .Undefined }
+    it.rt.gens[g].stack[n - 1]
+}
+
+priv fn Interp.gen_env(it: Interp, gid: u32) -> u32 {
+    let g = gid.to_u64()
+    let n = it.rt.gens[g].envs.len()
+    if n == 0 { return it.rt.global_env }
+    it.rt.gens[g].envs[n - 1]
+}
+
+/// Unwinds handlers for an abrupt completion (Return, Throw, or Jump).
+/// Returns Some(StepResult) if the function finishes, or None if execution
+/// transferred to a catch or finally handler (or jump target).
+pub fn Interp.gen_unwind<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, comp: Pending) -> Option<StepResult> {
+    let g = gid.to_u64()
+    let cur = comp
+    loop {
+        let target_hd: u64 = match cur {
+            .Jump { handler_depth, .. } => handler_depth,
+            _ => 0,
+        }
+        if it.rt.gens[g].handlers.len() > target_hd {
+            let hidx = it.rt.gens[g].handlers.len() - 1
+            let h = it.rt.gens[g].handlers[hidx]
+            if h.kind == 1 {
+                // ForOf handler: pop handler and close active iterator.
+                it.rt.gens[g].handlers.truncate(hidx)
+                it.rt.gens[g].stack.truncate(h.stack_depth)
+                it.rt.gens[g].envs.truncate(h.env_depth)
+                let ilen = it.rt.gens[g].iters.len()
+                if ilen > 0 {
+                    let rec = it.rt.gens[g].iters[ilen - 1]
+                    it.rt.gens[g].iters.truncate(ilen - 1)
+                    let abrupt: Option<Thrown> = match cur {
+                        .Throw(tv) => .Some(Thrown { value: tv }),
+                        _ => .None,
+                    }
+                    let closed = try { it.iterator_close(mut host, rec, abrupt)? }
+                    if closed is .Err(e) {
+                        // For Throw, iterator_close already preserved the original throw;
+                        // for Return/Jump, a throw from return() replaces the completion.
+                        cur = .Throw(e.value)
+                    }
+                }
+                continue
+            }
+            // Try handler.
+            if h.in_finally {
+                // An abrupt completion inside a finally block overrides the saved pending completion.
+                it.rt.gens[g].handlers.truncate(hidx)
+                it.rt.gens[g].pending.truncate(h.pending_depth)
+                continue
+            }
+            if cur is .Throw(tv) && h.catch_pc != 0 {
+                it.rt.gens[g].stack.truncate(h.stack_depth)
+                it.rt.gens[g].envs.truncate(h.env_depth)
+                if h.finally_pc != 0 {
+                    it.rt.gens[g].handlers[hidx].catch_pc = 0
+                } else {
+                    it.rt.gens[g].handlers.truncate(hidx)
+                }
+                it.rt.gens[g].stack.push(tv)
+                it.rt.gens[g].pc = h.catch_pc
+                return .None
+            }
+            if h.finally_pc != 0 {
+                it.rt.gens[g].stack.truncate(h.stack_depth)
+                it.rt.gens[g].envs.truncate(h.env_depth)
+                it.rt.gens[g].handlers[hidx].catch_pc = 0
+                it.rt.gens[g].handlers[hidx].in_finally = true
+                it.rt.gens[g].handlers[hidx].pending_depth = it.rt.gens[g].pending.len()
+                it.rt.gens[g].pending.push(cur)
+                it.rt.gens[g].pc = h.finally_pc
+                return .None
+            }
+            it.rt.gens[g].handlers.truncate(hidx)
+            continue
+        }
+        // Reached target handler depth.
+        match cur {
+            .Normal => return .None,
+            .Return(v) => return .Some(.Returned(v)),
+            .Throw(e) => return .Some(.Threw(e)),
+            .Jump { target, env_depth, .. } => {
+                it.rt.gens[g].envs.truncate(env_depth)
+                it.rt.gens[g].pc = target
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+/// Runs the generator/async VM from its current pc until it yields, awaits, returns, or throws.
+pub fn Interp.gen_run<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32) -> StepResult {
+    let g = gid.to_u64()
+    let saved_src = it.src
+    it.src = it.rt.gens[g].source
+    let res = it.gen_run_loop(mut host, gid)
+    it.src = saved_src
+    res
+}
+
+priv fn Interp.gen_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32) -> StepResult {
+    let g = gid.to_u64()
+    loop {
+        let tick_res = try { it.tick(mut host)? }
+        if tick_res is .Err(t) {
+            if it.gen_unwind(mut host, gid, .Throw(t.value)) is .Some(sr) { return sr }
+            continue
+        }
+        let pc = it.rt.gens[g].pc
+        if pc >= it.rt.gens[g].code.len() { return .Returned(.Undefined) }
+        let op = it.rt.gens[g].code[pc].clone()
+        it.rt.gens[g].pc = pc + 1
+        let step_res = try { it.gen_exec_op(mut host, gid, op)? }
+        match step_res {
+            .Ok(.Some(sr)) => return sr,
+            .Ok(.None) => {},
+            .Err(t) => {
+                if it.gen_unwind(mut host, gid, .Throw(t.value)) is .Some(sr) { return sr }
+            },
+        }
+    }
+    .Returned(.Undefined)
+}
+
+priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, op: Op) -> Option<StepResult> fails { Thrown } {
+    let g = gid.to_u64()
+    let env = it.gen_env(gid)
+    match op {
+        .EvalExpr(node) => {
+            let v = it.eval_expr(mut host, node, env)?
+            it.rt.gens[g].stack.push(v)
+        },
+        .PushUndef => it.rt.gens[g].stack.push(.Undefined),
+        .PushVal(v) => it.rt.gens[g].stack.push(v),
+        .PushStr(s) => {
+            let v = it.rt.intern(s)
+            it.rt.gens[g].stack.push(v)
+        },
+        .Pop => { let _ = it.gen_pop(gid) },
+        .Dup => {
+            let v = it.gen_peek(gid)
+            it.rt.gens[g].stack.push(v)
+        },
+        .Swap => {
+            let b = it.gen_pop(gid)
+            let a = it.gen_pop(gid)
+            it.rt.gens[g].stack.push(b)
+            it.rt.gens[g].stack.push(a)
+        },
+        .PushEnv { var_scope } => {
+            let child = it.rt.new_env(.Some(env), var_scope)
+            it.rt.gens[g].envs.push(child)
+        },
+        .PopEnv => {
+            let n = it.rt.gens[g].envs.len()
+            if n > 1 { it.rt.gens[g].envs.truncate(n - 1) }
+        },
+        .HoistBlock(stmts) => {
+            let venv = it.var_env(mut host, env)
+            it.hoist(mut host, stmts, env, venv)
+        },
+        .CloneLoopEnv(names) => {
+            let parent = it.rt.envs[env.to_u64()].parent
+            let next_env = it.rt.new_env(parent, false)
+            for nm in names {
+                if it.rt.envs[env.to_u64()].vars.get_view(nm) is .Some(b) {
+                    it.rt.envs[next_env.to_u64()].vars.insert(nm.clone(), Binding { value: b.value, mutable: b.mutable, initialized: b.initialized })
+                }
+            }
+            let n = it.rt.gens[g].envs.len()
+            if n > 0 { it.rt.gens[g].envs[n - 1] = next_env }
+        },
+        .Bind { name, mode } => {
+            let v = it.gen_pop(gid)
+            it.create_binding(mut host, env, name, mode, v)
+        },
+        .BindPattern { pat, kind } => {
+            let v = it.gen_pop(gid)
+            it.bind_pattern(mut host, pat, v, env, kind)?
+        },
+        .GetVar(name) => {
+            let v = it.get_ident(mut host, env, name)?
+            it.rt.gens[g].stack.push(v)
+        },
+        .SetVar { name, op: aop } => {
+            let rhs = it.gen_pop(gid)
+            let v = if aop == "=" {
+                rhs
+            } else {
+                let cur = it.get_ident(mut host, env, name)?
+                it.gen_apply_compound(mut host, aop, cur, rhs)?
+            }
+            it.set_ident(mut host, env, name, v)?
+            it.rt.gens[g].stack.push(v)
+        },
+        .Unary(uop) => {
+            let v = it.gen_pop(gid)
+            let out = it.gen_apply_unary(mut host, uop, v)?
+            it.rt.gens[g].stack.push(out)
+        },
+        .Binary(bop) => {
+            let r = it.gen_pop(gid)
+            let l = it.gen_pop(gid)
+            let out = it.gen_apply_binary(mut host, bop, l, r)?
+            it.rt.gens[g].stack.push(out)
+        },
+        .GetProp { computed, name } => {
+            if computed {
+                let kv = it.gen_pop(gid)
+                let obj = it.gen_pop(gid)
+                let k = it.to_key(mut host, kv)?
+                let v = it.get_prop_key(mut host, obj, k)?
+                it.rt.gens[g].stack.push(v)
+            } else {
+                let obj = it.gen_pop(gid)
+                let v = it.get_property(mut host, obj, name)?
+                it.rt.gens[g].stack.push(v)
+            }
+        },
+        .SetProp { computed, name, op: aop } => {
+            let rhs = it.gen_pop(gid)
+            if computed {
+                let kv = it.gen_pop(gid)
+                let obj = it.gen_pop(gid)
+                let k = it.to_key(mut host, kv)?
+                let v = if aop == "=" {
+                    rhs
+                } else {
+                    let cur = it.get_prop_key(mut host, obj, k.clone())?
+                    it.gen_apply_compound(mut host, aop, cur, rhs)?
+                }
+                it.set_prop_key(mut host, obj, k, v)?
+                it.rt.gens[g].stack.push(v)
+            } else {
+                let obj = it.gen_pop(gid)
+                let v = if aop == "=" {
+                    rhs
+                } else {
+                    let cur = it.get_property(mut host, obj, name)?
+                    it.gen_apply_compound(mut host, aop, cur, rhs)?
+                }
+                it.set_property(mut host, obj, name, v)?
+                it.rt.gens[g].stack.push(v)
+            }
+        },
+        .DeleteProp { computed, name } => {
+            let ok = if computed {
+                let kv = it.gen_pop(gid)
+                let obj = it.gen_pop(gid)
+                let k = it.to_key(mut host, kv)?
+                if obj is .Obj(o) { it.rt.delete_own_key(o, k) } else { true }
+            } else {
+                let obj = it.gen_pop(gid)
+                if obj is .Obj(o) { it.rt.delete_own(o, name) } else { true }
+            }
+            it.rt.gens[g].stack.push(.Bool(ok))
+        },
+        .UpdateVar { name, op: uop, prefix } => {
+            let cur = it.get_ident(mut host, env, name)?
+            let n = it.to_number(mut host, cur)?
+            let next = if uop == "++" { n + 1.0 } else { n - 1.0 }
+            it.set_ident(mut host, env, name, .Num(next))?
+            it.rt.gens[g].stack.push(.Num(if prefix { next } else { n }))
+        },
+        .UpdateProp { computed, name, op: uop, prefix } => {
+            if computed {
+                let kv = it.gen_pop(gid)
+                let obj = it.gen_pop(gid)
+                let k = it.to_key(mut host, kv)?
+                let cur = it.get_prop_key(mut host, obj, k.clone())?
+                let n = it.to_number(mut host, cur)?
+                let next = if uop == "++" { n + 1.0 } else { n - 1.0 }
+                it.set_prop_key(mut host, obj, k, .Num(next))?
+                it.rt.gens[g].stack.push(.Num(if prefix { next } else { n }))
+            } else {
+                let obj = it.gen_pop(gid)
+                let cur = it.get_property(mut host, obj, name)?
+                let n = it.to_number(mut host, cur)?
+                let next = if uop == "++" { n + 1.0 } else { n - 1.0 }
+                it.set_property(mut host, obj, name, .Num(next))?
+                it.rt.gens[g].stack.push(.Num(if prefix { next } else { n }))
+            }
+        },
+        .Call { argc, has_this } => {
+            let rev: Vec<Value> = []
+            for _ in 0..argc { rev.push(it.gen_pop(gid)) }
+            let args: Vec<Value> = []
+            let i = rev.len()
+            while i > 0 { i = i - 1; args.push(rev[i]) }
+            let callee = it.gen_pop(gid)
+            let this_v = if has_this { it.gen_pop(gid) } else { Value.Undefined }
+            let r = it.call_value(mut host, callee, this_v, args)?
+            it.rt.gens[g].stack.push(r)
+        },
+        .CallSpread { has_this } => {
+            let arr_v = it.gen_pop(gid)
+            let callee = it.gen_pop(gid)
+            let this_v = if has_this { it.gen_pop(gid) } else { Value.Undefined }
+            let args = it.gen_array_to_vec(mut host, arr_v)?
+            let r = it.call_value(mut host, callee, this_v, args)?
+            it.rt.gens[g].stack.push(r)
+        },
+        .New { argc } => {
+            let rev: Vec<Value> = []
+            for _ in 0..argc { rev.push(it.gen_pop(gid)) }
+            let args: Vec<Value> = []
+            let i = rev.len()
+            while i > 0 { i = i - 1; args.push(rev[i]) }
+            let callee = it.gen_pop(gid)
+            let r = it.construct(mut host, callee, args)?
+            it.rt.gens[g].stack.push(r)
+        },
+        .NewSpread => {
+            let arr_v = it.gen_pop(gid)
+            let callee = it.gen_pop(gid)
+            let args = it.gen_array_to_vec(mut host, arr_v)?
+            let r = it.construct(mut host, callee, args)?
+            it.rt.gens[g].stack.push(r)
+        },
+        .NewEmptyArray => {
+            let a = it.new_array(mut host)
+            it.rt.gens[g].stack.push(.Obj(a))
+        },
+        .ArrayPush => {
+            let v = it.gen_pop(gid)
+            let arr = it.gen_peek(gid)
+            if arr is .Obj(a) {
+                let len = it.array_length(mut host, a)
+                let k = it.rt.index_key(len)
+                it.rt.put_own(a, k, v)
+                it.set_array_length(mut host, a, len + 1)
+            }
+        },
+        .ArrayPushHole => {
+            let arr = it.gen_peek(gid)
+            if arr is .Obj(a) {
+                let len = it.array_length(mut host, a)
+                it.set_array_length(mut host, a, len + 1)
+            }
+        },
+        .ArraySpread => {
+            let iter_v = it.gen_pop(gid)
+            let arr = it.gen_peek(gid)
+            let items = it.iterate(mut host, iter_v)?
+            if arr is .Obj(a) {
+                let len = it.array_length(mut host, a)
+                for x in items {
+                    let k = it.rt.index_key(len)
+                    it.rt.put_own(a, k, x)
+                    len = len + 1
+                }
+                it.set_array_length(mut host, a, len)
+            }
+        },
+        .NewEmptyObject => {
+            let o = it.rt.new_object(.Some(it.rt.object_proto))
+            it.rt.gens[g].stack.push(.Obj(o))
+        },
+        .ObjSetData { name, computed } => {
+            let v = it.gen_pop(gid)
+            if computed {
+                let kv = it.gen_pop(gid)
+                let obj = it.gen_peek(gid)
+                let k = it.to_key(mut host, kv)?
+                if obj is .Obj(o) { it.rt.define_key(o, k, Property { value: v }) }
+            } else {
+                let obj = it.gen_peek(gid)
+                if obj is .Obj(o) { it.rt.define(o, name, Property { value: v }) }
+            }
+        },
+        .ObjSpread => {
+            let src = it.gen_pop(gid)
+            let obj = it.gen_peek(gid)
+            if obj is .Obj(o) { it.copy_props(mut host, o, src)? }
+        },
+        .ObjSetAccessor { kind, name, computed } => {
+            let fnv = it.gen_pop(gid)
+            let key = if computed {
+                let kv = it.gen_pop(gid)
+                it.to_key(mut host, kv)?
+            } else { PropKey.Str(name.clone()) }
+            let obj = it.gen_peek(gid)
+            if obj is .Obj(o) {
+                let prop = if it.rt.own_key(o, key) is .Some(ex) && ex.kind == .Accessor {
+                    ex
+                } else {
+                    Property { kind: .Accessor }
+                }
+                if kind == .Get { prop.getter = fnv } else { prop.setter = fnv }
+                it.rt.define_key(o, key, prop)
+            }
+        },
+        .ConcatStr(n) => {
+            let rev: Vec<Value> = []
+            for _ in 0..n { rev.push(it.gen_pop(gid)) }
+            let out = ""
+            let i = rev.len()
+            while i > 0 {
+                i = i - 1
+                out.push(it.to_string(mut host, rev[i])?)
+            }
+            it.rt.gens[g].stack.push(it.rt.intern(out))
+        },
+        .Jump(target) => { it.rt.gens[g].pc = target },
+        .JumpIfFalse(target) => {
+            let v = it.gen_pop(gid)
+            if !to_boolean(it.rt, v) { it.rt.gens[g].pc = target }
+        },
+        .JumpIfTrue(target) => {
+            let v = it.gen_pop(gid)
+            if to_boolean(it.rt, v) { it.rt.gens[g].pc = target }
+        },
+        .JumpIfFalseKeep(target) => {
+            let v = it.gen_peek(gid)
+            if !to_boolean(it.rt, v) { it.rt.gens[g].pc = target }
+        },
+        .JumpIfTrueKeep(target) => {
+            let v = it.gen_peek(gid)
+            if to_boolean(it.rt, v) { it.rt.gens[g].pc = target }
+        },
+        .JumpIfNotNullishKeep(target) => {
+            let v = it.gen_peek(gid)
+            if !(v is .Undefined) && !(v is .Null) { it.rt.gens[g].pc = target }
+        },
+        .StrictEqCase(target) => {
+            let cv = it.gen_pop(gid)
+            let discr = it.gen_peek(gid)
+            if it.strict_equals(mut host, discr, cv) {
+                let _ = it.gen_pop(gid)
+                it.rt.gens[g].pc = target
+            }
+        },
+        .UnwindJump { target, handler_depth, env_depth } => {
+            return it.gen_unwind(mut host, gid, .Jump { target, handler_depth, env_depth })
+        },
+        .PushHandler { kind, catch_pc, finally_pc } => {
+            let h = GenHandler {
+                kind,
+                catch_pc,
+                finally_pc,
+                stack_depth: it.rt.gens[g].stack.len(),
+                env_depth: it.rt.gens[g].envs.len(),
+                pending_depth: it.rt.gens[g].pending.len(),
+                iter_depth: it.rt.gens[g].iters.len(),
+            }
+            it.rt.gens[g].handlers.push(h)
+        },
+        .PopHandler => {
+            let n = it.rt.gens[g].handlers.len()
+            if n > 0 { it.rt.gens[g].handlers.truncate(n - 1) }
+        },
+        .BindCatch(param) => {
+            let tv = it.gen_pop(gid)
+            if param is .Some(p) {
+                it.bind_pattern(mut host, p, tv, env, .Fresh)?
+            }
+        },
+        .EnterFinally => {
+            let n = it.rt.gens[g].handlers.len()
+            if n > 0 {
+                it.rt.gens[g].handlers[n - 1].catch_pc = 0
+                it.rt.gens[g].handlers[n - 1].in_finally = true
+                it.rt.gens[g].handlers[n - 1].pending_depth = it.rt.gens[g].pending.len()
+            }
+            it.rt.gens[g].pending.push(.Normal)
+        },
+        .EndFinally => {
+            let hn = it.rt.gens[g].handlers.len()
+            if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+            let pn = it.rt.gens[g].pending.len()
+            if pn > 0 {
+                let p = it.rt.gens[g].pending[pn - 1]
+                it.rt.gens[g].pending.truncate(pn - 1)
+                if !(p is .Normal) {
+                    return it.gen_unwind(mut host, gid, p)
+                }
+            }
+        },
+        .Throw => {
+            let v = it.gen_pop(gid)
+            return it.gen_unwind(mut host, gid, .Throw(v))
+        },
+        .Return => {
+            let v = it.gen_pop(gid)
+            return it.gen_unwind(mut host, gid, .Return(v))
+        },
+        .ForOfInit => {
+            let iterable = it.gen_pop(gid)
+            let rec = it.get_iterator(mut host, iterable)?
+            let h = GenHandler {
+                kind: 1,
+                stack_depth: it.rt.gens[g].stack.len(),
+                env_depth: it.rt.gens[g].envs.len(),
+                pending_depth: it.rt.gens[g].pending.len(),
+                iter_depth: it.rt.gens[g].iters.len(),
+            }
+            it.rt.gens[g].iters.push(rec)
+            it.rt.gens[g].handlers.push(h)
+        },
+        .ForOfNext(exit_pc) => {
+            let ilen = it.rt.gens[g].iters.len()
+            if ilen == 0 {
+                it.rt.gens[g].pc = exit_pc
+                return .None
+            }
+            let rec = it.rt.gens[g].iters[ilen - 1]
+            let step_res = try { it.iterator_step(mut host, mut rec)? }
+            it.rt.gens[g].iters[ilen - 1] = rec
+            match step_res {
+                .Ok(.Some(v)) => it.rt.gens[g].stack.push(v),
+                .Ok(.None) => {
+                    it.rt.gens[g].iters.truncate(ilen - 1)
+                    let hn = it.rt.gens[g].handlers.len()
+                    if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                    it.rt.gens[g].pc = exit_pc
+                },
+                .Err(e) => {
+                    // Per spec, if IteratorStep throws, do NOT call IteratorClose.
+                    it.rt.gens[g].iters.truncate(ilen - 1)
+                    let hn = it.rt.gens[g].handlers.len()
+                    if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                    fail e.clone()
+                },
+            }
+        },
+        .ForInInit => {
+            let obj = it.gen_pop(gid)
+            let keys = it.enum_keys(mut host, obj)
+            // Reverse so we can pop from back in O(1).
+            let rev: Vec<str> = []
+            let i = keys.len()
+            while i > 0 { i = i - 1; rev.push(keys[i].clone()) }
+            it.rt.gens[g].for_in_keys.push(rev)
+        },
+        .ForInNext(exit_pc) => {
+            let kn = it.rt.gens[g].for_in_keys.len()
+            if kn == 0 {
+                it.rt.gens[g].pc = exit_pc
+                return .None
+            }
+            let rem = it.rt.gens[g].for_in_keys[kn - 1].len()
+            if rem == 0 {
+                it.rt.gens[g].for_in_keys.truncate(kn - 1)
+                it.rt.gens[g].pc = exit_pc
+            } else {
+                let k = it.rt.gens[g].for_in_keys[kn - 1][rem - 1].clone()
+                it.rt.gens[g].for_in_keys[kn - 1].truncate(rem - 1)
+                it.rt.gens[g].stack.push(it.rt.intern(k))
+            }
+        },
+        .Yield => {
+            let v = it.gen_pop(gid)
+            return .Some(.Yielded(v))
+        },
+        .YieldStar => {
+            let iterable = it.gen_pop(gid)
+            let rec = it.get_iterator(mut host, iterable)?
+            it.rt.gens[g].delegate = .Some(rec)
+            return it.gen_delegate_step(mut host, gid, 0, .Undefined)?
+        },
+        .Await => {
+            let v = it.gen_pop(gid)
+            return .Some(.Awaited(v))
+        },
+    }
+    .None
+}
+
+// ------------------------------------------------------------ VM op helpers
+
+priv fn Interp.gen_array_to_vec<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, arr_v: Value) -> Vec<Value> fails { Thrown } {
+    let out: Vec<Value> = []
+    if arr_v is .Obj(a) {
+        let len = it.array_length(mut host, a)
+        for i in 0..len {
+            let k = it.rt.index_key(i)
+            out.push(it.get_property(mut host, arr_v, k)?)
+        }
+    }
+    out
+}
+
+priv fn Interp.gen_apply_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, v: Value) -> Value fails { Thrown } {
+    if op == "typeof" {
+        let s = match v {
+            .Undefined => "undefined",
+            .Null => "object",
+            .Bool(_) => "boolean",
+            .Num(_) => "number",
+            .Str(_) => "string",
+            .Sym(_) => "symbol",
+            .Obj(o) => if it.rt.objects[o.to_u64()].callable is .Some(_) { "function" } else { "object" },
+        }
+        return it.rt.intern(s)
+    }
+    if op == "void" { return .Undefined }
+    if op == "delete" { return .Bool(true) }
+    if op == "!" { return .Bool(!to_boolean(it.rt, v)) }
+    if op == "+" { return .Num(it.to_number(mut host, v)?) }
+    if op == "-" { return .Num(0.0 - it.to_number(mut host, v)?) }
+    if op == "~" {
+        let n = to_int32(it.to_number(mut host, v)?)
+        return .Num((0 - n - 1).to_f64())
+    }
+    .Undefined
+}
+
+priv fn Interp.gen_apply_binary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, l: Value, r: Value) -> Value fails { Thrown } {
+    if op == "+" { return it.add(mut host, l, r)? }
+    if op == "===" { return .Bool(it.strict_equals(mut host, l, r)) }
+    if op == "!==" { return .Bool(!it.strict_equals(mut host, l, r)) }
+    if op == "==" { return .Bool(it.loose_equals(mut host, l, r)?) }
+    if op == "!=" { return .Bool(!it.loose_equals(mut host, l, r)?) }
+    if op == "<" { return .Bool(it.less_than(mut host, l, r, true)? ?? false) }
+    if op == ">" { return .Bool(it.less_than(mut host, r, l, false)? ?? false) }
+    if op == "<=" { return .Bool(!(it.less_than(mut host, r, l, false)? ?? true)) }
+    if op == ">=" { return .Bool(!(it.less_than(mut host, l, r, true)? ?? true)) }
+    if op == "instanceof" { return .Bool(it.instance_of(mut host, l, r)?) }
+    if op == "in" {
+        if r is .Obj(ro) {
+            let k = it.to_key(mut host, l)?
+            return .Bool(it.rt.find_prop_key(ro, k) is .Some(_))
+        }
+        fail it.type_error(mut host, "cannot use 'in' operator on non-object")
+    }
+    it.binary_num(mut host, op, l, r)?
+}
+
+priv fn Interp.gen_apply_compound<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, cur: Value, rhs: Value) -> Value fails { Thrown } {
+    let bop = op[0..op.len() - 1].clone()
+    it.gen_apply_binary(mut host, bop, cur, rhs)?
+}

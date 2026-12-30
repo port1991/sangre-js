@@ -222,6 +222,12 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
         .ClassExpr(c) => p.write_class(mut out, c, "class-expr"),
         .Super => out.push("super"),
         .NewTarget => out.push("new.target"),
+        .Yield { arg, delegate } => {
+            out.push(if delegate { "(yield*" } else { "(yield" })
+            p.opt(mut out, arg)
+            out.push(")")
+        },
+        .Await(a) => { out.push("(await"); p.kid(mut out, a); out.push(")") },
         .Switch { cond, cases } => {
             out.push("(switch")
             p.kid(mut out, cond)

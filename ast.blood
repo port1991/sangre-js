@@ -37,6 +37,8 @@ pub struct Func {
     pub expression_body: bool = false,
     pub is_method: bool = false,
     pub strict: bool = false,
+    pub is_generator: bool = false,
+    pub is_async: bool = false,
 }
 
 /// One element of a class body (constructor, method, getter or setter).
@@ -151,6 +153,10 @@ pub enum Node {
     Super,
     /// `new.target` meta-property.
     NewTarget,
+    /// `yield` or `yield*` expression inside a generator.
+    Yield { arg: Option<u32>, delegate: bool },
+    /// `await` expression inside an async function.
+    Await(u32),
 }
 
 pub struct SwitchCase {

@@ -1,0 +1,490 @@
+namespace sangre_js
+
+// Native ids for Generators and Async Functions (320..329).
+pub const N_GEN_NEXT: u32 = 320
+pub const N_GEN_RETURN: u32 = 321
+pub const N_GEN_THROW: u32 = 322
+pub const N_GEN_FUNCTION: u32 = 323
+pub const N_ASYNC_FUNCTION: u32 = 324
+pub const N_ASYNC_FULFILLED: u32 = 325
+pub const N_ASYNC_REJECTED: u32 = 326
+
+/// Creates a built-in function with spec key order ("length", then "name").
+priv fn Rt.gen_native_fn(mut rt: Rt, name: str, id: u32, length: u64, ctor: bool) -> u32 {
+    let o = rt.new_object(.Some(rt.function_proto))
+    rt.objects[o.to_u64()].class = .Function
+    rt.objects[o.to_u64()].callable = .Some(.Native { id, name: name.clone() })
+    rt.objects[o.to_u64()].is_constructor = ctor
+    rt.define(o, "length", Property { value: .Num(length.to_f64()), writable: false, enumerable: false })
+    rt.define(o, "name", Property { value: rt.intern(name), writable: false, enumerable: false })
+    o
+}
+
+priv fn Rt.gen_method(mut rt: Rt, target: u32, name: str, id: u32, length: u64) -> u32 {
+    let f = rt.gen_native_fn(name, id, length, false)
+    rt.define(target, name, Property { value: .Obj(f), enumerable: false })
+    f
+}
+
+/// Installs %GeneratorPrototype%, %GeneratorFunction%, %AsyncFunction% intrinsics.
+pub fn Rt.init_generators(mut rt: Rt) {
+    // %GeneratorPrototype% inherits from %IteratorPrototype%
+    let gp = rt.new_object(.Some(rt.iter_proto))
+    rt.gen_proto = gp
+    let _ = rt.gen_method(gp, "next", N_GEN_NEXT, 1)
+    let _ = rt.gen_method(gp, "return", N_GEN_RETURN, 1)
+    let _ = rt.gen_method(gp, "throw", N_GEN_THROW, 1)
+    rt.define_key(gp, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("Generator"), writable: false, enumerable: false, configurable: true })
+
+    // %GeneratorFunction.prototype% (also known as %Generator%)
+    let gfp = rt.new_object(.Some(rt.function_proto))
+    rt.gen_fn_proto = gfp
+    rt.define(gfp, "prototype", Property { value: .Obj(gp), writable: false, enumerable: false, configurable: true })
+    rt.define(gp, "constructor", Property { value: .Obj(gfp), writable: false, enumerable: false, configurable: true })
+    rt.define_key(gfp, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("GeneratorFunction"), writable: false, enumerable: false, configurable: true })
+
+    // %GeneratorFunction% constructor (not on globalThis per spec; reachable via (function*(){}).constructor)
+    let gfc = rt.gen_native_fn("GeneratorFunction", N_GEN_FUNCTION, 1, true)
+    rt.gen_fn_ctor = gfc
+    if rt.own(rt.global, "Function") is .Some(fc) {
+        if fc.value is .Obj(fo) { rt.objects[gfc.to_u64()].proto = .Some(fo) }
+    }
+    rt.define(gfc, "prototype", Property { value: .Obj(gfp), writable: false, enumerable: false, configurable: false })
+    rt.define(gfp, "constructor", Property { value: .Obj(gfc), writable: false, enumerable: false, configurable: true })
+
+    // %AsyncFunction.prototype%
+    let afp = rt.new_object(.Some(rt.function_proto))
+    rt.async_fn_proto = afp
+    rt.define_key(afp, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("AsyncFunction"), writable: false, enumerable: false, configurable: true })
+
+    // %AsyncFunction% constructor (not on globalThis per spec; reachable via (async function(){}).constructor)
+    let afc = rt.gen_native_fn("AsyncFunction", N_ASYNC_FUNCTION, 1, true)
+    rt.async_fn_ctor = afc
+    if rt.own(rt.global, "Function") is .Some(fc) {
+        if fc.value is .Obj(fo) { rt.objects[afc.to_u64()].proto = .Some(fo) }
+    }
+    rt.define(afc, "prototype", Property { value: .Obj(afp), writable: false, enumerable: false, configurable: false })
+    rt.define(afp, "constructor", Property { value: .Obj(afc), writable: false, enumerable: false, configurable: true })
+}
+
+// ------------------------------------------------------------ invocation
+
+/// Entry point called from call_user_ex for generator and async functions.
+pub fn Interp.call_suspendable<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>, new_target: Value) -> Value fails { Thrown } {
+    if f.is_async {
+        return it.call_async_fn(mut host, fo, f, this_val, args, new_target)
+    }
+    it.call_generator_fn(mut host, fo, f, this_val, args, new_target)?
+}
+
+/// Sets up function environment, binds parameters, hoists body, and compiles bytecode.
+priv fn Interp.prepare_suspendable<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>, new_target: Value) -> GenState fails { Thrown } {
+    let saved = it.src
+    it.src = f.source
+    let prep = try {
+        let func = match it.node(mut host, f.node) {
+            .Function(g) => g,
+            .FunctionExpr(g) => g,
+            _ => Func { body: f.node },
+        }
+        let fenv = it.rt.new_env(.Some(f.env), true)
+        it.rt.envs[fenv.to_u64()].strict = f.strict
+        if !f.arrow {
+            it.rt.envs[fenv.to_u64()].new_target = new_target
+            it.rt.envs[fenv.to_u64()].home_obj = f.home_obj
+            it.rt.envs[fenv.to_u64()].active_fn = .Some(fo)
+            let t = if f.strict { this_val } else if this_val is .Undefined || this_val is .Null { Value.Obj(it.rt.global) } else { it.box_primitive_val(mut host, this_val)? }
+            it.rt.envs[fenv.to_u64()].this_val = .Some(t)
+        }
+        let separate = params_have_default(func.params)
+        let penv = if separate { it.rt.new_env(.Some(fenv), false) } else { fenv }
+        if separate { it.predeclare_params(mut host, func.params, penv) }
+        if !f.arrow {
+            let a = it.make_arguments(mut host, args)
+            if !it.rt.envs[penv.to_u64()].vars.contains("arguments") {
+                it.create_binding(mut host, penv, "arguments", .Mutable, a)
+            }
+        }
+        it.bind_params(mut host, func.params, args, penv)?
+        let benv = if separate { it.rt.new_env(.Some(penv), true) } else { fenv }
+        if !func.expression_body {
+            let stmts = match it.node(mut host, func.body) {
+                .Block(s) => s,
+                _ => {
+                    let one: Vec<u32> = [func.body]
+                    one
+                },
+            }
+            if separate {
+                // Copy parameter bindings into body var scope for var hoisting semantics.
+                let pvars = it.rt.envs[penv.to_u64()].vars.clone()
+                for (k, b) in pvars.entries() {
+                    if !it.rt.envs[benv.to_u64()].vars.contains(k) {
+                        it.rt.envs[benv.to_u64()].vars.insert(k.clone(), b)
+                    }
+                }
+            }
+            it.hoist(mut host, stmts, benv, benv)
+        }
+        let prog = it.rt.progs[f.source.to_u64()].clone()
+        let code = compile_gen_body(prog, func.body, func.expression_body)
+        GenState {
+            state: 0,
+            is_async: f.is_async,
+            source: f.source,
+            code: move code,
+            envs: [benv],
+        }
+    }
+    it.src = saved
+    match prep {
+        .Ok(gs) => gs,
+        .Err(t) => fail t,
+    }
+}
+
+priv fn Interp.box_primitive_val<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> Value fails { Thrown } {
+    if v is .Obj(_) { return v }
+    .Obj(it.box_primitive(mut host, v)?)
+}
+
+priv fn Interp.call_generator_fn<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>, new_target: Value) -> Value fails { Thrown } {
+    let gs = it.prepare_suspendable(mut host, fo, f, this_val, args, new_target)?
+    let proto = it.coll_proto_from_ctor(mut host, .Obj(fo), it.rt.gen_proto)?
+    let o = it.rt.new_object(.Some(proto))
+    it.rt.gens.push(gs)
+    let gid = (it.rt.gens.len() - 1).to_u32()
+    it.rt.objects[o.to_u64()].gen_id = .Some(gid)
+    .Obj(o)
+}
+
+priv fn Interp.call_async_fn<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>, new_target: Value) -> Value {
+    let p = it.new_promise()
+    let prep = try { it.prepare_suspendable(mut host, fo, f, this_val, args, new_target)? }
+    match prep {
+        .Err(t) => {
+            it.reject_promise(mut host, p, t.value)
+            return .Obj(p)
+        },
+        .Ok(gs) => {
+            gs.async_promise = p
+            it.rt.gens.push(gs)
+            let gid = (it.rt.gens.len() - 1).to_u32()
+            it.async_step(mut host, gid, 0, .Undefined)
+            return .Obj(p)
+        },
+    }
+}
+
+// ------------------------------------------------------------ generator resume
+
+priv fn Interp.require_generator<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u32 fails { Thrown } {
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].gen_id is .Some(gid) {
+            if !it.rt.gens[gid.to_u64()].is_async { return gid }
+        }
+    }
+    fail it.type_error(mut host, "Method Generator.prototype called on incompatible receiver")
+}
+
+/// mode: 0 = next, 1 = return, 2 = throw.
+priv fn Interp.gen_resume<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, mode: u8, arg: Value) -> Value fails { Thrown } {
+    let g = gid.to_u64()
+    let st = it.rt.gens[g].state
+    if st == 2 {
+        fail it.type_error(mut host, "Generator is already running")
+    }
+    if st == 3 {
+        if mode == 2 { fail Thrown { value: arg } }
+        if mode == 1 { return it.iter_result(mut host, arg, true) }
+        return it.iter_result(mut host, .Undefined, true)
+    }
+    if st == 0 {
+        // suspendedStart
+        if mode == 1 {
+            it.rt.gens[g].state = 3
+            return it.iter_result(mut host, arg, true)
+        }
+        if mode == 2 {
+            it.rt.gens[g].state = 3
+            fail Thrown { value: arg }
+        }
+        it.rt.gens[g].state = 2
+        let sr = it.gen_run(mut host, gid)
+        return it.gen_finish_step(mut host, gid, sr)?
+    }
+    // suspendedYield (st == 1)
+    it.rt.gens[g].state = 2
+    if it.rt.gens[g].delegate is .Some(_) {
+        let d_res = try { it.gen_delegate_step(mut host, gid, mode, arg)? }
+        match d_res {
+            .Ok(.Some(sr)) => return it.gen_finish_step(mut host, gid, sr)?,
+            .Ok(.None) => {
+                // Delegation finished and pushed its completion value (or unwound into a handler).
+                let sr = it.gen_run(mut host, gid)
+                return it.gen_finish_step(mut host, gid, sr)?
+            },
+            .Err(t) => {
+                it.rt.gens[g].delegate = .None
+                if it.gen_unwind(mut host, gid, .Throw(t.value)) is .Some(sr) {
+                    return it.gen_finish_step(mut host, gid, sr)?
+                }
+                let sr = it.gen_run(mut host, gid)
+                return it.gen_finish_step(mut host, gid, sr)?
+            },
+        }
+    }
+    if mode == 0 {
+        it.rt.gens[g].stack.push(arg)
+    } else if mode == 1 {
+        if it.gen_unwind(mut host, gid, .Return(arg)) is .Some(sr) {
+            return it.gen_finish_step(mut host, gid, sr)?
+        }
+    } else {
+        if it.gen_unwind(mut host, gid, .Throw(arg)) is .Some(sr) {
+            return it.gen_finish_step(mut host, gid, sr)?
+        }
+    }
+    let sr = it.gen_run(mut host, gid)
+    it.gen_finish_step(mut host, gid, sr)?
+}
+
+priv fn Interp.gen_finish_step<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, sr: StepResult) -> Value fails { Thrown } {
+    let g = gid.to_u64()
+    match sr {
+        .Yielded(v) => {
+            it.rt.gens[g].state = 1
+            it.iter_result(mut host, v, false)
+        },
+        .YieldedRaw(raw) => {
+            it.rt.gens[g].state = 1
+            raw
+        },
+        .Awaited(v) => {
+            it.rt.gens[g].state = 1
+            it.iter_result(mut host, v, false)
+        },
+        .Returned(v) => {
+            it.rt.gens[g].state = 3
+            it.iter_result(mut host, v, true)
+        },
+        .Threw(e) => {
+            it.rt.gens[g].state = 3
+            fail Thrown { value: e }
+        },
+    }
+}
+
+/// Steps an active `yield*` delegated iterator.
+/// mode: 0 = next, 1 = return, 2 = throw.
+/// Returns Some(StepResult) to suspend/complete, or None when delegation ended and VM should continue.
+pub fn Interp.gen_delegate_step<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, mode: u8, arg: Value) -> Option<StepResult> fails { Thrown } {
+    let g = gid.to_u64()
+    let rec = match it.rt.gens[g].delegate {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if mode == 0 {
+        let res = it.call_value(mut host, rec.next_method, .Obj(rec.iter), [arg])?
+        if !(res is .Obj(_)) { fail it.type_error(mut host, "Iterator result is not an object") }
+        let done = to_boolean(it.rt, it.get_property(mut host, res, "done")?)
+        if !done { return .Some(.YieldedRaw(res)) }
+        let val = it.get_property(mut host, res, "value")?
+        it.rt.gens[g].delegate = .None
+        it.rt.gens[g].stack.push(val)
+        return .None
+    }
+    if mode == 2 {
+        let throw_fn = it.get_property(mut host, .Obj(rec.iter), "throw")?
+        if !(throw_fn is .Undefined) && !(throw_fn is .Null) {
+            if !it.rt.is_callable(throw_fn) {
+                it.rt.gens[g].delegate = .None
+                fail it.type_error(mut host, "Delegated iterator throw is not a function")
+            }
+            let res = it.call_value(mut host, throw_fn, .Obj(rec.iter), [arg])?
+            if !(res is .Obj(_)) {
+                it.rt.gens[g].delegate = .None
+                fail it.type_error(mut host, "Iterator result is not an object")
+            }
+            let done = to_boolean(it.rt, it.get_property(mut host, res, "done")?)
+            if !done { return .Some(.YieldedRaw(res)) }
+            let val = it.get_property(mut host, res, "value")?
+            it.rt.gens[g].delegate = .None
+            it.rt.gens[g].stack.push(val)
+            return .None
+        }
+        // Spec: close iterator, then throw a TypeError into the generator.
+        it.rt.gens[g].delegate = .None
+        it.iterator_close(mut host, rec, .None)?
+        fail it.type_error(mut host, "The iterator does not provide a 'throw' method")
+    }
+    // mode == 1 (return)
+    let ret_fn = it.get_property(mut host, .Obj(rec.iter), "return")?
+    if ret_fn is .Undefined || ret_fn is .Null {
+        it.rt.gens[g].delegate = .None
+        return it.gen_unwind(mut host, gid, .Return(arg))
+    }
+    if !it.rt.is_callable(ret_fn) {
+        it.rt.gens[g].delegate = .None
+        fail it.type_error(mut host, "Delegated iterator return is not a function")
+    }
+    let res = it.call_value(mut host, ret_fn, .Obj(rec.iter), [arg])?
+    if !(res is .Obj(_)) {
+        it.rt.gens[g].delegate = .None
+        fail it.type_error(mut host, "Iterator result is not an object")
+    }
+    let done = to_boolean(it.rt, it.get_property(mut host, res, "done")?)
+    if !done { return .Some(.YieldedRaw(res)) }
+    let val = it.get_property(mut host, res, "value")?
+    it.rt.gens[g].delegate = .None
+    it.gen_unwind(mut host, gid, .Return(val))
+}
+
+// ------------------------------------------------------------ async function driver
+
+/// Steps an async function frame. mode: 0 = initial/fulfilled, 2 = rejected.
+priv fn Interp.async_step<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, mode: u8, arg: Value) {
+    let g = gid.to_u64()
+    let p = it.rt.gens[g].async_promise
+    if it.rt.gens[g].state == 3 { return }
+    let was_start = it.rt.gens[g].state == 0
+    it.rt.gens[g].state = 2
+    if !was_start {
+        if mode == 0 {
+            it.rt.gens[g].stack.push(arg)
+        } else {
+            if it.gen_unwind(mut host, gid, .Throw(arg)) is .Some(sr) {
+                it.async_handle_result(mut host, gid, p, sr)
+                return
+            }
+        }
+    }
+    let sr = it.gen_run(mut host, gid)
+    it.async_handle_result(mut host, gid, p, sr)
+}
+
+priv fn Interp.async_handle_result<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, gid: u32, p: u32, sr: StepResult) {
+    let g = gid.to_u64()
+    match sr {
+        .Awaited(v) | .Yielded(v) | .YieldedRaw(v) => {
+            it.rt.gens[g].state = 1
+            // Spec Await(value):
+            // 1. Let promise be ? PromiseResolve(%Promise%, value).
+            // 2. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+            let pr_res = try { it.promise_resolve_with(mut host, .Obj(it.rt.promise_ctor), v)? }
+            match pr_res {
+                .Err(t) => {
+                    // If PromiseResolve throws synchronously, reject the awaited step.
+                    it.async_step(mut host, gid, 2, t.value)
+                },
+                .Ok(awaited_p) => {
+                    let on_ok = it.rt.gen_native_fn("", N_ASYNC_FULFILLED, 1, false)
+                    it.rt.objects[on_ok.to_u64()].bound = .Some((.Num(gid.to_f64()), .Undefined, []))
+                    let on_err = it.rt.gen_native_fn("", N_ASYNC_REJECTED, 1, false)
+                    it.rt.objects[on_err.to_u64()].bound = .Some((.Num(gid.to_f64()), .Undefined, []))
+                    if awaited_p is .Obj(apo) && it.rt.objects[apo.to_u64()].class == .Promise {
+                        it.perform_promise_then(mut host, apo, .Obj(on_ok), .Obj(on_err), .None)
+                    } else {
+                        let then_res = try {
+                            let th = it.get_property(mut host, awaited_p, "then")?
+                            it.call_value(mut host, th, awaited_p, [.Obj(on_ok), .Obj(on_err)])?
+                        }
+                        if then_res is .Err(t) {
+                            it.async_step(mut host, gid, 2, t.value)
+                        }
+                    }
+                },
+            }
+        },
+        .Returned(v) => {
+            it.rt.gens[g].state = 3
+            it.resolve_promise(mut host, p, v)
+        },
+        .Threw(e) => {
+            it.rt.gens[g].state = 3
+            it.reject_promise(mut host, p, e)
+        },
+    }
+}
+
+// ------------------------------------------------------------ dynamic constructors
+
+priv fn Interp.create_dynamic_fn<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>, is_gen: bool, is_async: bool) -> Value fails { Thrown } {
+    let params_str = ""
+    let body_str = ""
+    if args.len() > 0 {
+        for i in 0..(args.len() - 1) {
+            if i > 0 { params_str.push(",") }
+            params_str.push(it.to_string(mut host, args[i])?)
+        }
+        body_str = it.to_string(mut host, args[args.len() - 1])?
+    }
+    let src = "("
+    if is_async { src.push("async ") }
+    src.push("function")
+    if is_gen { src.push("*") }
+    src.push(" anonymous(")
+    src.push(params_str)
+    src.push("\n) {\n")
+    src.push(body_str)
+    src.push("\n})")
+    let parsed = try { parse(src)? }
+    let prog = match parsed {
+        .Ok(pr) => pr,
+        .Err(e) => fail it.throw_error(mut host, 3, e.message),
+    }
+    let saved_src = it.src
+    it.rt.progs.push(prog)
+    let pid = (it.rt.progs.len() - 1).to_u32()
+    it.src = pid
+    let root = it.rt.progs[pid.to_u64()].root
+    let fn_node: u32 = 0
+    if it.node(mut host, root) is .Program(stmts) && stmts.len() > 0 {
+        if it.node(mut host, stmts[0]) is .ExprStmt(e) { fn_node = e }
+    }
+    let fv = it.make_function(mut host, fn_node, it.rt.global_env, "anonymous")
+    // Support subclassing via new.target.
+    let nt = it.rt.constructing_new_target
+    if nt is .Obj(_) && fv is .Obj(fo) {
+        let def_proto = if is_gen { it.rt.gen_fn_proto } else { it.rt.async_fn_proto }
+        let p = it.coll_proto_from_ctor(mut host, nt, def_proto)?
+        it.rt.objects[fo.to_u64()].proto = .Some(p)
+    }
+    it.src = saved_src
+    fv
+}
+
+// ------------------------------------------------------------ dispatch
+
+pub fn Interp.generator_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let _ = construct
+    let a0 = Interp.arg(args, 0)
+    if id == N_GEN_NEXT {
+        let gid = it.require_generator(mut host, this_val)?
+        return it.gen_resume(mut host, gid, 0, a0)?
+    }
+    if id == N_GEN_RETURN {
+        let gid = it.require_generator(mut host, this_val)?
+        return it.gen_resume(mut host, gid, 1, a0)?
+    }
+    if id == N_GEN_THROW {
+        let gid = it.require_generator(mut host, this_val)?
+        return it.gen_resume(mut host, gid, 2, a0)?
+    }
+    if id == N_GEN_FUNCTION {
+        return it.create_dynamic_fn(mut host, args, true, false)?
+    }
+    if id == N_ASYNC_FUNCTION {
+        return it.create_dynamic_fn(mut host, args, false, true)?
+    }
+    if id == N_ASYNC_FULFILLED || id == N_ASYNC_REJECTED {
+        if it.rt.objects[fo.to_u64()].bound is .Some((target, _, _)) {
+            if target is .Num(n) {
+                let mode: u8 = if id == N_ASYNC_FULFILLED { 0 } else { 2 }
+                it.async_step(mut host, n.to_u32(), mode, a0)
+            }
+        }
+        return .Undefined
+    }
+    .Undefined
+}

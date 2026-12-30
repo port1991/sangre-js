@@ -494,16 +494,20 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         .FunctionExpr(f) => f,
         _ => Func { body: node },
     }
-    let o = it.rt.new_object(.Some(it.rt.function_proto))
+    let fn_proto = if f.is_generator { it.rt.gen_fn_proto } else if f.is_async { it.rt.async_fn_proto } else { it.rt.function_proto }
+    let o = it.rt.new_object(.Some(fn_proto))
     it.rt.objects[o.to_u64()].class = .Function
     let arrow = f.arrow
-    let is_ctor = !arrow && !f.is_method
-    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, name: name.clone(), source: it.src, strict: f.strict }))
+    let is_ctor = !arrow && !f.is_method && !f.is_generator && !f.is_async
+    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, name: name.clone(), source: it.src, strict: f.strict, is_generator: f.is_generator, is_async: f.is_async }))
     it.rt.objects[o.to_u64()].is_constructor = is_ctor
     let fname = if name.is_empty() { f.name.clone() } else { name.clone() }
     it.rt.define(o, "name", Property { value: it.rt.intern(fname), writable: false, enumerable: false })
     it.rt.define(o, "length", Property { value: .Num(params_length(f.params).to_f64()), writable: false, enumerable: false })
-    if is_ctor {
+    if f.is_generator {
+        let proto = it.rt.new_object(.Some(it.rt.gen_proto))
+        it.rt.define(o, "prototype", Property { value: .Obj(proto), writable: true, enumerable: false, configurable: false })
+    } else if is_ctor {
         let proto = it.rt.new_object(.Some(it.rt.object_proto))
         it.rt.define(proto, "constructor", Property { value: .Obj(o), enumerable: false })
         it.rt.define(o, "prototype", Property { value: .Obj(proto), enumerable: false })
@@ -548,6 +552,9 @@ pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     }
     if f.implicit_ctor {
         return it.run_implicit_ctor(mut host, fo, f, this_val, args, new_target)?
+    }
+    if f.is_generator || f.is_async {
+        return it.call_suspendable(mut host, fo, f, this_val, args, new_target)?
     }
     let saved = it.src
     it.src = f.source
