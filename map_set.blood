@@ -312,7 +312,7 @@ priv fn Interp.require_coll<H: sangre_js.binding.Host>(mut it: Interp, mut host:
 }
 
 /// Prototype for a new instance: from new.target when constructing a subclass.
-priv fn Interp.coll_instance_proto<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, default_proto: u32) -> u32 fails { Thrown } {
+pub fn Interp.coll_instance_proto<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, default_proto: u32) -> u32 fails { Thrown } {
     let nt = it.rt.constructing_new_target
     if nt is .Obj(_) {
         return it.coll_proto_from_ctor(mut host, nt, default_proto)?
@@ -320,7 +320,7 @@ priv fn Interp.coll_instance_proto<H: sangre_js.binding.Host>(mut it: Interp, mu
     default_proto
 }
 
-priv fn Interp.coll_proto_from_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, default_proto: u32) -> u32 fails { Thrown } {
+pub fn Interp.coll_proto_from_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, default_proto: u32) -> u32 fails { Thrown } {
     let p = it.get_property(mut host, ctor, "prototype")?
     if p is .Obj(po) { return po }
     default_proto

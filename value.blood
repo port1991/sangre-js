@@ -89,6 +89,7 @@ pub struct Obj {
     pub pstate: u8 = 0,
     pub presult: Value = .Undefined,
     pub reactions: Vec<Reaction> = [],
+    pub promise_handled: bool = false,
     /// Event state.
     pub ev: Option<EventState> = .None,
     /// Built-in iterator state: 0 none, 1 array values, 2 array keys, 3 array entries, 4 string.

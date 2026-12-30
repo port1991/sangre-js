@@ -1,0 +1,722 @@
+namespace sangre_js
+
+// Native ids for Promise (140..149 and 300..319).
+pub const N_PROMISE: u32 = 140
+pub const N_PROMISE_THEN: u32 = 141
+pub const N_PROMISE_CATCH: u32 = 142
+pub const N_PROMISE_FINALLY: u32 = 143
+pub const N_PROMISE_RESOLVE: u32 = 144
+pub const N_PROMISE_REJECT: u32 = 145
+pub const N_PROMISE_ALL: u32 = 146
+pub const N_PROMISE_ALLSETTLED: u32 = 147
+pub const N_PROMISE_ANY: u32 = 148
+pub const N_PROMISE_RACE: u32 = 149
+pub const N_PROMISE_WITHRESOLVERS: u32 = 300
+pub const N_PROMISE_SPECIES: u32 = 301
+pub const N_PROMISE_RESOLVING: u32 = 302
+pub const N_PROMISE_REJECTING: u32 = 303
+pub const N_PROMISE_THENABLE_JOB: u32 = 304
+pub const N_PROMISE_CAPABILITY_EXECUTOR: u32 = 305
+pub const N_PROMISE_ALL_ELEM: u32 = 306
+pub const N_PROMISE_ALLSETTLED_FULFILL: u32 = 307
+pub const N_PROMISE_ALLSETTLED_REJECT: u32 = 308
+pub const N_PROMISE_ANY_REJECT: u32 = 309
+pub const N_PROMISE_FINALLY_FULFILL: u32 = 310
+pub const N_PROMISE_FINALLY_REJECT: u32 = 311
+pub const N_PROMISE_VALUE_THUNK: u32 = 312
+pub const N_PROMISE_THROWER: u32 = 313
+pub const N_AGGREGATE_ERROR: u32 = 314
+
+/// A promise capability: the promise plus its resolve and reject functions.
+@derive(Copy)
+pub struct PromiseCap {
+    pub promise: Value = .Undefined,
+    pub resolve: Value = .Undefined,
+    pub reject: Value = .Undefined,
+}
+
+// ------------------------------------------------------------ jobs
+
+/// Adds a job to the promise job queue.
+pub fn Interp.enqueue_job(mut it: Interp, move job: Job) {
+    it.rt.jobs.push(job)
+}
+
+/// Host hook for unhandled rejections. Intentionally does not change host output.
+pub fn Interp.host_promise_rejection_tracker<H: sangre_js.binding.Host>(it: Interp, host: H, promise: u32, handled: bool) {
+    let _ = it
+    let _ = host
+    let _ = promise
+    let _ = handled
+}
+
+// ------------------------------------------------------------ setup
+
+/// Creates a built-in function whose own keys are in spec order ("length", then "name").
+priv fn Rt.promise_native_fn(mut rt: Rt, name: str, id: u32, length: u64, ctor: bool) -> u32 {
+    let o = rt.new_object(.Some(rt.function_proto))
+    rt.objects[o.to_u64()].class = .Function
+    rt.objects[o.to_u64()].callable = .Some(.Native { id, name: name.clone() })
+    rt.objects[o.to_u64()].is_constructor = ctor
+    rt.define(o, "length", Property { value: .Num(length.to_f64()), writable: false, enumerable: false })
+    rt.define(o, "name", Property { value: rt.intern(name), writable: false, enumerable: false })
+    o
+}
+
+priv fn Rt.promise_method(mut rt: Rt, target: u32, name: str, id: u32, length: u64) -> u32 {
+    let f = rt.promise_native_fn(name, id, length, false)
+    rt.define(target, name, Property { value: .Obj(f), enumerable: false })
+    f
+}
+
+/// Installs Promise and AggregateError in every realm.
+pub fn Rt.init_promises(mut rt: Rt) {
+    // AggregateError
+    let agg_proto = rt.new_object(.Some(rt.error_protos[0]))
+    rt.objects[agg_proto.to_u64()].class = .Error
+    rt.aggregate_error_proto = agg_proto
+    let agg = rt.promise_native_fn("AggregateError", N_AGGREGATE_ERROR, 2, true)
+    // The AggregateError constructor's [[Prototype]] is %Error%.
+    if rt.own(rt.global, "Error") is .Some(ec) {
+        if ec.value is .Obj(eo) { rt.objects[agg.to_u64()].proto = .Some(eo) }
+    }
+    rt.define(agg, "prototype", Property { value: .Obj(agg_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(agg_proto, "constructor", Property { value: .Obj(agg), enumerable: false })
+    rt.define(agg_proto, "message", Property { value: rt.intern(""), enumerable: false })
+    rt.define(agg_proto, "name", Property { value: rt.intern("AggregateError"), enumerable: false })
+    rt.global_var("AggregateError", .Obj(agg))
+
+    rt.promise_proto = rt.new_object(.Some(rt.object_proto))
+    let pp = rt.promise_proto
+    let _ = rt.promise_method(pp, "then", N_PROMISE_THEN, 2)
+    let _ = rt.promise_method(pp, "catch", N_PROMISE_CATCH, 1)
+    let _ = rt.promise_method(pp, "finally", N_PROMISE_FINALLY, 1)
+    rt.define_key(pp, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("Promise"), writable: false, enumerable: false, configurable: true })
+
+    let pc = rt.promise_native_fn("Promise", N_PROMISE, 1, true)
+    rt.promise_ctor = pc
+    rt.define(pc, "prototype", Property { value: .Obj(pp), writable: false, enumerable: false, configurable: false })
+    rt.define(pp, "constructor", Property { value: .Obj(pc), enumerable: false })
+    let _ = rt.promise_method(pc, "resolve", N_PROMISE_RESOLVE, 1)
+    let _ = rt.promise_method(pc, "reject", N_PROMISE_REJECT, 1)
+    let _ = rt.promise_method(pc, "all", N_PROMISE_ALL, 1)
+    let _ = rt.promise_method(pc, "allSettled", N_PROMISE_ALLSETTLED, 1)
+    let _ = rt.promise_method(pc, "any", N_PROMISE_ANY, 1)
+    let _ = rt.promise_method(pc, "race", N_PROMISE_RACE, 1)
+    let _ = rt.promise_method(pc, "withResolvers", N_PROMISE_WITHRESOLVERS, 0)
+    let g = rt.promise_native_fn("get [Symbol.species]", N_PROMISE_SPECIES, 0, false)
+    rt.define_key(pc, .Sym(rt.sym_species), Property { kind: .Accessor, getter: .Obj(g), enumerable: false, configurable: true })
+    rt.global_var("Promise", .Obj(pc))
+}
+
+// ------------------------------------------------------------ helpers
+
+pub fn Interp.new_promise(mut it: Interp) -> u32 {
+    let o = it.rt.new_object(.Some(it.rt.promise_proto))
+    it.rt.objects[o.to_u64()].class = .Promise
+    o
+}
+
+pub fn Value.obj_id(v: Value) -> u32 {
+    if v is .Obj(o) { return o }
+    0
+}
+
+fn Interp.is_promise(it: Interp, v: Value) -> bool {
+    if v is .Obj(o) { return it.rt.objects[o.to_u64()].class == .Promise }
+    false
+}
+
+fn Interp.is_constructor_value(it: Interp, v: Value) -> bool {
+    if v is .Obj(o) { return it.rt.objects[o.to_u64()].is_constructor }
+    false
+}
+
+priv fn Interp.bound_promise(it: Interp, fo: u32) -> Option<u32> {
+    if it.rt.objects[fo.to_u64()].bound is .Some((target, _, _)) {
+        if target is .Obj(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Creates a resolving function bound to a promise and its shared already-resolved cell.
+priv fn Interp.make_resolving(mut it: Interp, cell: u32, reject: bool) -> Value {
+    let id = if reject { N_PROMISE_REJECTING } else { N_PROMISE_RESOLVING }
+    let f = it.rt.promise_native_fn("", id, 1, false)
+    it.rt.objects[f.to_u64()].bound = .Some((.Obj(cell), .Undefined, []))
+    .Obj(f)
+}
+
+/// Cell holding the promise and the shared already-resolved flag.
+priv fn Interp.new_resolving_cell(mut it: Interp, p: u32) -> u32 {
+    let cell = it.rt.new_object(.None)
+    it.rt.put_own(cell, "promise", .Obj(p))
+    it.rt.put_own(cell, "resolved", .Bool(false))
+    cell
+}
+
+priv fn Interp.cell_take<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32) -> Option<u32> {
+    let _ = host
+    if it.rt.objects[fo.to_u64()].bound is .Some((target, _, _)) {
+        if target is .Obj(cell) {
+            if it.rt.own(cell, "resolved") is .Some(r) {
+                if r.value is .Bool(true) { return .None }
+            }
+            it.rt.put_own(cell, "resolved", .Bool(true))
+            if it.rt.own(cell, "promise") is .Some(p) {
+                if p.value is .Obj(po) { return .Some(po) }
+            }
+        }
+    }
+    .None
+}
+
+/// FulfillPromise.
+pub fn Interp.fulfill_promise<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, value: Value) {
+    let _ = host
+    it.rt.objects[p.to_u64()].pstate = 1
+    it.rt.objects[p.to_u64()].presult = value
+    let rs = it.rt.objects[p.to_u64()].reactions.clone()
+    it.rt.objects[p.to_u64()].reactions = []
+    for r in rs {
+        if r.kind == 1 { it.enqueue_job(.React { promise: p, reaction: r }) }
+    }
+}
+
+/// RejectPromise.
+pub fn Interp.reject_promise<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, reason: Value) {
+    if !it.rt.objects[p.to_u64()].promise_handled {
+        it.host_promise_rejection_tracker(host, p, false)
+    }
+    it.rt.objects[p.to_u64()].pstate = 2
+    it.rt.objects[p.to_u64()].presult = reason
+    let rs = it.rt.objects[p.to_u64()].reactions.clone()
+    it.rt.objects[p.to_u64()].reactions = []
+    for r in rs {
+        if r.kind == 2 { it.enqueue_job(.React { promise: p, reaction: r }) }
+    }
+}
+
+/// Settles a pending promise. Used by fetch and response bodies.
+pub fn Interp.settle<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, state: u8, value: Value) {
+    if it.rt.objects[p.to_u64()].pstate != 0 { return }
+    if state == 2 {
+        it.reject_promise(mut host, p, value)
+        return
+    }
+    it.resolve_promise(mut host, p, value)
+}
+
+/// Resolve a promise with a value, assimilating thenables.
+pub fn Interp.resolve_promise<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, resolution: Value) {
+    if resolution is .Obj(v) && v == p {
+        let e = it.rt.make_error(1, "chaining cycle detected for promise")
+        it.reject_promise(mut host, p, e)
+        return
+    }
+    if !(resolution is .Obj(_)) {
+        it.fulfill_promise(mut host, p, resolution)
+        return
+    }
+    let then_res = try { it.get_property(mut host, resolution, "then")? }
+    let then = match then_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            it.reject_promise(mut host, p, e.value)
+            return
+        },
+    }
+    if !it.rt.is_callable(then) {
+        it.fulfill_promise(mut host, p, resolution)
+        return
+    }
+    let job = it.rt.promise_native_fn("", N_PROMISE_THENABLE_JOB, 0, false)
+    it.rt.objects[job.to_u64()].bound = .Some((.Obj(p), resolution, [then]))
+    it.enqueue_job(.Call { f: .Obj(job), args: [] })
+}
+
+/// Runs one reaction job.
+pub fn Interp.run_reaction<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, r: Reaction) -> Vec<Thrown> {
+    let errors: Vec<Thrown> = []
+    let state = r.kind
+    let value = it.rt.objects[p.to_u64()].presult
+    let handler = if state == 1 { r.on_ok } else { r.on_err }
+    let result: Result<Value, Thrown> = if it.rt.is_callable(handler) {
+        try { it.call_value(mut host, handler, .Undefined, [value])? }
+    } else if state == 1 {
+        Result.Ok(value)
+    } else {
+        Result.Err(Thrown { value })
+    }
+    if r.resolve is .Undefined && r.reject is .Undefined { return errors }
+    match result {
+        .Ok(v) => {
+            let c = try { it.call_value(mut host, r.resolve, .Undefined, [v])? }
+            if c is .Err(t) { errors.push(t.clone()) }
+        },
+        .Err(t) => {
+            let c = try { it.call_value(mut host, r.reject, .Undefined, [t.value])? }
+            if c is .Err(e) { errors.push(e.clone()) }
+        },
+    }
+    errors
+}
+
+/// Kept for callers that drain reactions of one promise.
+pub fn Interp.run_reactions<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32) -> Vec<Thrown> {
+    let _ = host
+    let _ = p
+    []
+}
+
+// ------------------------------------------------------------ capabilities
+
+priv fn Interp.species_constructor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: Value, default_ctor: u32) -> Value fails { Thrown } {
+    let c = it.get_property(mut host, o, "constructor")?
+    if c is .Undefined { return .Obj(default_ctor) }
+    if !(c is .Obj(_)) { fail it.type_error(mut host, "constructor is not an object") }
+    let s = it.get_prop_key(mut host, c, .Sym(it.rt.sym_species))?
+    if s is .Undefined || s is .Null { return .Obj(default_ctor) }
+    if it.is_constructor_value(s) { return s }
+    fail it.type_error(mut host, "Symbol.species is not a constructor")
+}
+
+priv fn Interp.new_promise_capability<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value) -> PromiseCap fails { Thrown } {
+    if !it.is_constructor_value(ctor) { fail it.type_error(mut host, "Promise capability requires a constructor") }
+    let cell = it.rt.new_object(.None)
+    let executor = it.rt.promise_native_fn("", N_PROMISE_CAPABILITY_EXECUTOR, 2, false)
+    it.rt.objects[executor.to_u64()].bound = .Some((.Obj(cell), .Undefined, []))
+    let promise = it.construct(mut host, ctor, [.Obj(executor)])?
+    let resolve = it.get_property(mut host, .Obj(cell), "resolve")?
+    let reject = it.get_property(mut host, .Obj(cell), "reject")?
+    if !it.rt.is_callable(resolve) || !it.rt.is_callable(reject) {
+        fail it.type_error(mut host, "Promise executor did not provide resolving functions")
+    }
+    PromiseCap { promise, resolve, reject }
+}
+
+priv fn Interp.promise_resolve_with<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, x: Value) -> Value fails { Thrown } {
+    if it.is_promise(x) {
+        let xc = it.get_property(mut host, x, "constructor")?
+        if xc is .Obj(a) && ctor is .Obj(b) && a == b { return x }
+    }
+    let cap = it.new_promise_capability(mut host, ctor)?
+    let _ = it.call_value(mut host, cap.resolve, .Undefined, [x])?
+    cap.promise
+}
+
+priv fn Interp.call_reject<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, cap: PromiseCap, reason: Value) -> () fails { Thrown } {
+    let _ = it.call_value(mut host, cap.reject, .Undefined, [reason])?
+}
+
+// ------------------------------------------------------------ reactions
+
+priv fn Interp.perform_promise_then<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, on_ok: Value, on_err: Value, cap: Option<PromiseCap>) {
+    let ok = if it.rt.is_callable(on_ok) { on_ok } else { Value.Undefined }
+    let err = if it.rt.is_callable(on_err) { on_err } else { Value.Undefined }
+    let resolve = if cap is .Some(c) { c.resolve } else { Value.Undefined }
+    let reject = if cap is .Some(c) { c.reject } else { Value.Undefined }
+    let fulfill_reaction = Reaction { on_ok: ok, on_err: err, kind: 1, resolve, reject }
+    let reject_reaction = Reaction { on_ok: ok, on_err: err, kind: 2, resolve, reject }
+    let state = it.rt.objects[p.to_u64()].pstate
+    if state == 0 {
+        it.rt.objects[p.to_u64()].reactions.push(fulfill_reaction)
+        it.rt.objects[p.to_u64()].reactions.push(reject_reaction)
+    } else if state == 1 {
+        it.enqueue_job(.React { promise: p, reaction: fulfill_reaction })
+    } else {
+        if !it.rt.objects[p.to_u64()].promise_handled {
+            it.host_promise_rejection_tracker(host, p, true)
+        }
+        it.enqueue_job(.React { promise: p, reaction: reject_reaction })
+    }
+    it.rt.objects[p.to_u64()].promise_handled = true
+}
+
+priv fn Interp.require_promise<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u32 fails { Thrown } {
+    if v is .Obj(o) && it.rt.objects[o.to_u64()].class == .Promise { return o }
+    fail it.type_error(mut host, "called on a non-promise")
+}
+
+// ------------------------------------------------------------ combinators
+
+priv fn Interp.combinator_state(mut it: Interp, cap: PromiseCap, mode: u8) -> u32 {
+    let s = it.rt.new_object(.None)
+    let values = it.rt.new_object(.Some(it.rt.array_proto))
+    it.rt.objects[values.to_u64()].class = .Array
+    it.rt.define(values, "length", Property { value: .Num(0.0), enumerable: false, configurable: false })
+    it.rt.put_own(s, "values", .Obj(values))
+    it.rt.put_own(s, "remaining", .Num(1.0))
+    it.rt.put_own(s, "resolve", cap.resolve)
+    it.rt.put_own(s, "reject", cap.reject)
+    it.rt.put_own(s, "mode", .Num(mode.to_f64()))
+    s
+}
+
+priv fn Interp.state_num(it: Interp, s: u32, key: str) -> f64 {
+    if it.rt.own(s, key) is .Some(p) {
+        if p.value is .Num(n) { return n }
+    }
+    0.0
+}
+
+priv fn Interp.state_val(it: Interp, s: u32, key: str) -> Value {
+    if it.rt.own(s, key) is .Some(p) { return p.value }
+    .Undefined
+}
+
+priv fn Interp.make_elem_fn(mut it: Interp, id: u32, state: u32, index: u64) -> Value {
+    let f = it.rt.promise_native_fn("", id, 1, false)
+    it.rt.objects[f.to_u64()].bound = .Some((.Obj(state), .Num(index.to_f64()), []))
+    it.rt.define(f, "called", Property { value: .Bool(false), enumerable: false })
+    .Obj(f)
+}
+
+priv fn Interp.elem_already_called(mut it: Interp, fo: u32) -> bool {
+    if it.rt.own(fo, "called") is .Some(p) {
+        if p.value is .Bool(true) { return true }
+    }
+    it.rt.put_own(fo, "called", .Bool(true))
+    false
+}
+
+priv fn Interp.elem_index(it: Interp, fo: u32) -> u64 {
+    if it.rt.objects[fo.to_u64()].bound is .Some((_, idx, _)) {
+        if idx is .Num(n) { return n.to_u64() }
+    }
+    0
+}
+
+priv fn Interp.elem_state(it: Interp, fo: u32) -> u32 {
+    if it.rt.objects[fo.to_u64()].bound is .Some((target, _, _)) {
+        if target is .Obj(s) { return s }
+    }
+    0
+}
+
+priv fn Interp.set_value_index<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, values: u32, index: u64, v: Value) {
+    let k = it.rt.index_key(index)
+    it.rt.put_own(values, k, v)
+    let len = it.array_length(mut host, values)
+    if index + 1 > len { it.rt.put_own(values, "length", .Num((index + 1).to_f64())) }
+}
+
+priv fn Interp.finish_values<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, state: u32) -> () fails { Thrown } {
+    let values = it.state_val(state, "values")
+    let resolve = it.state_val(state, "resolve")
+    let _ = it.call_value(mut host, resolve, .Undefined, [values])?
+}
+
+priv fn Interp.finish_aggregate<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, state: u32) -> () fails { Thrown } {
+    let errors = it.state_val(state, "values")
+    let err = it.rt.new_object(.Some(it.rt.aggregate_error_proto))
+    it.rt.objects[err.to_u64()].class = .Error
+    it.rt.define(err, "errors", Property { value: errors, enumerable: false })
+    let reject = it.state_val(state, "reject")
+    let _ = it.call_value(mut host, reject, .Undefined, [.Obj(err)])?
+}
+
+/// Runs Promise.all / allSettled / any / race.
+priv fn Interp.promise_combinator<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, this_val: Value, iterable: Value, mode: u8) -> Value fails { Thrown } {
+    let cap = it.new_promise_capability(mut host, this_val)?
+    let resolve_res = try { it.get_property(mut host, this_val, "resolve")? }
+    let promise_resolve = match resolve_res {
+        .Ok(f) => f,
+        .Err(t) => {
+            it.call_reject(mut host, cap, t.value)?
+            return cap.promise
+        },
+    }
+    if !it.rt.is_callable(promise_resolve) {
+        let e = it.rt.make_error(1, "Promise resolve is not callable")
+        it.call_reject(mut host, cap, e)?
+        return cap.promise
+    }
+    let iter_res = try { it.get_iterator(mut host, iterable)? }
+    let rec = match iter_res {
+        .Ok(r) => r,
+        .Err(t) => {
+            it.call_reject(mut host, cap, t.value)?
+            return cap.promise
+        },
+    }
+    let state = it.combinator_state(cap, mode)
+    let index: u64 = 0
+    loop {
+        let step_res = try { it.iterator_step(mut host, mut rec)? }
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(t) => {
+                it.call_reject(mut host, cap, t.value)?
+                return cap.promise
+            },
+        }
+        if step is .Some(next) {
+            if mode != 3 {
+                let values = it.state_val(state, "values")
+                if values is .Obj(va) { it.set_value_index(mut host, va, index, .Undefined) }
+            }
+            // Spec: remainingElementsCount is incremented before the element is resolved,
+            // so a thenable that settles synchronously still sees the pending element.
+            if mode != 3 {
+                let rem0 = it.state_num(state, "remaining")
+                it.rt.put_own(state, "remaining", .Num(rem0 + 1.0))
+            }
+            let np_res = try { it.call_value(mut host, promise_resolve, this_val, [next])? }
+            let next_promise = match np_res {
+                .Ok(v) => v,
+                .Err(t) => {
+                    let closed = try { it.iterator_close(mut host, rec, .Some(t.clone()))? }
+                    let reason = if closed is .Err(c) { c.value } else { t.value }
+                    it.call_reject(mut host, cap, reason)?
+                    return cap.promise
+                },
+            }
+            let then_res = if mode == 0 {
+                let f = it.make_elem_fn(N_PROMISE_ALL_ELEM, state, index)
+                try { it.invoke_then(mut host, next_promise, f, cap.reject)? }
+            } else if mode == 1 {
+                let f = it.make_elem_fn(N_PROMISE_ALLSETTLED_FULFILL, state, index)
+                let r = it.make_elem_fn(N_PROMISE_ALLSETTLED_REJECT, state, index)
+                try { it.invoke_then(mut host, next_promise, f, r)? }
+            } else if mode == 2 {
+                let r = it.make_elem_fn(N_PROMISE_ANY_REJECT, state, index)
+                try { it.invoke_then(mut host, next_promise, cap.resolve, r)? }
+            } else {
+                try { it.invoke_then(mut host, next_promise, cap.resolve, cap.reject)? }
+            }
+            if then_res is .Err(t) {
+                let closed = try { it.iterator_close(mut host, rec, .Some(t.clone()))? }
+                let reason = if closed is .Err(c) { c.value } else { t.value }
+                it.call_reject(mut host, cap, reason)?
+                return cap.promise
+            }
+            index = index + 1
+        } else {
+            if mode != 3 {
+                let rem = it.state_num(state, "remaining") - 1.0
+                it.rt.put_own(state, "remaining", .Num(rem))
+                if rem == 0.0 {
+                    let fin = if mode == 2 {
+                        try { it.finish_aggregate(mut host, state)? }
+                    } else {
+                        try { it.finish_values(mut host, state)? }
+                    }
+                    if fin is .Err(t) {
+                        it.call_reject(mut host, cap, t.value)?
+                    }
+                }
+            }
+            return cap.promise
+        }
+    }
+    cap.promise
+}
+
+priv fn Interp.invoke_then<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: Value, a: Value, b: Value) -> Value fails { Thrown } {
+    let then = it.get_property(mut host, target, "then")?
+    it.call_value(mut host, then, target, [a, b])?
+}
+
+// ------------------------------------------------------------ dispatch
+
+pub fn Interp.promise_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    let a1 = Interp.arg(args, 1)
+
+    if id == N_AGGREGATE_ERROR {
+        let errors = a0
+        let message = a1
+        let nt = if construct && it.rt.constructing_new_target is .Obj(_) { it.rt.constructing_new_target } else { Value.Obj(fo) }
+        let proto = it.coll_proto_from_ctor(mut host, nt, it.rt.aggregate_error_proto)?
+        let o = it.rt.new_object(.Some(proto))
+        it.rt.objects[o.to_u64()].class = .Error
+        if !(message is .Undefined) {
+            let m = it.to_string(mut host, message)?
+            it.rt.define(o, "message", Property { value: it.rt.intern(m), enumerable: false })
+        }
+        let options = Interp.arg(args, 2)
+        if options is .Obj(_) {
+            if it.rt.find_prop(options.obj_id(), "cause") is .Some(_) {
+                let cause = it.get_property(mut host, options, "cause")?
+                it.rt.define(o, "cause", Property { value: cause, enumerable: false })
+            }
+        }
+        let rec = it.get_iterator(mut host, errors)?
+        let arr = it.new_array(mut host)
+        let n: u64 = 0
+        loop {
+            let step = it.iterator_step(mut host, mut rec)?
+            if step is .Some(v) {
+                it.set_value_index(mut host, arr, n, v)
+                n = n + 1
+            } else { break }
+        }
+        it.rt.define(o, "errors", Property { value: .Obj(arr), enumerable: false })
+        return .Obj(o)
+    }
+
+    if id == N_PROMISE {
+        if !construct { fail it.type_error(mut host, "Promise constructor cannot be invoked without 'new'") }
+        if !it.rt.is_callable(a0) { fail it.type_error(mut host, "Promise resolver is not a function") }
+        let proto = it.coll_instance_proto(mut host, it.rt.promise_proto)?
+        let p = it.rt.new_object(.Some(proto))
+        it.rt.objects[p.to_u64()].class = .Promise
+        let cell = it.new_resolving_cell(p)
+        let res = it.make_resolving(cell, false)
+        let rej = it.make_resolving(cell, true)
+        let r = try { it.call_value(mut host, a0, .Undefined, [res, rej])? }
+        if r is .Err(t) {
+            let _ = it.call_value(mut host, rej, .Undefined, [t.value])?
+        }
+        return .Obj(p)
+    }
+
+    if id == N_PROMISE_SPECIES { return this_val }
+
+    if id == N_PROMISE_CAPABILITY_EXECUTOR {
+        if it.rt.objects[fo.to_u64()].bound is .Some((target, _, _)) {
+            if target is .Obj(cell) {
+                let prev_resolve = if it.rt.own(cell, "resolve") is .Some(pr) { pr.value } else { Value.Undefined }
+                let prev_reject = if it.rt.own(cell, "reject") is .Some(pj) { pj.value } else { Value.Undefined }
+                if !(prev_resolve is .Undefined) || !(prev_reject is .Undefined) {
+                    fail it.type_error(mut host, "resolve or reject function already set")
+                }
+                it.rt.put_own(cell, "resolve", a0)
+                it.rt.put_own(cell, "reject", a1)
+            }
+        }
+        return .Undefined
+    }
+
+    if id == N_PROMISE_RESOLVING || id == N_PROMISE_REJECTING {
+        if it.cell_take(mut host, fo) is .Some(p) {
+            if id == N_PROMISE_REJECTING {
+                it.reject_promise(mut host, p, a0)
+            } else {
+                it.resolve_promise(mut host, p, a0)
+            }
+        }
+        return .Undefined
+    }
+
+    if id == N_PROMISE_THENABLE_JOB {
+        let bound_copy = it.rt.objects[fo.to_u64()].bound.clone()
+        if bound_copy is .Some((target, thenable, saved)) {
+            if target is .Obj(p) {
+                let cell = it.new_resolving_cell(p)
+                let res = it.make_resolving(cell, false)
+                let rej = it.make_resolving(cell, true)
+                let then = Interp.arg(saved, 0)
+                let r = try { it.call_value(mut host, then, thenable, [res, rej])? }
+                if r is .Err(t) {
+                    let _ = it.call_value(mut host, rej, .Undefined, [t.value])?
+                }
+            }
+        }
+        return .Undefined
+    }
+
+    if id == N_PROMISE_THEN {
+        let p = it.require_promise(mut host, this_val)?
+        let ctor = it.species_constructor(mut host, this_val, it.rt.promise_ctor)?
+        let cap = it.new_promise_capability(mut host, ctor)?
+        let result = cap.promise
+        it.perform_promise_then(mut host, p, a0, a1, .Some(cap))
+        return result
+    }
+    if id == N_PROMISE_CATCH {
+        let then = it.get_property(mut host, this_val, "then")?
+        return it.call_value(mut host, then, this_val, [.Undefined, a0])?
+    }
+    if id == N_PROMISE_FINALLY {
+        if !(this_val is .Obj(_)) { fail it.type_error(mut host, "Promise.prototype.finally called on non-object") }
+        let ctor = it.species_constructor(mut host, this_val, it.rt.promise_ctor)?
+        let on_ok = a0
+        let on_err = a0
+        if it.rt.is_callable(a0) {
+            let f = it.rt.promise_native_fn("", N_PROMISE_FINALLY_FULFILL, 1, false)
+            it.rt.objects[f.to_u64()].bound = .Some((a0, ctor, []))
+            on_ok = .Obj(f)
+            let g = it.rt.promise_native_fn("", N_PROMISE_FINALLY_REJECT, 1, false)
+            it.rt.objects[g.to_u64()].bound = .Some((a0, ctor, []))
+            on_err = .Obj(g)
+        }
+        let then = it.get_property(mut host, this_val, "then")?
+        return it.call_value(mut host, then, this_val, [on_ok, on_err])?
+    }
+    if id == N_PROMISE_FINALLY_FULFILL || id == N_PROMISE_FINALLY_REJECT {
+        let on_finally = if it.rt.objects[fo.to_u64()].bound is .Some((f, _, _)) { f } else { Value.Undefined }
+        let ctor = if it.rt.objects[fo.to_u64()].bound is .Some((_, c, _)) { c } else { Value.Undefined }
+        let result = it.call_value(mut host, on_finally, .Undefined, [])?
+        let p = it.promise_resolve_with(mut host, ctor, result)?
+        let thunk_id = if id == N_PROMISE_FINALLY_FULFILL { N_PROMISE_VALUE_THUNK } else { N_PROMISE_THROWER }
+        let thunk = it.rt.promise_native_fn("", thunk_id, 0, false)
+        it.rt.objects[thunk.to_u64()].bound = .Some((a0, .Undefined, []))
+        let then = it.get_property(mut host, p, "then")?
+        return it.call_value(mut host, then, p, [.Obj(thunk)])?
+    }
+    if id == N_PROMISE_VALUE_THUNK {
+        if it.rt.objects[fo.to_u64()].bound is .Some((v, _, _)) { return v }
+        return .Undefined
+    }
+    if id == N_PROMISE_THROWER {
+        let v = if it.rt.objects[fo.to_u64()].bound is .Some((v, _, _)) { v } else { Value.Undefined }
+        fail Thrown { value: v }
+    }
+
+    if id == N_PROMISE_RESOLVE {
+        if !(this_val is .Obj(_)) { fail it.type_error(mut host, "Promise.resolve called on non-object") }
+        return it.promise_resolve_with(mut host, this_val, a0)?
+    }
+    if id == N_PROMISE_REJECT {
+        let cap = it.new_promise_capability(mut host, this_val)?
+        it.call_reject(mut host, cap, a0)?
+        return cap.promise
+    }
+    if id == N_PROMISE_WITHRESOLVERS {
+        let cap = it.new_promise_capability(mut host, this_val)?
+        let o = it.rt.new_object(.Some(it.rt.object_proto))
+        it.rt.put_own(o, "promise", cap.promise)
+        it.rt.put_own(o, "resolve", cap.resolve)
+        it.rt.put_own(o, "reject", cap.reject)
+        return .Obj(o)
+    }
+    if id == N_PROMISE_ALL { return it.promise_combinator(mut host, this_val, a0, 0)? }
+    if id == N_PROMISE_ALLSETTLED { return it.promise_combinator(mut host, this_val, a0, 1)? }
+    if id == N_PROMISE_ANY { return it.promise_combinator(mut host, this_val, a0, 2)? }
+    if id == N_PROMISE_RACE { return it.promise_combinator(mut host, this_val, a0, 3)? }
+
+    if id == N_PROMISE_ALL_ELEM || id == N_PROMISE_ALLSETTLED_FULFILL || id == N_PROMISE_ALLSETTLED_REJECT || id == N_PROMISE_ANY_REJECT {
+        if it.elem_already_called(fo) { return .Undefined }
+        let state = it.elem_state(fo)
+        let index = it.elem_index(fo)
+        let values = it.state_val(state, "values")
+        if values is .Obj(va) {
+            if id == N_PROMISE_ALLSETTLED_FULFILL || id == N_PROMISE_ALLSETTLED_REJECT {
+                let obj = it.rt.new_object(.Some(it.rt.object_proto))
+                if id == N_PROMISE_ALLSETTLED_FULFILL {
+                    it.rt.put_own(obj, "status", it.rt.intern("fulfilled"))
+                    it.rt.put_own(obj, "value", a0)
+                } else {
+                    it.rt.put_own(obj, "status", it.rt.intern("rejected"))
+                    it.rt.put_own(obj, "reason", a0)
+                }
+                it.set_value_index(mut host, va, index, .Obj(obj))
+            } else {
+                it.set_value_index(mut host, va, index, a0)
+            }
+        }
+        let rem = it.state_num(state, "remaining") - 1.0
+        it.rt.put_own(state, "remaining", .Num(rem))
+        if rem == 0.0 {
+            if id == N_PROMISE_ANY_REJECT {
+                it.finish_aggregate(mut host, state)?
+            } else {
+                it.finish_values(mut host, state)?
+            }
+        }
+        return .Undefined
+    }
+    .Undefined
+}

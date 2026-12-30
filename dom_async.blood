@@ -1,76 +1,5 @@
 namespace sangre_js
 
-pub fn Interp.new_promise(mut it: Interp) -> u32 {
-    let o = it.rt.new_object(.Some(it.rt.dom.promise_proto))
-    it.rt.objects[o.to_u64()].class = .Promise
-    o
-}
-
-pub fn Value.obj_id(v: Value) -> u32 {
-    if v is .Obj(o) { return o }
-    0
-}
-
-/// Settles a pending promise. A promise fulfilled with another promise adopts its state.
-pub fn Interp.settle<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, state: u8, value: Value) {
-    let _ = host
-    if it.rt.objects[p.to_u64()].pstate != 0 { return }
-    if state == 1 && value is .Obj(v) {
-        if it.rt.objects[v.to_u64()].class == .Promise {
-            if v == p {
-                it.rt.objects[p.to_u64()].pstate = 2
-                let e = it.rt.make_error(1, "chaining cycle detected for promise")
-                it.rt.objects[p.to_u64()].presult = e
-                it.rt.dom.jobs.push(.React { promise: p })
-                return
-            }
-            // forward: when v settles, settle p the same way
-            it.rt.objects[v.to_u64()].reactions.push(Reaction { child: p })
-            if it.rt.objects[v.to_u64()].pstate != 0 {
-                it.rt.dom.jobs.push(.React { promise: v })
-            }
-            // mark p as resolved-but-waiting by leaving it pending; it cannot be resolved again
-            it.rt.objects[p.to_u64()].pstate = 3
-            return
-        }
-    }
-    it.rt.objects[p.to_u64()].pstate = state
-    it.rt.objects[p.to_u64()].presult = value
-    it.rt.dom.jobs.push(.React { promise: p })
-}
-
-pub fn Interp.run_reactions<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32) -> Vec<Thrown> {
-    let errors: Vec<Thrown> = []
-    let state = it.rt.objects[p.to_u64()].pstate
-    if state == 0 || state == 3 { return errors }
-    let value = it.rt.objects[p.to_u64()].presult
-    let rs = it.rt.objects[p.to_u64()].reactions.clone()
-    it.rt.objects[p.to_u64()].reactions = []
-    for r in rs {
-        let handler = if state == 1 { r.on_ok } else { r.on_err }
-        if r.child != 0 && !(handler is .Obj(_)) {
-            let c = r.child
-            if it.rt.objects[c.to_u64()].pstate == 3 { it.rt.objects[c.to_u64()].pstate = 0 }
-            it.settle(mut host, c, state, value)
-            continue
-        }
-        if handler is .Obj(_) {
-            let res = try { it.call_value(mut host, handler, .Undefined, [value])? }
-            if r.child != 0 {
-                let c = r.child
-                if it.rt.objects[c.to_u64()].pstate == 3 { it.rt.objects[c.to_u64()].pstate = 0 }
-                match res {
-                    .Ok(v) => it.settle(mut host, c, 1, v),
-                    .Err(t) => it.settle(mut host, c, 2, t.value),
-                }
-            }
-        } else if r.child == 0 {
-            // unhandled rejection: ignored
-        }
-    }
-    errors
-}
-
 pub fn Job.clone_job(j: Job) -> Job {
     match j {
         .Call { f, args } => {
@@ -78,26 +7,26 @@ pub fn Job.clone_job(j: Job) -> Job {
             for x in args { a.push(x) }
             Job.Call { f, args: a }
         },
-        .React { promise } => Job.React { promise },
+        .React { promise, reaction } => Job.React { promise, reaction },
     }
 }
 
 pub fn Interp.drain_jobs<H: sangre_js.binding.Host>(mut it: Interp, mut host: H) -> Vec<Thrown> {
     let errors: Vec<Thrown> = []
     let guard: u64 = 0
-    while it.rt.dom.jobs.len() > 0 && guard < 1000000 {
+    while it.rt.jobs.len() > 0 && guard < 1000000 {
         guard = guard + 1
-        let job = it.rt.dom.jobs[0].clone_job()
+        let job = it.rt.jobs[0].clone_job()
         let rest: Vec<Job> = []
-        for i in 1..it.rt.dom.jobs.len() { rest.push(it.rt.dom.jobs[i].clone_job()) }
-        it.rt.dom.jobs = rest
+        for i in 1..it.rt.jobs.len() { rest.push(it.rt.jobs[i].clone_job()) }
+        it.rt.jobs = rest
         match job {
             .Call { f, args } => {
                 let r = try { it.call_value(mut host, f, .Undefined, args)? }
                 if r is .Err(t) { errors.push(t.clone()) }
             },
-            .React { promise } => {
-                for t in it.run_reactions(mut host, promise) { errors.push(t.clone()) }
+            .React { promise, reaction } => {
+                for t in it.run_reaction(mut host, promise, reaction) { errors.push(t.clone()) }
             },
         }
     }
@@ -165,7 +94,7 @@ pub fn Interp.async_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     }
     if id == D_QUEUE_MICRO {
         if !(a0 is .Obj(_)) { fail it.type_error(mut host, "queueMicrotask requires a function") }
-        it.rt.dom.jobs.push(.Call { f: a0, args: [] })
+        it.enqueue_job(.Call { f: a0, args: [] })
         return .Undefined
     }
     if id == D_FETCH {
@@ -203,61 +132,10 @@ pub fn Interp.async_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         it.rt.dom.fetches.push(FetchRec { id: rid, promise: p })
         return .Obj(p)
     }
-    if id == D_PROMISE_CTOR {
-        if !construct_flag(fo) { fail it.type_error(mut host, "Promise constructor cannot be invoked without 'new'") }
-        let p = it.new_promise()
-        let res = it.rt.native("resolve", D_RESOLVER, 1, false)
-        let rej = it.rt.native("reject", D_REJECTER, 1, false)
-        it.rt.objects[res.to_u64()].bound = .Some((.Obj(p), .Undefined, []))
-        it.rt.objects[rej.to_u64()].bound = .Some((.Obj(p), .Undefined, []))
-        let ex = Interp.arg(args, 0)
-        let r = try { it.call_value(mut host, ex, .Undefined, [.Obj(res), .Obj(rej)])? }
-        if r is .Err(t) { it.settle(mut host, p, 2, t.value) }
-        return .Obj(p)
-    }
-    if id == D_RESOLVER || id == D_REJECTER {
-        if it.rt.objects[fo.to_u64()].bound is .Some((target, bt, ba)) {
-            let _ = bt
-            let _ = ba
-            if target is .Obj(p) {
-                if it.rt.objects[p.to_u64()].pstate == 3 { return .Undefined }
-                it.settle(mut host, p, if id == D_RESOLVER { 1 } else { 2 }, a0)
-            }
-        }
-        return .Undefined
-    }
-    if id == D_PROMISE_RESOLVE || id == D_PROMISE_REJECT {
-        let p = it.new_promise()
-        it.settle(mut host, p, if id == D_PROMISE_RESOLVE { 1 } else { 2 }, a0)
-        return .Obj(p)
-    }
-    if id == D_PROMISE_THEN || id == D_PROMISE_CATCH || id == D_PROMISE_FINALLY {
-        if !(this_val is .Obj(_)) { fail it.type_error(mut host, "called on a non-promise") }
-        let p = if this_val is .Obj(x) { x } else { 0 }
-        if it.rt.objects[p.to_u64()].class != .Promise { fail it.type_error(mut host, "called on a non-promise") }
-        let child = it.new_promise()
-        let on_ok = a0
-        let on_err = a1
-        if id == D_PROMISE_CATCH { on_err = a0; on_ok = .Undefined }
-        if id == D_PROMISE_FINALLY {
-            on_ok = a0
-            on_err = a0
-        }
-        it.rt.objects[p.to_u64()].reactions.push(Reaction { on_ok, on_err, child })
-        if it.rt.objects[p.to_u64()].pstate != 0 && it.rt.objects[p.to_u64()].pstate != 3 {
-            it.rt.dom.jobs.push(.React { promise: p })
-        }
-        return .Obj(child)
-    }
     if id == D_RESP_TEXT || id == D_RESP_JSON || id == D_RESP_GET {
         return it.response_native(mut host, id, fo, this_val)?
     }
     .Undefined
-}
-
-priv fn construct_flag(fo: u32) -> bool {
-    let _ = fo
-    true
 }
 
 /// UTF-8 bytes of a string.

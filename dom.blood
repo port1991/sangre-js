@@ -43,11 +43,15 @@ pub struct Reaction {
     pub on_ok: Value = .Undefined,
     pub on_err: Value = .Undefined,
     pub child: u32 = 0,
+    /// 1 fulfill reaction, 2 reject reaction.
+    pub kind: u8 = 1,
+    pub resolve: Value = .Undefined,
+    pub reject: Value = .Undefined,
 }
 
 pub enum Job {
     Call { f: Value, args: Vec<Value> }
-    React { promise: u32 }
+    React { promise: u32, reaction: Reaction }
 }
 
 /// Engine-side DOM state for one realm.
@@ -59,7 +63,6 @@ pub struct Dom {
     pub timers: Vec<TimerRec> = [],
     pub fetches: Vec<FetchRec> = [],
     pub tasks: Vec<sangre_js.binding.Task> = [],
-    pub jobs: Vec<Job> = [],
     pub limits: sangre_js.binding.Limits = sangre_js.binding.Limits {},
     pub url: str = "",
     // prototypes

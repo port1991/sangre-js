@@ -170,17 +170,8 @@ pub fn Interp.install_dom<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     let _ = it.rt.method(g, "queueMicrotask", D_QUEUE_MICRO, 1)
     let _ = it.rt.method(g, "fetch", D_FETCH, 1)
 
-    let pp = it.rt.new_object(.Some(it.rt.object_proto))
-    it.rt.dom.promise_proto = pp
-    let _ = it.rt.method(pp, "then", D_PROMISE_THEN, 2)
-    let _ = it.rt.method(pp, "catch", D_PROMISE_CATCH, 1)
-    let _ = it.rt.method(pp, "finally", D_PROMISE_FINALLY, 1)
-    let pc = it.rt.native("Promise", D_PROMISE_CTOR, 1, true)
-    it.rt.define(pc, "prototype", Property { value: .Obj(pp), writable: false, enumerable: false, configurable: false })
-    it.rt.define(pp, "constructor", Property { value: .Obj(pc), enumerable: false })
-    let _ = it.rt.method(pc, "resolve", D_PROMISE_RESOLVE, 1)
-    let _ = it.rt.method(pc, "reject", D_PROMISE_REJECT, 1)
-    it.rt.global_var("Promise", .Obj(pc))
+    // Promise is installed for every realm by Rt.init_promises.
+    it.rt.dom.promise_proto = it.rt.promise_proto
 
     let rp = it.rt.new_object(.Some(it.rt.object_proto))
     it.rt.dom.response_proto = rp

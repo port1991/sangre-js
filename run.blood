@@ -52,7 +52,12 @@ pub fn run_source(src: str) -> RunResult {
     let it = Interp.new()
     let host = NoHost {}
     let r = try { it.eval_script(mut host, src)? }
+    let job_errors = it.drain_jobs(mut host)
     let res = RunResult { output: it.rt.output.clone() }
+    if r is .Ok(_) && job_errors.len() > 0 {
+        res.ok = false
+        res.error = it.format_thrown(mut host, job_errors[0].value)
+    }
     if r is .Err(t) {
         res.ok = false
         res.error = it.format_thrown(mut host, t.value)
