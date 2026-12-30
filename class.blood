@@ -217,7 +217,10 @@ pub fn Interp.construct_with_target<H: sangre_js.binding.Host>(mut it: Interp, m
                             it.rt.depth = it.rt.depth - 1
                             fail it.throw_error(mut host, 2, "maximum call stack size exceeded")
                         }
+                        let saved_nt = it.rt.constructing_new_target
+                        it.rt.constructing_new_target = new_target
                         let r = try { it.call_native(mut host, id, o, .Undefined, args, true)? }
+                        it.rt.constructing_new_target = saved_nt
                         it.rt.depth = it.rt.depth - 1
                         match r {
                             .Ok(v) => {

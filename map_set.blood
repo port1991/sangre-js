@@ -1,0 +1,539 @@
+namespace sangre_js
+
+// Native ids for keyed collections (168..199).
+pub const N_COLL_MAP: u32 = 170
+pub const N_MAP_SET: u32 = 171
+pub const N_MAP_GET: u32 = 172
+pub const N_MAP_HAS: u32 = 173
+pub const N_MAP_DELETE: u32 = 174
+pub const N_MAP_CLEAR: u32 = 175
+pub const N_MAP_FOREACH: u32 = 176
+pub const N_MAP_KEYS: u32 = 177
+pub const N_MAP_VALUES: u32 = 178
+pub const N_MAP_ENTRIES: u32 = 179
+pub const N_MAP_SIZE: u32 = 180
+pub const N_MAP_SPECIES: u32 = 181
+pub const N_COLL_SET: u32 = 182
+pub const N_SET_ADD: u32 = 183
+pub const N_SET_HAS: u32 = 184
+pub const N_SET_DELETE: u32 = 185
+pub const N_SET_CLEAR: u32 = 186
+pub const N_SET_FOREACH: u32 = 187
+pub const N_SET_VALUES: u32 = 188
+pub const N_SET_ENTRIES: u32 = 189
+pub const N_SET_SIZE: u32 = 190
+pub const N_SET_SPECIES: u32 = 191
+pub const N_COLL_WEAKMAP: u32 = 192
+pub const N_WEAKMAP_SET: u32 = 193
+pub const N_WEAKMAP_GET: u32 = 194
+pub const N_WEAKMAP_HAS: u32 = 195
+pub const N_WEAKMAP_DELETE: u32 = 196
+pub const N_COLL_WEAKSET: u32 = 197
+pub const N_WEAKSET_ADD: u32 = 198
+pub const N_WEAKSET_HAS: u32 = 199
+pub const N_WEAKSET_DELETE: u32 = 168
+pub const N_COLL_ITER_NEXT: u32 = 169
+
+// Collection kinds stored in Obj.coll_kind.
+priv const C_MAP: u8 = 1
+priv const C_SET: u8 = 2
+priv const C_WEAKMAP: u8 = 3
+priv const C_WEAKSET: u8 = 4
+
+// Iterator kinds stored in Obj.iter_kind (5..9).
+priv const I_MAP_KEYS: u8 = 5
+priv const I_MAP_VALUES: u8 = 6
+priv const I_MAP_ENTRIES: u8 = 7
+priv const I_SET_VALUES: u8 = 8
+priv const I_SET_ENTRIES: u8 = 9
+
+/// One entry of a keyed collection. Deleted entries stay in the list as
+/// tombstones (deleted = true) so live iterators keep their positions.
+@derive(Copy)
+pub struct CollEntry {
+    pub key: Value = .Undefined,
+    pub value: Value = .Undefined,
+    pub deleted: bool = false,
+}
+
+// ------------------------------------------------------------ key lookup
+
+/// SameValueZero for collection keys.
+pub fn Rt.same_value_zero(rt: Rt, a: Value, b: Value) -> bool {
+    match a {
+        .Undefined => b is .Undefined,
+        .Null => b is .Null,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Num(x) => b is .Num(y) && (x == y || (x != x && y != y)),
+        .Str(x) => b is .Str(y) && rt.s(x) == rt.s(y),
+        .Sym(x) => b is .Sym(y) && x == y,
+        .Obj(x) => b is .Obj(y) && x == y,
+    }
+}
+
+/// Finds the live entry for key in collection o, using per-type hash indexes.
+pub fn Rt.coll_find(rt: Rt, o: u32, key: Value) -> Option<u64> {
+    let c = rt.objects[o.to_u64()]
+    match key {
+        .Undefined => c.coll_undefined,
+        .Null => c.coll_null,
+        .Bool(b) => if b { c.coll_true } else { c.coll_false },
+        .Num(n) => {
+            let bits = std.f64.to_bits(n)
+            if n == 0.0 { bits = 0 }
+            if n != n { bits = 0x7ff8000000000000 }
+            if c.coll_nums.get_view(bits) is .Some(i) { return .Some(i) }
+            .None
+        },
+        .Str(sid) => {
+            let s = rt.s(sid)
+            if c.coll_strs.get_view(s) is .Some(list) {
+                for i in list {
+                    if rt.same_value_zero(c.coll_entries[i].key, key) { return .Some(i) }
+                }
+            }
+            .None
+        },
+        .Sym(sid) => {
+            if c.coll_syms.get_view(sid) is .Some(i) { return .Some(i) }
+            .None
+        },
+        .Obj(id) => {
+            if c.coll_objs.get_view(id) is .Some(i) { return .Some(i) }
+            .None
+        },
+    }
+}
+
+priv fn Rt.coll_index_insert(mut rt: Rt, o: u32, key: Value, i: u64) {
+    let c = o.to_u64()
+    match key {
+        .Undefined => rt.objects[c].coll_undefined = .Some(i),
+        .Null => rt.objects[c].coll_null = .Some(i),
+        .Bool(b) => {
+            if b { rt.objects[c].coll_true = .Some(i) } else { rt.objects[c].coll_false = .Some(i) }
+        },
+        .Num(n) => {
+            let bits = std.f64.to_bits(n)
+            if n == 0.0 { bits = 0 }
+            if n != n { bits = 0x7ff8000000000000 }
+            rt.objects[c].coll_nums.insert(bits, i)
+        },
+        .Str(sid) => {
+            let s = rt.s(sid)
+            rt.objects[c].coll_strs.push_entry(s, i)
+        },
+        .Sym(sid) => rt.objects[c].coll_syms.insert(sid, i),
+        .Obj(id) => rt.objects[c].coll_objs.insert(id, i),
+    }
+}
+
+priv fn Rt.coll_index_remove(mut rt: Rt, o: u32, key: Value, i: u64) {
+    let c = o.to_u64()
+    match key {
+        .Undefined => rt.objects[c].coll_undefined = .None,
+        .Null => rt.objects[c].coll_null = .None,
+        .Bool(b) => {
+            if b { rt.objects[c].coll_true = .None } else { rt.objects[c].coll_false = .None }
+        },
+        .Num(n) => {
+            let bits = std.f64.to_bits(n)
+            if n == 0.0 { bits = 0 }
+            if n != n { bits = 0x7ff8000000000000 }
+            let _ = rt.objects[c].coll_nums.remove(bits)
+        },
+        .Str(sid) => {
+            let s = rt.s(sid)
+            if rt.objects[c].coll_strs.get_view(s) is .Some(list) {
+                let keep: Vec<u64> = [x for x in list if x != i]
+                if keep.is_empty() {
+                    let _ = rt.objects[c].coll_strs.remove(s)
+                } else {
+                    rt.objects[c].coll_strs.insert(s, keep)
+                }
+            }
+        },
+        .Sym(sid) => { let _ = rt.objects[c].coll_syms.remove(sid) },
+        .Obj(id) => { let _ = rt.objects[c].coll_objs.remove(id) },
+    }
+}
+
+/// Sets key to value, replacing an existing live entry or appending a new one.
+pub fn Rt.coll_set(mut rt: Rt, o: u32, key: Value, value: Value) {
+    if rt.coll_find(o, key) is .Some(i) {
+        rt.objects[o.to_u64()].coll_entries[i].value = value
+        return
+    }
+    // CanonicalizeKeyedCollectionKey: -0 is stored as +0.
+    let k = if key is .Num(n) && n == 0.0 { Value.Num(0.0) } else { key }
+    let c = o.to_u64()
+    rt.objects[c].coll_entries.push(CollEntry { key: k, value })
+    let i = rt.objects[c].coll_entries.len() - 1
+    rt.objects[c].coll_size = rt.objects[c].coll_size + 1
+    rt.coll_index_insert(o, k, i)
+}
+
+/// Deletes key; returns true when a live entry was removed.
+pub fn Rt.coll_delete(mut rt: Rt, o: u32, key: Value) -> bool {
+    if rt.coll_find(o, key) is .Some(i) {
+        let c = o.to_u64()
+        let k = rt.objects[c].coll_entries[i].key
+        rt.objects[c].coll_entries[i].deleted = true
+        rt.objects[c].coll_entries[i].key = .Undefined
+        rt.objects[c].coll_entries[i].value = .Undefined
+        rt.objects[c].coll_size = rt.objects[c].coll_size - 1
+        rt.coll_index_remove(o, k, i)
+        return true
+    }
+    false
+}
+
+/// Clears a collection by tombstoning every entry; the list itself is kept
+/// so suspended iterators continue from their positions.
+pub fn Rt.coll_clear(mut rt: Rt, o: u32) {
+    let c = o.to_u64()
+    for i in 0..rt.objects[c].coll_entries.len() {
+        rt.objects[c].coll_entries[i].deleted = true
+        rt.objects[c].coll_entries[i].key = .Undefined
+        rt.objects[c].coll_entries[i].value = .Undefined
+    }
+    rt.objects[c].coll_size = 0
+    rt.objects[c].coll_undefined = .None
+    rt.objects[c].coll_null = .None
+    rt.objects[c].coll_true = .None
+    rt.objects[c].coll_false = .None
+    rt.objects[c].coll_nums.clear()
+    rt.objects[c].coll_strs.clear()
+    rt.objects[c].coll_syms.clear()
+    rt.objects[c].coll_objs.clear()
+}
+
+/// CanBeHeldWeakly: objects and symbols that are not registered with Symbol.for.
+pub fn Rt.can_be_held_weakly(rt: Rt, v: Value) -> bool {
+    if v is .Obj(_) { return true }
+    if v is .Sym(sid) { return !rt.sym_registry_rev.contains(sid) }
+    false
+}
+
+// ------------------------------------------------------------ setup
+
+priv fn Rt.coll_ctor(mut rt: Rt, name: str, id: u32, proto: u32) -> u32 {
+    let c = rt.native(name, id, 0, true)
+    rt.define(c, "prototype", Property { value: .Obj(proto), writable: false, enumerable: false, configurable: false })
+    rt.define(proto, "constructor", Property { value: .Obj(c), enumerable: false })
+    rt.global_var(name, .Obj(c))
+    c
+}
+
+priv fn Rt.tag(mut rt: Rt, proto: u32, text: str) {
+    rt.define_key(proto, .Sym(rt.sym_to_string_tag), Property { value: rt.intern(text), writable: false, enumerable: false, configurable: true })
+}
+
+priv fn Rt.species(mut rt: Rt, ctor: u32, id: u32) {
+    let g = rt.native("get [Symbol.species]", id, 0, false)
+    rt.define_key(ctor, .Sym(rt.sym_species), Property { kind: .Accessor, getter: .Obj(g), enumerable: false, configurable: true })
+}
+
+/// Initializes Map, Set, WeakMap, WeakSet and their iterator prototypes.
+pub fn Rt.init_collections(mut rt: Rt) {
+    rt.map_proto = rt.new_object(.Some(rt.object_proto))
+    rt.set_proto = rt.new_object(.Some(rt.object_proto))
+    rt.weakmap_proto = rt.new_object(.Some(rt.object_proto))
+    rt.weakset_proto = rt.new_object(.Some(rt.object_proto))
+    rt.map_iter_proto = rt.new_object(.Some(rt.iter_proto))
+    rt.set_iter_proto = rt.new_object(.Some(rt.iter_proto))
+
+    let mp = rt.map_proto
+    let map_ctor = rt.coll_ctor("Map", N_COLL_MAP, mp)
+    let _ = rt.method(mp, "set", N_MAP_SET, 2)
+    let _ = rt.method(mp, "get", N_MAP_GET, 1)
+    let _ = rt.method(mp, "has", N_MAP_HAS, 1)
+    let _ = rt.method(mp, "delete", N_MAP_DELETE, 1)
+    let _ = rt.method(mp, "clear", N_MAP_CLEAR, 0)
+    let _ = rt.method(mp, "forEach", N_MAP_FOREACH, 1)
+    let _ = rt.method(mp, "keys", N_MAP_KEYS, 0)
+    let _ = rt.method(mp, "values", N_MAP_VALUES, 0)
+    let entries = rt.method(mp, "entries", N_MAP_ENTRIES, 0)
+    rt.define_key(mp, .Sym(rt.sym_iterator), Property { value: .Obj(entries), writable: true, enumerable: false, configurable: true })
+    let size_get = rt.native("get size", N_MAP_SIZE, 0, false)
+    rt.define(mp, "size", Property { kind: .Accessor, getter: .Obj(size_get), enumerable: false, configurable: true })
+    rt.tag(mp, "Map")
+    rt.species(map_ctor, N_MAP_SPECIES)
+
+    let sp = rt.set_proto
+    let set_ctor = rt.coll_ctor("Set", N_COLL_SET, sp)
+    let _ = rt.method(sp, "add", N_SET_ADD, 1)
+    let _ = rt.method(sp, "has", N_SET_HAS, 1)
+    let _ = rt.method(sp, "delete", N_SET_DELETE, 1)
+    let _ = rt.method(sp, "clear", N_SET_CLEAR, 0)
+    let _ = rt.method(sp, "forEach", N_SET_FOREACH, 1)
+    // Set.prototype.keys is the same function object as Set.prototype.values.
+    let values = rt.method(sp, "values", N_SET_VALUES, 0)
+    rt.define(sp, "keys", Property { value: .Obj(values), enumerable: false })
+    let _ = rt.method(sp, "entries", N_SET_ENTRIES, 0)
+    rt.define_key(sp, .Sym(rt.sym_iterator), Property { value: .Obj(values), writable: true, enumerable: false, configurable: true })
+    let set_size_get = rt.native("get size", N_SET_SIZE, 0, false)
+    rt.define(sp, "size", Property { kind: .Accessor, getter: .Obj(set_size_get), enumerable: false, configurable: true })
+    rt.tag(sp, "Set")
+    rt.species(set_ctor, N_SET_SPECIES)
+
+    let wp = rt.weakmap_proto
+    let _ = rt.coll_ctor("WeakMap", N_COLL_WEAKMAP, wp)
+    let _ = rt.method(wp, "set", N_WEAKMAP_SET, 2)
+    let _ = rt.method(wp, "get", N_WEAKMAP_GET, 1)
+    let _ = rt.method(wp, "has", N_WEAKMAP_HAS, 1)
+    let _ = rt.method(wp, "delete", N_WEAKMAP_DELETE, 1)
+    rt.tag(wp, "WeakMap")
+
+    let wsp = rt.weakset_proto
+    let _ = rt.coll_ctor("WeakSet", N_COLL_WEAKSET, wsp)
+    let _ = rt.method(wsp, "add", N_WEAKSET_ADD, 1)
+    let _ = rt.method(wsp, "has", N_WEAKSET_HAS, 1)
+    let _ = rt.method(wsp, "delete", N_WEAKSET_DELETE, 1)
+    rt.tag(wsp, "WeakSet")
+
+    rt.map_iter_next_fn = rt.method(rt.map_iter_proto, "next", N_COLL_ITER_NEXT, 0)
+    rt.tag(rt.map_iter_proto, "Map Iterator")
+    let _ = rt.method(rt.set_iter_proto, "next", N_COLL_ITER_NEXT, 0)
+    rt.tag(rt.set_iter_proto, "Set Iterator")
+}
+
+// ------------------------------------------------------------ helpers
+
+/// Returns the receiver if it is a collection of one of the accepted kinds.
+priv fn Interp.require_coll<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, a: u8, b: u8, what: str) -> u32 fails { Thrown } {
+    if v is .Obj(o) {
+        let k = it.rt.objects[o.to_u64()].coll_kind
+        if k == a || k == b { return o }
+    }
+    let msg = what.clone()
+    msg.push(" called on incompatible receiver")
+    fail it.type_error(mut host, msg)
+}
+
+/// Prototype for a new instance: from new.target when constructing a subclass.
+priv fn Interp.coll_instance_proto<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, default_proto: u32) -> u32 fails { Thrown } {
+    let nt = it.rt.constructing_new_target
+    if nt is .Obj(_) {
+        return it.coll_proto_from_ctor(mut host, nt, default_proto)?
+    }
+    default_proto
+}
+
+priv fn Interp.coll_proto_from_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, default_proto: u32) -> u32 fails { Thrown } {
+    let p = it.get_property(mut host, ctor, "prototype")?
+    if p is .Obj(po) { return po }
+    default_proto
+}
+
+priv fn Interp.new_coll<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, kind: u8, default_proto: u32) -> u32 fails { Thrown } {
+    let p = it.coll_instance_proto(mut host, default_proto)?
+    let o = it.rt.new_object(.Some(p))
+    it.rt.objects[o.to_u64()].coll_kind = kind
+    o
+}
+
+/// Adds entries from an iterable by calling adder (this.set or this.add).
+/// kind_map is true for Map/WeakMap (entries are pairs), false for Set/WeakSet.
+priv fn Interp.coll_add_from_iterable<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: u32, iterable: Value, adder_name: str, pairs: bool) -> () fails { Thrown } {
+    let adder = it.get_property(mut host, .Obj(target), adder_name)?
+    if !it.rt.is_callable(adder) {
+        let msg = adder_name.clone()
+        msg.push(" method is not callable")
+        fail it.type_error(mut host, msg)
+    }
+    let rec = it.get_iterator(mut host, iterable)?
+    loop {
+        let step_res = try { it.iterator_step(mut host, mut rec)? }
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(t) => fail t,
+        }
+        if step is .Some(next) {
+            if pairs {
+                if next is .Obj(_) {} else {
+                    let e = it.type_error(mut host, "iterator value is not an entry object")
+                    it.iterator_close(mut host, rec, .Some(e))?
+                    return
+                }
+                let kr = try { it.get_property(mut host, next, "0")? }
+                let key = match kr {
+                    .Ok(k) => k,
+                    .Err(t) => {
+                        it.iterator_close(mut host, rec, .Some(t))?
+                        return
+                    },
+                }
+                let vr = try { it.get_property(mut host, next, "1")? }
+                let value = match vr {
+                    .Ok(v) => v,
+                    .Err(t) => {
+                        it.iterator_close(mut host, rec, .Some(t))?
+                        return
+                    },
+                }
+                let cr = try { it.call_value(mut host, adder, .Obj(target), [key, value])? }
+                if cr is .Err(t) {
+                    it.iterator_close(mut host, rec, .Some(t))?
+                    return
+                }
+            } else {
+                let cr = try { it.call_value(mut host, adder, .Obj(target), [next])? }
+                if cr is .Err(t) {
+                    it.iterator_close(mut host, rec, .Some(t))?
+                    return
+                }
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn Interp.coll_iterator<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, this_val: Value, kind: u8, a: u8, b: u8, what: str) -> Value fails { Thrown } {
+    let o = it.require_coll(mut host, this_val, a, b, what)?
+    let proto = if kind >= I_SET_VALUES { it.rt.set_iter_proto } else { it.rt.map_iter_proto }
+    let io = it.rt.new_object(.Some(proto))
+    it.rt.objects[io.to_u64()].iter_kind = kind
+    it.rt.objects[io.to_u64()].iter_target = .Obj(o)
+    it.rt.objects[io.to_u64()].iter_pos = 0
+    .Obj(io)
+}
+
+// ------------------------------------------------------------ dispatch
+
+pub fn Interp.collection_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    let a1 = Interp.arg(args, 1)
+
+    if id == N_COLL_MAP || id == N_COLL_SET || id == N_COLL_WEAKMAP || id == N_COLL_WEAKSET {
+        if !construct {
+            fail it.type_error(mut host, "constructor requires 'new'")
+        }
+        let kind = if id == N_COLL_MAP { C_MAP } else if id == N_COLL_SET { C_SET } else if id == N_COLL_WEAKMAP { C_WEAKMAP } else { C_WEAKSET }
+        let proto = if id == N_COLL_MAP { it.rt.map_proto } else if id == N_COLL_SET { it.rt.set_proto } else if id == N_COLL_WEAKMAP { it.rt.weakmap_proto } else { it.rt.weakset_proto }
+        let o = it.new_coll(mut host, kind, proto)?
+        if a0 is .Undefined || a0 is .Null { return .Obj(o) }
+        let pairs = id == N_COLL_MAP || id == N_COLL_WEAKMAP
+        let adder = if pairs { "set" } else { "add" }
+        it.coll_add_from_iterable(mut host, o, a0, adder, pairs)?
+        return .Obj(o)
+    }
+
+    if id == N_MAP_SPECIES || id == N_SET_SPECIES { return this_val }
+
+    if id == N_MAP_SET || id == N_WEAKMAP_SET {
+        let weak = id == N_WEAKMAP_SET
+        let o = if weak { it.require_coll(mut host, this_val, C_WEAKMAP, C_WEAKMAP, "WeakMap.prototype.set")? } else { it.require_coll(mut host, this_val, C_MAP, C_MAP, "Map.prototype.set")? }
+        if weak && !it.rt.can_be_held_weakly(a0) {
+            fail it.type_error(mut host, "Invalid value used as weak map key")
+        }
+        it.rt.coll_set(o, a0, a1)
+        return .Obj(o)
+    }
+    if id == N_SET_ADD || id == N_WEAKSET_ADD {
+        let weak = id == N_WEAKSET_ADD
+        let o = if weak { it.require_coll(mut host, this_val, C_WEAKSET, C_WEAKSET, "WeakSet.prototype.add")? } else { it.require_coll(mut host, this_val, C_SET, C_SET, "Set.prototype.add")? }
+        if weak && !it.rt.can_be_held_weakly(a0) {
+            fail it.type_error(mut host, "Invalid value used in weak set")
+        }
+        it.rt.coll_set(o, a0, a0)
+        return .Obj(o)
+    }
+    if id == N_MAP_GET || id == N_WEAKMAP_GET {
+        let weak = id == N_WEAKMAP_GET
+        let o = if weak { it.require_coll(mut host, this_val, C_WEAKMAP, C_WEAKMAP, "WeakMap.prototype.get")? } else { it.require_coll(mut host, this_val, C_MAP, C_MAP, "Map.prototype.get")? }
+        if weak && !it.rt.can_be_held_weakly(a0) { return .Undefined }
+        if it.rt.coll_find(o, a0) is .Some(i) { return it.rt.objects[o.to_u64()].coll_entries[i].value }
+        return .Undefined
+    }
+    if id == N_MAP_HAS || id == N_SET_HAS || id == N_WEAKMAP_HAS || id == N_WEAKSET_HAS {
+        let o = if id == N_MAP_HAS { it.require_coll(mut host, this_val, C_MAP, C_MAP, "Map.prototype.has")? }
+            else if id == N_SET_HAS { it.require_coll(mut host, this_val, C_SET, C_SET, "Set.prototype.has")? }
+            else if id == N_WEAKMAP_HAS { it.require_coll(mut host, this_val, C_WEAKMAP, C_WEAKMAP, "WeakMap.prototype.has")? }
+            else { it.require_coll(mut host, this_val, C_WEAKSET, C_WEAKSET, "WeakSet.prototype.has")? }
+        if (id == N_WEAKMAP_HAS || id == N_WEAKSET_HAS) && !it.rt.can_be_held_weakly(a0) { return .Bool(false) }
+        return .Bool(it.rt.coll_find(o, a0) is .Some(_))
+    }
+    if id == N_MAP_DELETE || id == N_SET_DELETE || id == N_WEAKMAP_DELETE || id == N_WEAKSET_DELETE {
+        let o = if id == N_MAP_DELETE { it.require_coll(mut host, this_val, C_MAP, C_MAP, "Map.prototype.delete")? }
+            else if id == N_SET_DELETE { it.require_coll(mut host, this_val, C_SET, C_SET, "Set.prototype.delete")? }
+            else if id == N_WEAKMAP_DELETE { it.require_coll(mut host, this_val, C_WEAKMAP, C_WEAKMAP, "WeakMap.prototype.delete")? }
+            else { it.require_coll(mut host, this_val, C_WEAKSET, C_WEAKSET, "WeakSet.prototype.delete")? }
+        if (id == N_WEAKMAP_DELETE || id == N_WEAKSET_DELETE) && !it.rt.can_be_held_weakly(a0) { return .Bool(false) }
+        return .Bool(it.rt.coll_delete(o, a0))
+    }
+    if id == N_MAP_CLEAR || id == N_SET_CLEAR {
+        let o = if id == N_MAP_CLEAR { it.require_coll(mut host, this_val, C_MAP, C_MAP, "Map.prototype.clear")? } else { it.require_coll(mut host, this_val, C_SET, C_SET, "Set.prototype.clear")? }
+        it.rt.coll_clear(o)
+        return .Undefined
+    }
+    if id == N_MAP_SIZE || id == N_SET_SIZE {
+        let o = if id == N_MAP_SIZE { it.require_coll(mut host, this_val, C_MAP, C_MAP, "get Map.prototype.size")? } else { it.require_coll(mut host, this_val, C_SET, C_SET, "get Set.prototype.size")? }
+        return .Num(it.rt.objects[o.to_u64()].coll_size.to_f64())
+    }
+    if id == N_MAP_FOREACH || id == N_SET_FOREACH {
+        let is_map = id == N_MAP_FOREACH
+        let o = if is_map { it.require_coll(mut host, this_val, C_MAP, C_MAP, "Map.prototype.forEach")? } else { it.require_coll(mut host, this_val, C_SET, C_SET, "Set.prototype.forEach")? }
+        if !it.rt.is_callable(a0) { fail it.type_error(mut host, "forEach callback is not a function") }
+        let i: u64 = 0
+        while i < it.rt.objects[o.to_u64()].coll_entries.len() {
+            let e = it.rt.objects[o.to_u64()].coll_entries[i]
+            if !e.deleted {
+                if is_map {
+                    let _ = it.call_value(mut host, a0, a1, [e.value, e.key, .Obj(o)])?
+                } else {
+                    let _ = it.call_value(mut host, a0, a1, [e.key, e.key, .Obj(o)])?
+                }
+            }
+            i = i + 1
+        }
+        return .Undefined
+    }
+    if id == N_MAP_KEYS { return it.coll_iterator(mut host, this_val, I_MAP_KEYS, C_MAP, C_MAP, "Map.prototype.keys")? }
+    if id == N_MAP_VALUES { return it.coll_iterator(mut host, this_val, I_MAP_VALUES, C_MAP, C_MAP, "Map.prototype.values")? }
+    if id == N_MAP_ENTRIES { return it.coll_iterator(mut host, this_val, I_MAP_ENTRIES, C_MAP, C_MAP, "Map.prototype.entries")? }
+    if id == N_SET_VALUES { return it.coll_iterator(mut host, this_val, I_SET_VALUES, C_SET, C_SET, "Set.prototype.values")? }
+    if id == N_SET_ENTRIES { return it.coll_iterator(mut host, this_val, I_SET_ENTRIES, C_SET, C_SET, "Set.prototype.entries")? }
+
+    if id == N_COLL_ITER_NEXT {
+        let io = it.require_object(mut host, this_val, "Iterator.prototype.next")?
+        let kind = it.rt.objects[io.to_u64()].iter_kind
+        // %MapIteratorPrototype%.next and %SetIteratorPrototype%.next are distinct
+        // functions; each only accepts iterators of its own collection kind.
+        let wants_map = fo == it.rt.map_iter_next_fn
+        let is_map_iter = kind >= I_MAP_KEYS && kind <= I_MAP_ENTRIES
+        let is_set_iter = kind == I_SET_VALUES || kind == I_SET_ENTRIES
+        if (wants_map && !is_map_iter) || (!wants_map && !is_set_iter) {
+            fail it.type_error(mut host, "next called on incompatible receiver")
+        }
+        if kind < I_MAP_KEYS || kind > I_SET_ENTRIES {
+            fail it.type_error(mut host, "next called on incompatible receiver")
+        }
+        let target = it.rt.objects[io.to_u64()].iter_target
+        if target is .Obj(o) {
+            let c = o.to_u64()
+            loop {
+                let pos = it.rt.objects[io.to_u64()].iter_pos
+                if pos >= it.rt.objects[c].coll_entries.len() { break }
+                it.rt.objects[io.to_u64()].iter_pos = pos + 1
+                let e = it.rt.objects[c].coll_entries[pos]
+                if e.deleted { continue }
+                if kind == I_MAP_KEYS || kind == I_SET_VALUES {
+                    return it.iter_result(mut host, e.key, false)
+                }
+                if kind == I_MAP_VALUES {
+                    return it.iter_result(mut host, e.value, false)
+                }
+                let pair = it.new_array(mut host)
+                it.rt.put_own(pair, "0", e.key)
+                it.rt.put_own(pair, "1", e.value)
+                it.set_array_length(mut host, pair, 2)
+                return it.iter_result(mut host, .Obj(pair), false)
+            }
+        }
+        it.rt.objects[io.to_u64()].iter_target = .Undefined
+        return it.iter_result(mut host, .Undefined, true)
+    }
+    .Undefined
+}

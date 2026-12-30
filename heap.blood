@@ -47,6 +47,15 @@ pub struct Rt {
     pub sym_search: u32 = 0,
     pub sym_split: u32 = 0,
     pub error_protos: Vec<u32> = [],
+    pub map_proto: u32 = 0,
+    pub set_proto: u32 = 0,
+    pub weakmap_proto: u32 = 0,
+    pub weakset_proto: u32 = 0,
+    pub map_iter_proto: u32 = 0,
+    pub set_iter_proto: u32 = 0,
+    pub map_iter_next_fn: u32 = 0,
+    /// new.target of the native constructor currently being constructed.
+    pub constructing_new_target: Value = .Undefined,
     pub dom: Dom = Dom {},
 }
 

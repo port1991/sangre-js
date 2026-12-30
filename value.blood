@@ -95,6 +95,23 @@ pub struct Obj {
     pub iter_kind: u8 = 0,
     pub iter_target: Value = .Undefined,
     pub iter_pos: u64 = 0,
+    /// Keyed collection kind: 0 none, 1 Map, 2 Set, 3 WeakMap, 4 WeakSet.
+    pub coll_kind: u8 = 0,
+    /// Entries in insertion order; deleted entries remain as tombstones.
+    pub coll_entries: Vec<CollEntry> = [],
+    pub coll_size: u64 = 0,
+    /// Hash indexes from canonical key to entry position.
+    /// WeakMap/WeakSet use the same strong storage for now; once the GC exists
+    /// these tables should become ephemerons keyed weakly by the key object.
+    pub coll_nums: Map<u64, u64> = Map.new<u64, u64>(),
+    /// String keys are bucketed by content; each bucket holds entry positions.
+    pub coll_strs: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
+    pub coll_syms: Map<u32, u64> = Map.new<u32, u64>(),
+    pub coll_objs: Map<u32, u64> = Map.new<u32, u64>(),
+    pub coll_undefined: Option<u64> = .None,
+    pub coll_null: Option<u64> = .None,
+    pub coll_true: Option<u64> = .None,
+    pub coll_false: Option<u64> = .None,
 }
 
 pub struct EventState {

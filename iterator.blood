@@ -53,7 +53,7 @@ pub fn Rt.init_iterators(mut rt: Rt) {
     rt.define_key(rt.string_proto, .Sym(rt.sym_iterator), Property { value: .Obj(str_iter), writable: true, enumerable: false, configurable: true })
 }
 
-priv fn Interp.iter_result<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, value: Value, done: bool) -> Value {
+pub fn Interp.iter_result<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, value: Value, done: bool) -> Value {
     let o = it.rt.new_object(.Some(it.rt.object_proto))
     it.rt.put_own(o, "value", value)
     it.rt.put_own(o, "done", .Bool(done))
@@ -74,7 +74,7 @@ pub fn Interp.iterator_native<H: sangre_js.binding.Host>(mut it: Interp, mut hos
     if id == N_ARRAY_ITER_NEXT {
         let io = it.require_object(mut host, this_val, "Array Iterator.prototype.next")?
         let kind = it.rt.objects[io.to_u64()].iter_kind
-        if kind == 0 || kind == 4 {
+        if kind != 1 && kind != 2 && kind != 3 {
             fail it.type_error(mut host, "Array Iterator.prototype.next called on incompatible receiver")
         }
         let target = it.rt.objects[io.to_u64()].iter_target
