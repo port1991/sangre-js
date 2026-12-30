@@ -81,8 +81,8 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
             p.kid(mut out, body)
             out.push(")")
         },
-        .ForIn { left, right, body, of_loop } => {
-            out.push(if of_loop { "(for-of" } else { "(for-in" })
+        .ForIn { left, right, body, of_loop, is_await } => {
+            out.push(if is_await { "(for-await-of" } else if of_loop { "(for-of" } else { "(for-in" })
             p.kid(mut out, left)
             p.kid(mut out, right)
             p.kid(mut out, body)

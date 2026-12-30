@@ -1,0 +1,2 @@
+stream: 10,20,30,end,x,y
+sync: 1,2 closed: true

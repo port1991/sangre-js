@@ -587,7 +587,6 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             if p.is_ident_named("async") && p.is_kw_at(1, "function") && !p.toks[p.pos + 1].newline_before {
                 let _ = p.next()
                 let _ = p.next()
-                if p.is_punct("*") { fail p.error("async generator functions are not supported yet") }
                 return p.function_rest(true, true)?
             }
             if (p.in_generator || p.in_gen_params) && t.text == "yield" {
@@ -776,11 +775,11 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
                 p.expect_punct(",")?
                 continue
             }
-            if p.is_ident_named("async") && p.pos + 1 < p.toks.len() && !p.toks[p.pos + 1].newline_before && !p.is_punct_at(1, ":") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ",") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") {
+            if p.is_ident_named("async") && !p.cur().escaped && p.pos + 1 < p.toks.len() && !p.toks[p.pos + 1].newline_before && !p.is_punct_at(1, ":") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ",") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") {
                 let _ = p.next()
-                if p.is_punct("*") { fail p.error("async generator methods are not supported yet") }
+                let is_agen = p.eat_punct("*")
                 let (mkey, mcomputed, mkey_expr) = p.property_key()?
-                let mf = p.method_function_ext(true, false, false, true)?
+                let mf = p.method_function_ext(true, false, is_agen, true)?
                 props.push(Prop { key: mkey, key_expr: mkey_expr, value: mf, computed: mcomputed, kind: .Method })
                 if p.is_punct("}") { break }
                 p.expect_punct(",")?
@@ -837,7 +836,6 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
 priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u32 fails { SyntaxError } {
     let name = ""
     let is_gen = p.eat_punct("*")
-    if is_gen && is_async { fail p.error("async generator functions are not supported yet") }
     if p.kind() == .Ident {
         if is_gen && p.text() == "yield" && is_expr { fail p.error("'yield' cannot be used as generator name") }
         if is_async && p.text() == "await" && is_expr { fail p.error("'await' cannot be used as async function name") }
@@ -1102,7 +1100,6 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_ident_named("async") && p.is_kw_at(1, "function") && !p.toks[p.pos + 1].newline_before {
         let _ = p.next()
         let _ = p.next()
-        if p.is_punct("*") { fail p.error("async generator functions are not supported yet") }
         return p.function_rest(false, true)?
     }
     if p.is_kw("if") { return p.if_statement()? }
@@ -1244,12 +1241,18 @@ priv fn Parser.do_statement(mut p: Parser) -> u32 fails { SyntaxError } {
 
 priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     let _ = p.next()
-    if p.is_ident_named("await") { fail p.error("for-await loops are not supported yet") }
+    let is_await = false
+    if p.is_ident_named("await") && !p.cur().escaped {
+        if !p.in_async { fail p.error("'for await' is only valid in async functions") }
+        let _ = p.next()
+        is_await = true
+    }
     p.expect_punct("(")?
     let init: Option<u32> = .None
     let decl_kind: Option<DeclKind> = .None
     let lhs_paren = false
     if p.eat_punct(";") {
+        if is_await { fail p.error("'for await' must use 'of'") }
         return p.for_classic(.None)?
     }
     if p.is_kw("var") { decl_kind = .Some(.Var) }
@@ -1269,6 +1272,7 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     // for-in / for-of
     let is_in = p.is_kw("in")
     let is_of = p.is_ident_named("of")
+    if is_await && !is_of { fail p.error("'for await' must use 'of'") }
     if is_in || is_of {
         let _ = p.next()
         let left = init ?? 0
@@ -1292,7 +1296,7 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
         p.loops = p.loops + 1
         let body = p.statement()?
         p.loops = p.loops - 1
-        return p.add(.ForIn { left, right, body, of_loop: is_of })
+        return p.add(.ForIn { left, right, body, of_loop: is_of, is_await })
     }
     p.expect_punct(";")?
     p.for_classic(init)?
@@ -1947,9 +1951,8 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
             is_gen = true
         } else if p.is_ident_named("async") && !p.cur().escaped && p.pos + 1 < p.toks.len() && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") && !p.toks[p.pos + 1].newline_before {
             let _ = p.next()
-            if p.is_punct("*") {
-                p.in_class = p.in_class - 1
-                fail p.error("async generator methods are not supported yet")
+            if p.eat_punct("*") {
+                is_gen = true
             }
             is_async = true
         }

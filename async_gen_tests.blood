@@ -1,0 +1,112 @@
+namespace sangre_js
+
+test "async generators basic yield, await, and for-await-of" {
+    let src = "
+        async function* nums() {
+            yield 1;
+            const x = await Promise.resolve(2);
+            yield x;
+            yield Promise.resolve(3);
+            return 99;
+        }
+        (async () => {
+            const out = [];
+            for await (const v of nums()) {
+                out.push(v);
+            }
+            console.log('ag:' + out.join(','));
+        })();
+    "
+    assert run_out(src) == "ag:1,2,3
+"
+}
+
+test "async generators request queue, return, throw, and methods" {
+    let src = "
+        const log = [];
+        class Counter {
+            async *gen() {
+                try {
+                    const a = yield 10;
+                    log.push('a=' + a);
+                    yield 20;
+                } finally {
+                    log.push('finally');
+                }
+            }
+        }
+        const g = new Counter().gen();
+        const p1 = g.next();
+        const p2 = g.next(42);
+        const p3 = g.return('done');
+        const p4 = g.next();
+        Promise.all([p1, p2, p3, p4]).then(rs => {
+            console.log(rs.map(r => r.value + ':' + r.done).join('|') + '||' + log.join(','));
+        });
+    "
+    assert run_out(src) == "10:false|20:false|done:true|undefined:true||a=42,finally
+"
+}
+
+test "async generators yield* and AsyncFromSyncIteratorPrototype" {
+    let src = "
+        async function* inner() {
+            yield await Promise.resolve('a');
+            yield 'b';
+            return 'ret';
+        }
+        async function* outer() {
+            const r = yield* inner();
+            yield r;
+            yield* [Promise.resolve(1), 2];
+        }
+        (async () => {
+            const out = [];
+            for await (const v of outer()) out.push(v);
+            console.log(out.join(','));
+        })();
+    "
+    assert run_out(src) == "a,b,ret,1,2
+"
+}
+
+test "for-await-of over sync iterable with AsyncIteratorClose on break" {
+    let src = "
+        let closed = 0;
+        const syncIt = {
+            i: 0,
+            [Symbol.iterator]() { return this; },
+            next() { return { value: Promise.resolve(++this.i), done: false }; },
+            return() { closed++; return { value: undefined, done: true }; }
+        };
+        (async () => {
+            const out = [];
+            for await (const v of syncIt) {
+                out.push(v);
+                if (v === 2) break;
+            }
+            console.log(out.join(',') + '|closed=' + closed);
+        })();
+    "
+    assert run_out(src) == "1,2|closed=1
+"
+}
+
+test "async iterator and async generator prototypes and constructor" {
+    let src = "
+        async function* ag() {}
+        const g = ag();
+        const AGF = ag.constructor;
+        const dyn = new AGF('x', 'yield await Promise.resolve(x * 2);');
+        console.log(
+            g[Symbol.asyncIterator]() === g,
+            Object.prototype.toString.call(g),
+            Object.prototype.toString.call(ag),
+            AGF.name
+        );
+        dyn(21).next().then(r => console.log('dyn:' + r.value + ':' + r.done));
+    "
+    assert run_out(src) == "true [object AsyncGenerator] [object AsyncGeneratorFunction] AsyncGeneratorFunction
+dyn:42:false
+"
+}

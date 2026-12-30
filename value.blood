@@ -94,6 +94,10 @@ pub struct Obj {
     pub promise_handled: bool = false,
     /// Generator/async execution state id in Rt.gens.
     pub gen_id: Option<u32> = .None,
+    /// Async-from-sync iterator state id in Rt.afsi.
+    pub afsi_id: Option<u32> = .None,
+    /// Async generator callback id in Rt.ag_cbs.
+    pub ag_cb_id: Option<u32> = .None,
     /// Private field values keyed by unique per-class-eval private id.
     pub priv_slots: Vec<(u32, Value)> = [],
     /// Class private brand ids stamped on this object (for private methods/accessors).

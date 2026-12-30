@@ -105,7 +105,7 @@ pub enum Node {
     /// Classic for loop. init may be a VarDecl or an expression.
     For { init: Option<u32>, cond: Option<u32>, update: Option<u32>, body: u32 },
     /// for-in (of_loop false) or for-of (of_loop true). left may be a VarDecl.
-    ForIn { left: u32, right: u32, body: u32, of_loop: bool },
+    ForIn { left: u32, right: u32, body: u32, of_loop: bool, is_await: bool },
     Break,
     Continue,
     Throw(u32),

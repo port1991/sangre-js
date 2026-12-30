@@ -66,6 +66,9 @@ pub enum Op {
     // Loops
     ForOfInit,
     ForOfNext(u64),
+    ForAwaitOfInit,
+    ForAwaitOfCallNext,
+    ForAwaitOfStep(u64),
     ForInInit,
     ForInNext(u64),
 
@@ -97,11 +100,51 @@ pub enum Pending {
 }
 
 /// Resumable execution state for a generator or async function invocation.
+@derive(Copy)
+pub struct AsyncGenReq {
+    /// 0 = next, 1 = return, 2 = throw
+    pub mode: u8 = 0,
+    pub arg: Value = .Undefined,
+    pub promise: u32 = 0,
+}
+
+@derive(Copy)
+pub struct AsyncFromSyncState {
+    pub sync_iter: u32 = 0,
+    pub next_method: Value = .Undefined,
+}
+
+@derive(Copy)
+pub struct AsyncGenCb {
+    /// Callback kind:
+    /// 0 = async fn await
+    /// 1 = async gen await
+    /// 2 = async gen yield unwrap
+    /// 3 = async gen await-return on suspendedStart/completed
+    /// 4 = async gen return-unwrap on suspendedYield
+    /// 5 = async gen yield* step result
+    /// 6 = async gen yield* return(v) unwrap when no inner return
+    /// 7 = async gen yield* throw close inner return
+    /// 8 = async iterator close (for await...of unwind)
+    /// 9 = AsyncFromSyncIteratorContinuation
+    pub kind: u8 = 0,
+    pub is_reject: bool = false,
+    pub gid: u32 = 0,
+    pub promise: u32 = 0,
+    pub mode: u8 = 0,
+    pub done: bool = false,
+    pub comp: Pending = .Normal,
+}
+
 pub struct GenState {
-    /// 0 = suspendedStart, 1 = suspendedYield, 2 = executing, 3 = completed.
+    /// 0 = suspendedStart, 1 = suspendedYield, 2 = executing, 3 = completed, 4 = awaiting-return.
     pub state: u8 = 0,
-    /// True for async functions, false for generators.
+    /// True for async functions and async generators.
     pub is_async: bool = false,
+    /// True for sync generators and async generators.
+    pub is_gen: bool = false,
+    /// Request queue for async generators.
+    pub ag_queue: Vec<AsyncGenReq> = [],
     /// Program index (it.src) this function belongs to.
     pub source: u32 = 0,
     pub code: Vec<Op> = [],
@@ -125,6 +168,10 @@ pub enum StepResult {
     /// Direct iterator result object from `yield*`.
     YieldedRaw(Value),
     Awaited(Value),
+    /// Async generator `yield* iterable` handoff.
+    YieldStarAsync(Value),
+    /// AsyncIteratorClose awaiting `iter.return()` before continuing unwind.
+    AwaitedClose { promise: Value, comp: Pending },
     Returned(Value),
     Threw(Value),
 }
@@ -158,7 +205,9 @@ pub fn node_has_suspend(prog: Program, id: u32) -> bool {
                 || (if update is .Some(x) { node_has_suspend(prog, x) } else { false })
                 || node_has_suspend(prog, body)
         },
-        .ForIn { left, right, body, .. } => node_has_suspend(prog, left) || node_has_suspend(prog, right) || node_has_suspend(prog, body),
+        .ForIn { left, right, body, is_await, .. } => is_await || node_has_suspend(prog, left) || node_has_suspend(prog, right) || node_has_suspend(prog, body),
+        .PrivateMember { object, .. } => node_has_suspend(prog, object),
+        .PrivateIn { right, .. } => node_has_suspend(prog, right),
         .Throw(e) | .ExprStmt(e) | .Spread(e) => node_has_suspend(prog, e),
         .Try { block, catch_body, finally_body, .. } => {
             node_has_suspend(prog, block)
@@ -246,6 +295,7 @@ priv struct GenCompiler {
     loops: Vec<LoopCtx> = [],
     handler_depth: u64 = 0,
     env_depth: u64 = 1,
+    is_async_gen: bool = false,
 }
 
 priv fn GenCompiler.emit(mut c: GenCompiler, move op: Op) -> u64 {
@@ -264,6 +314,7 @@ priv fn GenCompiler.patch_jump(mut c: GenCompiler, idx: u64, target: u64) {
         .JumpIfNotNullishKeep(_) => c.code[idx] = .JumpIfNotNullishKeep(target),
         .StrictEqCase(_) => c.code[idx] = .StrictEqCase(target),
         .ForOfNext(_) => c.code[idx] = .ForOfNext(target),
+        .ForAwaitOfStep(_) => c.code[idx] = .ForAwaitOfStep(target),
         .ForInNext(_) => c.code[idx] = .ForInNext(target),
         .UnwindJump { handler_depth, env_depth, .. } => c.code[idx] = .UnwindJump { target, handler_depth, env_depth },
         _ => {},
@@ -277,8 +328,11 @@ priv fn GenCompiler.patch_handler(mut c: GenCompiler, idx: u64, catch_pc: u64, f
 }
 
 /// Compiles a generator or async function body into bytecode ops.
-pub fn compile_gen_body(prog: Program, body: u32, expression_body: bool) -> Vec<Op> {
-    let c = GenCompiler { prog: prog.clone() }
+/// flags: bit 0 = expression_body, bit 1 = is_async_gen.
+pub fn compile_gen_body(prog: Program, body: u32, flags: u8) -> Vec<Op> {
+    let expression_body = (flags & 1) != 0
+    let is_async_gen = (flags & 2) != 0
+    let c = GenCompiler { prog: prog.clone(), is_async_gen }
     if expression_body {
         c.compile_expr(body)
         let _ = c.emit(.Return)
@@ -316,6 +370,7 @@ priv fn GenCompiler.compile_stmt(mut c: GenCompiler, id: u32, label: str) {
         .Return(opt) => {
             if opt is .Some(e) {
                 c.compile_expr(e)
+                if c.is_async_gen { let _ = c.emit(.Await) }
             } else {
                 let _ = c.emit(.PushUndef)
             }
@@ -406,9 +461,12 @@ priv fn GenCompiler.compile_stmt(mut c: GenCompiler, id: u32, label: str) {
                 c.env_depth = c.env_depth - 1
             }
         },
-        .ForIn { left, right, body, of_loop } => {
+        .ForIn { left, right, body, of_loop, is_await } => {
             c.compile_expr(right)
-            if of_loop {
+            if is_await {
+                let _ = c.emit(.ForAwaitOfInit)
+                c.handler_depth = c.handler_depth + 1
+            } else if of_loop {
                 let _ = c.emit(.ForOfInit)
                 c.handler_depth = c.handler_depth + 1
             } else {
@@ -416,7 +474,15 @@ priv fn GenCompiler.compile_stmt(mut c: GenCompiler, id: u32, label: str) {
             }
             let start = c.code.len()
             c.loops.push(LoopCtx { label: label.clone(), is_loop: true, handler_depth: c.handler_depth, env_depth: c.env_depth })
-            let j_exit = if of_loop { c.emit(.ForOfNext(0)) } else { c.emit(.ForInNext(0)) }
+            let j_exit = if is_await {
+                let _ = c.emit(.ForAwaitOfCallNext)
+                let _ = c.emit(.Await)
+                c.emit(.ForAwaitOfStep(0))
+            } else if of_loop {
+                c.emit(.ForOfNext(0))
+            } else {
+                c.emit(.ForInNext(0))
+            }
             let pushed = c.compile_for_in_bind(left)
             c.compile_stmt(body, "")
             if pushed {
@@ -426,12 +492,11 @@ priv fn GenCompiler.compile_stmt(mut c: GenCompiler, id: u32, label: str) {
             let _ = c.emit(.Jump(start))
             let end_pc = c.code.len()
             c.patch_jump(j_exit, end_pc)
-            if of_loop { c.handler_depth = c.handler_depth - 1 }
+            if of_loop || is_await { c.handler_depth = c.handler_depth - 1 }
             let ctx = c.pop_loop()
             for idx in ctx.cont_patches { c.patch_jump(idx, start) }
             for idx in ctx.break_patches {
-                // Breaking out of for-of must unwind its ForOf handler (handler_depth - 1).
-                let target_hd = if of_loop { c.handler_depth } else { ctx.handler_depth }
+                let target_hd = if of_loop || is_await { c.handler_depth } else { ctx.handler_depth }
                 c.code[idx] = .UnwindJump { target: end_pc, handler_depth: target_hd, env_depth: ctx.env_depth }
             }
         },
@@ -963,6 +1028,45 @@ pub fn Interp.gen_unwind<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         if it.rt.gens[g].handlers.len() > target_hd {
             let hidx = it.rt.gens[g].handlers.len() - 1
             let h = it.rt.gens[g].handlers[hidx]
+            if h.kind == 2 {
+                // ForAwaitOf handler: pop handler and perform AsyncIteratorClose.
+                it.rt.gens[g].handlers.truncate(hidx)
+                it.rt.gens[g].stack.truncate(h.stack_depth)
+                it.rt.gens[g].envs.truncate(h.env_depth)
+                let ilen = it.rt.gens[g].iters.len()
+                if ilen > 0 {
+                    let rec = it.rt.gens[g].iters[ilen - 1]
+                    it.rt.gens[g].iters.truncate(ilen - 1)
+                    let ret_res = try { it.get_property(mut host, .Obj(rec.iter), "return")? }
+                    match ret_res {
+                        .Err(e) => {
+                            if !(cur is .Throw(_)) { cur = .Throw(e.value) }
+                            continue
+                        },
+                        .Ok(ret_fn) => {
+                            if ret_fn is .Undefined || ret_fn is .Null { continue }
+                            if !it.rt.is_callable(ret_fn) {
+                                if !(cur is .Throw(_)) {
+                                    let te = it.type_error(mut host, "Iterator return is not a function")
+                                    cur = .Throw(te.value)
+                                }
+                                continue
+                            }
+                            let call_res = try { it.call_value(mut host, ret_fn, .Obj(rec.iter), [])? }
+                            match call_res {
+                                .Err(e) => {
+                                    if !(cur is .Throw(_)) { cur = .Throw(e.value) }
+                                    continue
+                                },
+                                .Ok(prom) => {
+                                    return .Some(.AwaitedClose { promise: prom, comp: cur })
+                                },
+                            }
+                        },
+                    }
+                }
+                continue
+            }
             if h.kind == 1 {
                 // ForOf handler: pop handler and close active iterator.
                 it.rt.gens[g].handlers.truncate(hidx)
@@ -1467,6 +1571,67 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
                 },
             }
         },
+        .ForAwaitOfInit => {
+            let iterable = it.gen_pop(gid)
+            let rec = it.get_async_iterator(mut host, iterable)?
+            let sd = it.rt.gens[g].stack.len()
+            let ed = it.rt.gens[g].envs.len()
+            let id = it.rt.gens[g].iters.len()
+            it.rt.gens[g].iters.push(rec)
+            it.rt.gens[g].handlers.push(GenHandler { kind: 2, stack_depth: sd, env_depth: ed, iter_depth: id })
+        },
+        .ForAwaitOfCallNext => {
+            let ilen = it.rt.gens[g].iters.len()
+            if ilen == 0 { fail it.type_error(mut host, "missing async iterator") }
+            let rec = it.rt.gens[g].iters[ilen - 1]
+            let res = try { it.call_value(mut host, rec.next_method, .Obj(rec.iter), [])? }
+            match res {
+                .Ok(p) => it.rt.gens[g].stack.push(p),
+                .Err(e) => {
+                    it.rt.gens[g].iters.truncate(ilen - 1)
+                    let hn = it.rt.gens[g].handlers.len()
+                    if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                    fail e.clone()
+                },
+            }
+        },
+        .ForAwaitOfStep(exit_pc) => {
+            let res = it.gen_pop(gid)
+            let ilen = it.rt.gens[g].iters.len()
+            if !(res is .Obj(_)) {
+                if ilen > 0 { it.rt.gens[g].iters.truncate(ilen - 1) }
+                let hn = it.rt.gens[g].handlers.len()
+                if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                fail it.type_error(mut host, "Iterator result is not an object")
+            }
+            let done_r = try { it.get_property(mut host, res, "done")? }
+            let done = match done_r {
+                .Ok(dv) => to_boolean(it.rt, dv),
+                .Err(e) => {
+                    if ilen > 0 { it.rt.gens[g].iters.truncate(ilen - 1) }
+                    let hn = it.rt.gens[g].handlers.len()
+                    if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                    fail e.clone()
+                },
+            }
+            if done {
+                if ilen > 0 { it.rt.gens[g].iters.truncate(ilen - 1) }
+                let hn = it.rt.gens[g].handlers.len()
+                if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                it.rt.gens[g].pc = exit_pc
+            } else {
+                let val_r = try { it.get_property(mut host, res, "value")? }
+                match val_r {
+                    .Ok(v) => it.rt.gens[g].stack.push(v),
+                    .Err(e) => {
+                        if ilen > 0 { it.rt.gens[g].iters.truncate(ilen - 1) }
+                        let hn = it.rt.gens[g].handlers.len()
+                        if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+                        fail e.clone()
+                    },
+                }
+            }
+        },
         .ForInInit => {
             let obj = it.gen_pop(gid)
             let keys = it.enum_keys(mut host, obj)
@@ -1498,6 +1663,9 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         },
         .YieldStar => {
             let iterable = it.gen_pop(gid)
+            if it.rt.gens[g].is_async && it.rt.gens[g].is_gen {
+                return .Some(.YieldStarAsync(iterable))
+            }
             let rec = it.get_iterator(mut host, iterable)?
             it.rt.gens[g].delegate = .Some(rec)
             return it.gen_delegate_step(mut host, gid, 0, .Undefined)?
