@@ -9,7 +9,7 @@ BIN = str(_BASE / "sangre_js_cli")
 if not pathlib.Path(BIN).exists() and (_BASE / "cli" / "sangre_js_cli").exists():
     BIN = str(_BASE / "cli" / "sangre_js_cli")
 DIRS = ['test']
-ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters', 'class', 'computed-property-names', 'new.target', 'super', 'Symbol', 'Symbol.prototype.description', 'Symbol.iterator', 'Symbol.toPrimitive', 'Symbol.hasInstance', 'Symbol.toStringTag'}
+ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters', 'class', 'computed-property-names', 'new.target', 'super', 'Symbol', 'Symbol.prototype.description', 'Symbol.iterator', 'Symbol.toPrimitive', 'Symbol.hasInstance', 'Symbol.toStringTag', 'Map', 'Set', 'WeakMap', 'WeakSet', 'symbols-as-weakmap-keys'}
 ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js'}
 SKIP_FLAGS = {'module', 'async', 'onlyStrict', 'raw'}
 
