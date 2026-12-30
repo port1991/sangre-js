@@ -16,6 +16,8 @@ pub struct IteratorRecord {
     pub iter: u32,
     pub next_method: Value,
     pub done: bool = false,
+    /// True when the captured next method is the built-in array values iterator.
+    pub fast_array: bool = false,
 }
 
 /// Initializes %IteratorPrototype%, Array iterators, String iterator, and Array.from.
@@ -26,7 +28,7 @@ pub fn Rt.init_iterators(mut rt: Rt) {
 
     // %ArrayIteratorPrototype%
     rt.array_iter_proto = rt.new_object(.Some(rt.iter_proto))
-    let _ = rt.method(rt.array_iter_proto, "next", N_ARRAY_ITER_NEXT, 0)
+    rt.array_iter_next_fn = rt.method(rt.array_iter_proto, "next", N_ARRAY_ITER_NEXT, 0)
     rt.define_key(rt.array_iter_proto, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("Array Iterator"), writable: false, enumerable: false, configurable: true })
 
     // Array.prototype.values / keys / entries / [Symbol.iterator]
@@ -187,7 +189,21 @@ pub fn Interp.get_iterator<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         msg.push(" is not iterable")
         fail it.type_error(mut host, msg)
     }
-    let method = it.get_prop_key(mut host, obj, .Sym(it.rt.sym_iterator))?
+    let method = it.get_symbol_property(mut host, obj, it.rt.sym_iterator)?
+    if obj is .Obj(o) && it.rt.objects[o.to_u64()].class == .Array {
+        if method is .Obj(m) && m == it.rt.array_values_fn && it.rt.depth < it.rt.max_depth {
+            let ap = it.rt.array_iter_proto
+            if it.rt.own(ap, "next") is .Some(np) {
+                if np.kind == .Data && np.value is .Obj(n) && n == it.rt.array_iter_next_fn {
+                    let io = it.rt.new_object(.Some(ap))
+                    it.rt.objects[io.to_u64()].iter_kind = 1
+                    it.rt.objects[io.to_u64()].iter_target = obj
+                    it.rt.objects[io.to_u64()].iter_pos = 0
+                    return IteratorRecord { iter: io, next_method: .Obj(n), done: false, fast_array: true }
+                }
+            }
+        }
+    }
     it.get_iterator_with(mut host, obj, method)?
 }
 
@@ -204,13 +220,36 @@ pub fn Interp.get_iterator_with<H: sangre_js.binding.Host>(mut it: Interp, mut h
         _ => fail it.type_error(mut host, "iterator result is not an object"),
     }
     let next_method = it.get_property(mut host, .Obj(iter), "next")?
-    IteratorRecord { iter, next_method, done: false }
+    let fast = next_method is .Obj(n) && n == it.rt.array_iter_next_fn && it.rt.objects[iter.to_u64()].iter_kind == 1
+    IteratorRecord { iter, next_method, done: false, fast_array: fast }
 }
 
 /// IteratorStep + IteratorValue: returns .Some(value) or .None when done.
 pub fn Interp.iterator_step<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, mut rec: IteratorRecord) -> Option<Value> fails { Thrown } {
     if rec.done { return .None }
     rec.done = true
+    // The original next method always returns fresh data properties for value
+    // and done. Read the array directly and skip allocating that result object.
+    // Keep the iterator object itself so closing still observes any return hook.
+    if rec.fast_array && it.rt.depth < it.rt.max_depth {
+        let io = rec.iter.to_u64()
+        let target = it.rt.objects[io].iter_target
+        if target is .Obj(a) {
+            let pos = it.rt.objects[io].iter_pos
+            let lenv = it.get_property(mut host, target, "length")?
+            let len = it.to_length(mut host, lenv)?
+            if pos >= len {
+                it.rt.objects[io].iter_target = .Undefined
+                return .None
+            }
+            it.rt.objects[io].iter_pos = pos + 1
+            let k = it.rt.index_key(pos)
+            let elem = it.get_property(mut host, .Obj(a), k)?
+            rec.done = false
+            return .Some(elem)
+        }
+        return .None
+    }
     let res = it.call_value(mut host, rec.next_method, .Obj(rec.iter), [])?
     if res is .Obj(_) {} else {
         fail it.type_error(mut host, "iterator result is not an object")

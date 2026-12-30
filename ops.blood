@@ -273,6 +273,17 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 }
                 return .Bool(true)
             },
+            .StaticProp { base, key } => {
+                if base is .Obj(o) { return .Bool(it.rt.delete_own(o, key)) }
+                if base is .Undefined || base is .Null {
+                    let d = it.describe(mut host, base)
+                    let msg = "cannot convert "
+                    msg.push(d)
+                    msg.push(" to object")
+                    fail it.type_error(mut host, msg)
+                }
+                return .Bool(true)
+            },
             .SuperProp { .. } => fail it.throw_error(mut host, 4, "cannot delete super property"),
             .Binding { name, env: e } => {
                 if e is .Some(_) { return .Bool(false) }
@@ -356,7 +367,7 @@ pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         // Use the receiver from the reference; evaluating `object` again
         // would run side effects twice (e.g. o.f().g()).
         let base = match rf {
-            .Prop { base: b, .. } => b,
+            .Prop { base: b, .. } | .StaticProp { base: b, .. } => b,
             .SuperProp { receiver, .. } => receiver,
             .Binding { .. } => it.eval_expr(mut host, object, env)?,
         }

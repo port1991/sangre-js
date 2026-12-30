@@ -14,6 +14,8 @@ pub struct Completion {
 pub enum Ref {
     Binding { name: str, env: Option<u32> },
     Prop { base: Value, key: PropKey },
+    /// Static identifier member access; keeps a plain string key.
+    StaticProp { base: Value, key: str },
     SuperProp { base: Value, receiver: Value, key: PropKey },
 }
 
@@ -73,7 +75,7 @@ priv fn Interp.to_string_lossy<H: sangre_js.binding.Host>(it: Interp, mut host: 
 /// ToPrimitive with an explicit hint ("string", "number", or "default").
 pub fn Interp.to_primitive_hint<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, hint: str) -> Value fails { Thrown } {
     if v is .Obj(o) {
-        let exotic = it.get_prop_key(mut host, v, .Sym(it.rt.sym_to_primitive))?
+        let exotic = it.get_symbol_property(mut host, v, it.rt.sym_to_primitive)?
         if !(exotic is .Undefined || exotic is .Null) {
             if !it.rt.is_callable(exotic) { fail it.type_error(mut host, "Symbol.toPrimitive is not a function") }
             let res = it.call_value(mut host, exotic, v, [it.rt.intern(hint)])?
@@ -141,6 +143,14 @@ pub fn Interp.to_str_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
 
 /// ToPropertyKey: returns PropKey (.Str or .Sym).
 pub fn Interp.to_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> PropKey fails { Thrown } {
+    if v is .Str(s) { return .Str(it.rt.s(s)) }
+    if v is .Sym(sid) { return .Sym(sid) }
+    if v is .Num(n) {
+        if n >= 0.0 && n < 4294967295.0 && n == std.f64.trunc(n) {
+            return .Str(it.rt.index_key(n.to_u64()))
+        }
+        return .Str(number_to_string(n))
+    }
     let p = if v is .Obj(_) { it.to_primitive(mut host, v, true)? } else { v }
     if p is .Sym(sid) { return .Sym(sid) }
     .Str(it.to_string(mut host, p)?)
@@ -238,21 +248,24 @@ pub fn Interp.get_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     .Undefined
 }
 
+/// Symbol-keyed lookup without constructing a PropKey.
+pub fn Interp.get_symbol_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, sid: u32) -> Value fails { Thrown } {
+    let obj = if base is .Obj(o) { o } else { it.box_primitive(mut host, base)? }
+    if it.rt.find_symbol(obj, sid) is .Some((_, p)) {
+        if p.kind == .Accessor {
+            if p.getter is .Undefined { return .Undefined }
+            return it.call_value(mut host, p.getter, base, [])?
+        }
+        return p.value
+    }
+    .Undefined
+}
+
 /// Get property by PropKey (string fast path delegates to get_property).
 pub fn Interp.get_prop_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, key: PropKey) -> Value fails { Thrown } {
     match key {
         .Str(s) => it.get_property(mut host, base, s)?,
-        .Sym(sid) => {
-            let obj = if base is .Obj(o) { o } else { it.box_primitive(mut host, base)? }
-            if it.rt.find_prop_key(obj, .Sym(sid)) is .Some((_, p)) {
-                if p.kind == .Accessor {
-                    if p.getter is .Undefined { return .Undefined }
-                    return it.call_value(mut host, p.getter, base, [])?
-                }
-                return p.value
-            }
-            .Undefined
-        },
+        .Sym(sid) => it.get_symbol_property(mut host, base, sid)?,
     }
 }
 

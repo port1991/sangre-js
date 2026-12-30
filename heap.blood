@@ -31,6 +31,9 @@ pub struct Rt {
     pub array_iter_proto: u32 = 0,
     pub string_iter_proto: u32 = 0,
     pub array_values_fn: u32 = 0,
+    pub array_iter_next_fn: u32 = 0,
+    /// Prebuilt strings for small non-negative integer property keys.
+    pub small_index_keys: Vec<str> = [],
     pub sym_iterator: u32 = 0,
     pub sym_async_iterator: u32 = 0,
     pub sym_has_instance: u32 = 0,
@@ -215,6 +218,7 @@ pub fn Rt.own_key(rt: Rt, id: u32, key: PropKey) -> Option<Property> {
         .Str(s) => rt.own(id, s),
         .Sym(sid) => {
             let o = rt.objects[id.to_u64()]
+            if o.sym_props.is_empty() { return .None }
             if o.sym_index.get_view(sid) is .Some(i) { return .Some(o.sym_props[i].1) }
             .None
         },
@@ -303,16 +307,41 @@ pub fn Rt.own_prop_keys(rt: Rt, id: u32) -> Vec<PropKey> {
 pub fn Rt.find_prop_key(rt: Rt, obj: u32, key: PropKey) -> Option<(u32, Property)> {
     match key {
         .Str(s) => rt.find_prop(obj, s),
-        .Sym(sid) => {
-            let cur = Option.Some(obj)
-            let guard: u64 = 0
-            while cur is .Some(o) {
-                if rt.own_key(o, .Sym(sid)) is .Some(p) { return .Some((o, p)) }
-                cur = rt.objects[o.to_u64()].proto
-                guard = guard + 1
-                if guard > 100000 { break }
-            }
-            .None
-        },
+        .Sym(sid) => rt.find_symbol(obj, sid),
     }
+}
+
+/// String for a non-negative integer key, reusing the cache for small indices.
+pub fn Rt.index_key(mut rt: Rt, i: u64) -> str {
+    if i < 256 {
+        if rt.small_index_keys.is_empty() {
+            for n in 0..256 {
+                let k = ""
+                std.text.push_u64(mut k, n)
+                rt.small_index_keys.push(k)
+            }
+        }
+        return rt.small_index_keys[i].clone()
+    }
+    let k = ""
+    std.text.push_u64(mut k, i)
+    k
+}
+
+/// Symbol lookup along the prototype chain; skips objects without symbol properties.
+pub fn Rt.find_symbol(rt: Rt, obj: u32, sid: u32) -> Option<(u32, Property)> {
+    let cur = Option.Some(obj)
+    let guard: u64 = 0
+    while cur is .Some(o) {
+        let index = o.to_u64()
+        if !rt.objects[index].sym_props.is_empty() {
+            if rt.objects[index].sym_index.get_view(sid) is .Some(i) {
+                return .Some((o, rt.objects[index].sym_props[i].1))
+            }
+        }
+        cur = rt.objects[index].proto
+        guard = guard + 1
+        if guard > 100000 { break }
+    }
+    .None
 }
