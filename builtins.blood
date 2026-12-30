@@ -1,0 +1,364 @@
+namespace sangre_js
+
+// Native ids.
+priv const N_OBJECT: u32 = 1
+priv const N_OBJECT_KEYS: u32 = 2
+priv const N_OBJECT_VALUES: u32 = 3
+priv const N_OBJECT_ENTRIES: u32 = 4
+priv const N_OBJECT_ASSIGN: u32 = 5
+priv const N_OBJECT_CREATE: u32 = 6
+priv const N_OBJECT_FREEZE: u32 = 7
+priv const N_OBJECT_GETPROTO: u32 = 8
+priv const N_OBJECT_SETPROTO: u32 = 9
+priv const N_OBJECT_DEFINE: u32 = 10
+priv const N_OBJECT_IS: u32 = 11
+priv const N_OBJECT_NAMES: u32 = 12
+priv const N_OBJECT_GETDESC: u32 = 131
+priv const N_OBJECT_GETDESCS: u32 = 132
+priv const N_OBJECT_DEFINES: u32 = 133
+priv const N_OBJECT_PREVENT: u32 = 134
+priv const N_OBJECT_ISEXT: u32 = 135
+priv const N_OBJECT_SEAL: u32 = 136
+priv const N_OBJECT_ISSEALED: u32 = 137
+priv const N_OBJECT_ISFROZEN: u32 = 138
+priv const N_HASOWN: u32 = 13
+priv const N_OBJ_TOSTRING: u32 = 14
+priv const N_OBJ_VALUEOF: u32 = 15
+priv const N_ISPROTO: u32 = 16
+priv const N_PROP_ENUM: u32 = 17
+
+priv const N_FUNCTION: u32 = 20
+priv const N_FN_CALL: u32 = 21
+priv const N_FN_APPLY: u32 = 22
+priv const N_FN_BIND: u32 = 23
+priv const N_FN_TOSTRING: u32 = 24
+priv const N_BOUND: u32 = 25
+
+priv const N_ARRAY: u32 = 30
+priv const N_ARRAY_ISARRAY: u32 = 31
+priv const N_PUSH: u32 = 32
+priv const N_POP: u32 = 33
+priv const N_SHIFT: u32 = 34
+priv const N_UNSHIFT: u32 = 35
+priv const N_SLICE: u32 = 36
+priv const N_SPLICE: u32 = 37
+priv const N_INDEXOF: u32 = 38
+priv const N_INCLUDES: u32 = 39
+priv const N_JOIN: u32 = 40
+priv const N_MAP: u32 = 41
+priv const N_FILTER: u32 = 42
+priv const N_REDUCE: u32 = 43
+priv const N_FOREACH: u32 = 44
+priv const N_SOME: u32 = 45
+priv const N_EVERY: u32 = 46
+priv const N_FIND: u32 = 47
+priv const N_FINDINDEX: u32 = 48
+priv const N_SORT: u32 = 49
+priv const N_CONCAT: u32 = 50
+priv const N_REVERSE: u32 = 51
+priv const N_ARR_TOSTRING: u32 = 52
+priv const N_LASTINDEXOF: u32 = 53
+priv const N_FILL: u32 = 54
+priv const N_REDUCERIGHT: u32 = 55
+
+priv const N_STRING: u32 = 60
+priv const N_FROMCHARCODE: u32 = 61
+priv const N_CHARAT: u32 = 62
+priv const N_CHARCODEAT: u32 = 63
+priv const N_S_INDEXOF: u32 = 64
+priv const N_S_LASTINDEXOF: u32 = 65
+priv const N_S_INCLUDES: u32 = 66
+priv const N_STARTSWITH: u32 = 67
+priv const N_ENDSWITH: u32 = 68
+priv const N_S_SLICE: u32 = 69
+priv const N_SUBSTRING: u32 = 70
+priv const N_SUBSTR: u32 = 71
+priv const N_SPLIT: u32 = 72
+priv const N_REPLACE: u32 = 73
+priv const N_REPLACEALL: u32 = 74
+priv const N_LOWER: u32 = 75
+priv const N_UPPER: u32 = 76
+priv const N_TRIM: u32 = 77
+priv const N_TRIMSTART: u32 = 78
+priv const N_TRIMEND: u32 = 79
+priv const N_S_CONCAT: u32 = 80
+priv const N_REPEAT: u32 = 81
+priv const N_PADSTART: u32 = 82
+priv const N_PADEND: u32 = 83
+priv const N_S_TOSTRING: u32 = 84
+priv const N_AT: u32 = 85
+priv const N_CODEPOINTAT: u32 = 86
+
+priv const N_NUMBER: u32 = 90
+priv const N_NUM_ISNAN: u32 = 91
+priv const N_NUM_ISFINITE: u32 = 92
+priv const N_PARSEINT: u32 = 93
+priv const N_PARSEFLOAT: u32 = 94
+priv const N_ISINTEGER: u32 = 95
+priv const N_TOFIXED: u32 = 96
+priv const N_N_TOSTRING: u32 = 97
+priv const N_N_VALUEOF: u32 = 98
+priv const N_GLOBAL_ISNAN: u32 = 99
+priv const N_GLOBAL_ISFINITE: u32 = 100
+
+priv const N_BOOLEAN: u32 = 105
+priv const N_B_TOSTRING: u32 = 106
+priv const N_B_VALUEOF: u32 = 107
+
+priv const N_MATH: u32 = 110
+priv const N_JSON_PARSE: u32 = 111
+priv const N_JSON_STRINGIFY: u32 = 112
+
+priv const N_ERROR: u32 = 120
+priv const N_TYPEERROR: u32 = 121
+priv const N_RANGEERROR: u32 = 122
+priv const N_SYNTAXERROR: u32 = 123
+priv const N_REFERROR: u32 = 124
+priv const N_ERR_TOSTRING: u32 = 125
+
+priv const N_CONSOLE_LOG: u32 = 130
+
+pub fn Interp.arg(args: Vec<Value>, i: u64) -> Value {
+    if i < args.len() { args[i] } else { Value.Undefined }
+}
+
+/// Creates a native function object.
+pub fn Rt.native(mut rt: Rt, name: str, id: u32, length: u64, ctor: bool) -> u32 {
+    let o = rt.new_object(.Some(rt.function_proto))
+    rt.objects[o.to_u64()].class = .Function
+    rt.objects[o.to_u64()].callable = .Some(.Native { id, name: name.clone() })
+    rt.objects[o.to_u64()].is_constructor = ctor
+    rt.define(o, "name", Property { value: rt.intern(name), writable: false, enumerable: false })
+    rt.define(o, "length", Property { value: .Num(length.to_f64()), writable: false, enumerable: false })
+    o
+}
+
+pub fn Rt.method(mut rt: Rt, target: u32, name: str, id: u32, length: u64) -> u32 {
+    let f = rt.native(name, id, length, false)
+    rt.define(target, name, Property { value: .Obj(f), enumerable: false })
+    f
+}
+
+pub fn Rt.global_var(mut rt: Rt, name: str, v: Value) {
+    rt.define(rt.global, name, Property { value: v, enumerable: false })
+}
+
+/// Builds a fresh realm with the standard built-ins.
+pub fn Interp.new() -> Interp {
+    let rt = Rt {}
+    rt.object_proto = rt.new_object(.None)
+    rt.function_proto = rt.new_object(.Some(rt.object_proto))
+    rt.objects[rt.function_proto.to_u64()].callable = .Some(.Native { id: 0, name: "" })
+    rt.global = rt.new_object(.Some(rt.object_proto))
+    rt.global_env = rt.new_env(.None, true)
+    rt.array_proto = rt.new_object(.Some(rt.object_proto))
+    rt.objects[rt.array_proto.to_u64()].class = .Array
+    rt.define(rt.array_proto, "length", Property { value: .Num(0.0), enumerable: false, configurable: false })
+    rt.string_proto = rt.new_object(.Some(rt.object_proto))
+    rt.objects[rt.string_proto.to_u64()].primitive = .Some(rt.intern(""))
+    rt.objects[rt.string_proto.to_u64()].boxed = true
+    rt.number_proto = rt.new_object(.Some(rt.object_proto))
+    rt.objects[rt.number_proto.to_u64()].primitive = .Some(.Num(0.0))
+    rt.boolean_proto = rt.new_object(.Some(rt.object_proto))
+    rt.objects[rt.boolean_proto.to_u64()].primitive = .Some(.Bool(false))
+
+    // Object
+    let object = rt.native("Object", N_OBJECT, 1, true)
+    rt.define(object, "prototype", Property { value: .Obj(rt.object_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.object_proto, "constructor", Property { value: .Obj(object), enumerable: false })
+    let _ = rt.method(object, "keys", N_OBJECT_KEYS, 1)
+    let _ = rt.method(object, "values", N_OBJECT_VALUES, 1)
+    let _ = rt.method(object, "entries", N_OBJECT_ENTRIES, 1)
+    let _ = rt.method(object, "assign", N_OBJECT_ASSIGN, 2)
+    let _ = rt.method(object, "create", N_OBJECT_CREATE, 1)
+    let _ = rt.method(object, "freeze", N_OBJECT_FREEZE, 1)
+    let _ = rt.method(object, "getPrototypeOf", N_OBJECT_GETPROTO, 1)
+    let _ = rt.method(object, "setPrototypeOf", N_OBJECT_SETPROTO, 2)
+    let _ = rt.method(object, "defineProperty", N_OBJECT_DEFINE, 3)
+    let _ = rt.method(object, "is", N_OBJECT_IS, 2)
+    let _ = rt.method(object, "getOwnPropertyNames", N_OBJECT_NAMES, 1)
+    let _ = rt.method(object, "getOwnPropertyDescriptor", N_OBJECT_GETDESC, 2)
+    let _ = rt.method(object, "getOwnPropertyDescriptors", N_OBJECT_GETDESCS, 1)
+    let _ = rt.method(object, "defineProperties", N_OBJECT_DEFINES, 2)
+    let _ = rt.method(object, "preventExtensions", N_OBJECT_PREVENT, 1)
+    let _ = rt.method(object, "isExtensible", N_OBJECT_ISEXT, 1)
+    let _ = rt.method(object, "seal", N_OBJECT_SEAL, 1)
+    let _ = rt.method(object, "isSealed", N_OBJECT_ISSEALED, 1)
+    let _ = rt.method(object, "isFrozen", N_OBJECT_ISFROZEN, 1)
+    let _ = rt.method(rt.object_proto, "hasOwnProperty", N_HASOWN, 1)
+    let _ = rt.method(rt.object_proto, "toString", N_OBJ_TOSTRING, 0)
+    let _ = rt.method(rt.object_proto, "valueOf", N_OBJ_VALUEOF, 0)
+    let _ = rt.method(rt.object_proto, "isPrototypeOf", N_ISPROTO, 1)
+    let _ = rt.method(rt.object_proto, "propertyIsEnumerable", N_PROP_ENUM, 1)
+    rt.global_var("Object", .Obj(object))
+
+    // Function
+    let function = rt.native("Function", N_FUNCTION, 1, true)
+    rt.define(function, "prototype", Property { value: .Obj(rt.function_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.function_proto, "constructor", Property { value: .Obj(function), enumerable: false })
+    let _ = rt.method(rt.function_proto, "call", N_FN_CALL, 1)
+    let _ = rt.method(rt.function_proto, "apply", N_FN_APPLY, 2)
+    let _ = rt.method(rt.function_proto, "bind", N_FN_BIND, 1)
+    let _ = rt.method(rt.function_proto, "toString", N_FN_TOSTRING, 0)
+    rt.global_var("Function", .Obj(function))
+
+    // Array
+    let array = rt.native("Array", N_ARRAY, 1, true)
+    rt.define(array, "prototype", Property { value: .Obj(rt.array_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.array_proto, "constructor", Property { value: .Obj(array), enumerable: false })
+    let _ = rt.method(array, "isArray", N_ARRAY_ISARRAY, 1)
+    let ap = rt.array_proto
+    let _ = rt.method(ap, "push", N_PUSH, 1)
+    let _ = rt.method(ap, "pop", N_POP, 0)
+    let _ = rt.method(ap, "shift", N_SHIFT, 0)
+    let _ = rt.method(ap, "unshift", N_UNSHIFT, 1)
+    let _ = rt.method(ap, "slice", N_SLICE, 2)
+    let _ = rt.method(ap, "splice", N_SPLICE, 2)
+    let _ = rt.method(ap, "indexOf", N_INDEXOF, 1)
+    let _ = rt.method(ap, "lastIndexOf", N_LASTINDEXOF, 1)
+    let _ = rt.method(ap, "includes", N_INCLUDES, 1)
+    let _ = rt.method(ap, "join", N_JOIN, 1)
+    let _ = rt.method(ap, "map", N_MAP, 1)
+    let _ = rt.method(ap, "filter", N_FILTER, 1)
+    let _ = rt.method(ap, "reduce", N_REDUCE, 1)
+    let _ = rt.method(ap, "reduceRight", N_REDUCERIGHT, 1)
+    let _ = rt.method(ap, "forEach", N_FOREACH, 1)
+    let _ = rt.method(ap, "some", N_SOME, 1)
+    let _ = rt.method(ap, "every", N_EVERY, 1)
+    let _ = rt.method(ap, "find", N_FIND, 1)
+    let _ = rt.method(ap, "findIndex", N_FINDINDEX, 1)
+    let _ = rt.method(ap, "sort", N_SORT, 1)
+    let _ = rt.method(ap, "concat", N_CONCAT, 1)
+    let _ = rt.method(ap, "reverse", N_REVERSE, 0)
+    let _ = rt.method(ap, "fill", N_FILL, 1)
+    let _ = rt.method(ap, "toString", N_ARR_TOSTRING, 0)
+    rt.global_var("Array", .Obj(array))
+
+    // String
+    let string = rt.native("String", N_STRING, 1, true)
+    rt.define(string, "prototype", Property { value: .Obj(rt.string_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.string_proto, "constructor", Property { value: .Obj(string), enumerable: false })
+    rt.define(rt.string_proto, "length", Property { value: .Num(0.0), writable: false, enumerable: false, configurable: false })
+    let _ = rt.method(string, "fromCharCode", N_FROMCHARCODE, 1)
+    let sp = rt.string_proto
+    let _ = rt.method(sp, "charAt", N_CHARAT, 1)
+    let _ = rt.method(sp, "charCodeAt", N_CHARCODEAT, 1)
+    let _ = rt.method(sp, "codePointAt", N_CODEPOINTAT, 1)
+    let _ = rt.method(sp, "indexOf", N_S_INDEXOF, 1)
+    let _ = rt.method(sp, "lastIndexOf", N_S_LASTINDEXOF, 1)
+    let _ = rt.method(sp, "includes", N_S_INCLUDES, 1)
+    let _ = rt.method(sp, "startsWith", N_STARTSWITH, 1)
+    let _ = rt.method(sp, "endsWith", N_ENDSWITH, 1)
+    let _ = rt.method(sp, "slice", N_S_SLICE, 2)
+    let _ = rt.method(sp, "substring", N_SUBSTRING, 2)
+    let _ = rt.method(sp, "substr", N_SUBSTR, 2)
+    let _ = rt.method(sp, "split", N_SPLIT, 2)
+    let _ = rt.method(sp, "replace", N_REPLACE, 2)
+    let _ = rt.method(sp, "replaceAll", N_REPLACEALL, 2)
+    let _ = rt.method(sp, "toLowerCase", N_LOWER, 0)
+    let _ = rt.method(sp, "toUpperCase", N_UPPER, 0)
+    let _ = rt.method(sp, "trim", N_TRIM, 0)
+    let _ = rt.method(sp, "trimStart", N_TRIMSTART, 0)
+    let _ = rt.method(sp, "trimEnd", N_TRIMEND, 0)
+    let _ = rt.method(sp, "concat", N_S_CONCAT, 1)
+    let _ = rt.method(sp, "repeat", N_REPEAT, 1)
+    let _ = rt.method(sp, "padStart", N_PADSTART, 1)
+    let _ = rt.method(sp, "padEnd", N_PADEND, 1)
+    let _ = rt.method(sp, "at", N_AT, 1)
+    let _ = rt.method(sp, "toString", N_S_TOSTRING, 0)
+    let _ = rt.method(sp, "valueOf", N_S_TOSTRING, 0)
+    rt.global_var("String", .Obj(string))
+
+    // Number
+    let number = rt.native("Number", N_NUMBER, 1, true)
+    rt.define(number, "prototype", Property { value: .Obj(rt.number_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.number_proto, "constructor", Property { value: .Obj(number), enumerable: false })
+    let _ = rt.method(number, "isNaN", N_NUM_ISNAN, 1)
+    let _ = rt.method(number, "isFinite", N_NUM_ISFINITE, 1)
+    let _ = rt.method(number, "parseInt", N_PARSEINT, 2)
+    let _ = rt.method(number, "parseFloat", N_PARSEFLOAT, 1)
+    let _ = rt.method(number, "isInteger", N_ISINTEGER, 1)
+    rt.define(number, "NaN", Property { value: .Num(std.f64.NAN), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "POSITIVE_INFINITY", Property { value: .Num(std.f64.INFINITY), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "NEGATIVE_INFINITY", Property { value: .Num(-std.f64.INFINITY), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "MAX_SAFE_INTEGER", Property { value: .Num(9007199254740991.0), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "EPSILON", Property { value: .Num(2.220446049250313e-16), writable: false, enumerable: false, configurable: false })
+    let _ = rt.method(rt.number_proto, "toFixed", N_TOFIXED, 1)
+    let _ = rt.method(rt.number_proto, "toString", N_N_TOSTRING, 1)
+    let _ = rt.method(rt.number_proto, "valueOf", N_N_VALUEOF, 0)
+    rt.define(number, "MAX_VALUE", Property { value: .Num(1.7976931348623157e308), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "MIN_VALUE", Property { value: .Num(5e-324), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "MAX_SAFE_INTEGER", Property { value: .Num(9007199254740991.0), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "MIN_SAFE_INTEGER", Property { value: .Num(-9007199254740991.0), writable: false, enumerable: false, configurable: false })
+    rt.define(number, "EPSILON", Property { value: .Num(2.220446049250313e-16), writable: false, enumerable: false, configurable: false })
+    rt.global_var("Number", .Obj(number))
+
+    // Boolean
+    let boolean = rt.native("Boolean", N_BOOLEAN, 1, true)
+    rt.define(boolean, "prototype", Property { value: .Obj(rt.boolean_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.boolean_proto, "constructor", Property { value: .Obj(boolean), enumerable: false })
+    let _ = rt.method(rt.boolean_proto, "toString", N_B_TOSTRING, 0)
+    let _ = rt.method(rt.boolean_proto, "valueOf", N_B_VALUEOF, 0)
+    rt.global_var("Boolean", .Obj(boolean))
+
+    // Math
+    let math = rt.new_object(.Some(rt.object_proto))
+    let names = ["abs", "floor", "ceil", "round", "trunc", "sign", "sqrt", "cbrt", "pow", "min", "max", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "log", "log2", "log10", "exp", "hypot", "random", "log1p", "expm1", "sinh", "cosh", "tanh", "fround", "clz32", "imul"]
+    for n in names {
+        let f = rt.native(n, N_MATH, 1, false)
+        // store math op name in the native name
+        rt.define(math, n, Property { value: .Obj(f), enumerable: false })
+    }
+    rt.define(math, "PI", Property { value: .Num(3.141592653589793), writable: false, enumerable: false, configurable: false })
+    rt.define(math, "E", Property { value: .Num(2.718281828459045), writable: false, enumerable: false, configurable: false })
+    rt.define(math, "LN2", Property { value: .Num(0.6931471805599453), writable: false, enumerable: false, configurable: false })
+    rt.define(math, "LN10", Property { value: .Num(2.302585092994046), writable: false, enumerable: false, configurable: false })
+    rt.define(math, "SQRT2", Property { value: .Num(1.4142135623730951), writable: false, enumerable: false, configurable: false })
+    rt.global_var("Math", .Obj(math))
+
+    // JSON
+    let json = rt.new_object(.Some(rt.object_proto))
+    let _ = rt.method(json, "parse", N_JSON_PARSE, 2)
+    let _ = rt.method(json, "stringify", N_JSON_STRINGIFY, 3)
+    rt.global_var("JSON", .Obj(json))
+
+    // Errors
+    let kinds = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]
+    let ids = [N_ERROR, N_TYPEERROR, N_RANGEERROR, N_SYNTAXERROR, N_REFERROR]
+    let error_proto_base = rt.new_object(.Some(rt.object_proto))
+    rt.objects[error_proto_base.to_u64()].class = .Error
+    for i in 0..kinds.len() {
+        let proto = if i == 0 { error_proto_base } else { rt.new_object(.Some(error_proto_base)) }
+        rt.objects[proto.to_u64()].class = .Error
+        rt.error_protos.push(proto)
+        let c = rt.native(kinds[i], ids[i], 1, true)
+        rt.define(c, "prototype", Property { value: .Obj(proto), writable: false, enumerable: false, configurable: false })
+        rt.define(proto, "constructor", Property { value: .Obj(c), enumerable: false })
+        rt.define(proto, "name", Property { value: rt.intern(kinds[i]), enumerable: false })
+        rt.define(proto, "message", Property { value: rt.intern(""), enumerable: false })
+        if i == 0 {
+            let _ = rt.method(proto, "toString", N_ERR_TOSTRING, 0)
+        }
+        rt.global_var(kinds[i], .Obj(c))
+    }
+
+    // console
+    let console = rt.new_object(.Some(rt.object_proto))
+    let _ = rt.method(console, "log", N_CONSOLE_LOG, 0)
+    let _ = rt.method(console, "error", N_CONSOLE_LOG, 0)
+    let _ = rt.method(console, "warn", N_CONSOLE_LOG, 0)
+    let _ = rt.method(console, "info", N_CONSOLE_LOG, 0)
+    rt.global_var("console", .Obj(console))
+
+    // globals
+    rt.global_var("globalThis", .Obj(rt.global))
+    rt.define(rt.global, "undefined", Property { value: .Undefined, writable: false, enumerable: false, configurable: false })
+    rt.define(rt.global, "NaN", Property { value: .Num(std.f64.NAN), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.global, "Infinity", Property { value: .Num(std.f64.INFINITY), writable: false, enumerable: false, configurable: false })
+    let _ = rt.method(rt.global, "parseInt", N_PARSEINT, 2)
+    let _ = rt.method(rt.global, "parseFloat", N_PARSEFLOAT, 1)
+    let _ = rt.method(rt.global, "isNaN", N_GLOBAL_ISNAN, 1)
+    let _ = rt.method(rt.global, "isFinite", N_GLOBAL_ISFINITE, 1)
+
+    Interp { rt }
+}

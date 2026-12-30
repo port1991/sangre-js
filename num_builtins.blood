@@ -1,0 +1,139 @@
+namespace sangre_js
+
+/// parseInt
+pub fn js_parse_int(src: str, radix_arg: f64) -> f64 {
+    let s = js_trim(src)
+    let i: u64 = 0
+    let neg = false
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+        neg = s.byte(i) == '-'
+        i = i + 1
+    }
+    let radix = radix_arg
+    if radix == 0.0 {
+        radix = 10.0
+    }
+    if radix < 2.0 || radix > 36.0 { return std.f64.NAN }
+    if (radix == 16.0 || radix_arg == 0.0) && i + 1 < s.len() && s.byte(i) == '0' && (s.byte(i + 1) | 32) == 'x' {
+        i = i + 2
+        radix = 16.0
+    }
+    let v = 0.0
+    let any = false
+    while i < s.len() {
+        let d = digit_val(s.byte(i).to_u32())
+        if d < 0 || d.to_f64() >= radix { break }
+        v = v * radix + d.to_f64()
+        any = true
+        i = i + 1
+    }
+    if !any { return std.f64.NAN }
+    if neg { return -v }
+    v
+}
+
+pub fn digit_val(c: u32) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+/// parseFloat: longest prefix that is a decimal literal.
+pub fn js_parse_float(src: str) -> f64 {
+    let s = js_trim(src)
+    if s.starts_with("Infinity") || s.starts_with("+Infinity") { return std.f64.INFINITY }
+    if s.starts_with("-Infinity") { return -std.f64.INFINITY }
+    let i: u64 = 0
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i = i + 1 }
+    let digits: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i = i + 1; digits = digits + 1 }
+    if i < s.len() && s.byte(i) == '.' {
+        i = i + 1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i = i + 1; digits = digits + 1 }
+    }
+    if digits == 0 { return std.f64.NAN }
+    let end = i
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let j = i + 1
+        if j < s.len() && (s.byte(j) == '+' || s.byte(j) == '-') { j = j + 1 }
+        let ed: u64 = 0
+        while j < s.len() && s.byte(j) >= '0' && s.byte(j) <= '9' { j = j + 1; ed = ed + 1 }
+        if ed > 0 { end = j }
+    }
+    string_to_number(s[0..end].clone())
+}
+
+pub fn Interp.this_number(mut it: Interp, v: Value) -> f64 fails { Thrown } {
+    if v is .Num(n) { return n }
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].primitive is .Some(.Num(n)) { return n }
+    }
+    fail it.type_error("number method called on incompatible receiver")
+}
+
+pub fn Interp.number_native(mut it: Interp, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    if id == N_NUMBER {
+        let n = if args.is_empty() { 0.0 } else { it.to_number(a0)? }
+        if construct {
+            let o = it.rt.new_object(.Some(it.rt.number_proto))
+            it.rt.objects[o.to_u64()].primitive = .Some(.Num(n))
+            it.rt.objects[o.to_u64()].boxed = true
+            return .Obj(o)
+        }
+        return .Num(n)
+    }
+    if id == N_NUM_ISNAN {
+        if a0 is .Num(n) { return .Bool(std.f64.is_nan(n)) }
+        return .Bool(false)
+    }
+    if id == N_NUM_ISFINITE {
+        if a0 is .Num(n) { return .Bool(std.f64.is_finite(n)) }
+        return .Bool(false)
+    }
+    if id == N_ISINTEGER {
+        if a0 is .Num(n) { return .Bool(std.f64.is_finite(n) && std.f64.trunc(n) == n) }
+        return .Bool(false)
+    }
+    if id == N_PARSEINT {
+        let s = it.to_string(a0)?
+        let a1 = Interp.arg(args, 1)
+        let radix = if a1 is .Undefined { 0.0 } else { it.to_integer(a1)? }
+        return .Num(js_parse_int(s, radix))
+    }
+    if id == N_PARSEFLOAT {
+        let s = it.to_string(a0)?
+        return .Num(js_parse_float(s))
+    }
+    if id == N_GLOBAL_ISNAN {
+        let n = it.to_number(a0)?
+        return .Bool(std.f64.is_nan(n))
+    }
+    if id == N_GLOBAL_ISFINITE {
+        let n = it.to_number(a0)?
+        return .Bool(std.f64.is_finite(n))
+    }
+    if id == N_N_VALUEOF {
+        return .Num(it.this_number(this_val)?)
+    }
+    if id == N_TOFIXED {
+        let x = it.this_number(this_val)?
+        let f = it.to_integer(a0)?
+        if f < 0.0 || f > 100.0 { fail it.throw_error(2, "toFixed() digits argument must be between 0 and 100") }
+        if std.f64.is_nan(x) { return it.rt.intern("NaN") }
+        if std.f64.abs(x) >= 1e21 { return it.rt.intern(number_to_string(x)) }
+        return it.rt.intern(fixed_string(x, f.to_u64()))
+    }
+    if id == N_N_TOSTRING {
+        let x = it.this_number(this_val)?
+        let a = a0
+        if a is .Undefined { return it.rt.intern(number_to_string(x)) }
+        let radix = it.to_integer(a)?
+        if radix < 2.0 || radix > 36.0 { fail it.throw_error(2, "toString() radix must be between 2 and 36") }
+        if radix == 10.0 { return it.rt.intern(number_to_string(x)) }
+        return it.rt.intern(radix_string(x, radix.to_u64()))
+    }
+    .Undefined
+}
+

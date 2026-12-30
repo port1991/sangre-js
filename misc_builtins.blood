@@ -1,0 +1,138 @@
+namespace sangre_js
+
+pub fn Interp.boolean_native(mut it: Interp, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    if id == N_BOOLEAN {
+        let b = to_boolean(it.rt, Interp.arg(args, 0))
+        if construct {
+            let o = it.rt.new_object(.Some(it.rt.boolean_proto))
+            it.rt.objects[o.to_u64()].primitive = .Some(.Bool(b))
+            it.rt.objects[o.to_u64()].boxed = true
+            return .Obj(o)
+        }
+        return .Bool(b)
+    }
+    let bv = if this_val is .Bool(b) { b } else if this_val is .Obj(o) && it.rt.objects[o.to_u64()].primitive is .Some(.Bool(b)) { b } else {
+        fail it.type_error("boolean method called on incompatible receiver")
+    }
+    if id == N_B_TOSTRING { return it.rt.intern(if bv { "true" } else { "false" }) }
+    .Bool(bv)
+}
+
+pub fn Interp.math_native(mut it: Interp, fo: u32, args: Vec<Value>) -> Value fails { Thrown } {
+    let name = ""
+    if it.rt.objects[fo.to_u64()].callable is .Some(.Native { name: n, .. }) { name = n.clone() }
+    if name == "random" {
+        // xorshift64*
+        it.rng = it.rng ^ (it.rng >> 12)
+        it.rng = it.rng ^ (it.rng << 25)
+        it.rng = it.rng ^ (it.rng >> 27)
+        let r = ((it.rng).wrapping_mul(2685821657736338717)) >> 11
+        return .Num(r.to_f64() / 9007199254740992.0)
+    }
+    if name == "min" || name == "max" || name == "hypot" {
+        let nums: Vec<f64> = []
+        for a in args { nums.push(it.to_number(a)?) }
+        if name == "hypot" {
+            let s = 0.0
+            let inf = false
+            for n in nums {
+                if std.f64.is_infinite(n) { inf = true }
+                s = s + n * n
+            }
+            if inf { return .Num(std.f64.INFINITY) }
+            return .Num(std.f64.sqrt(s))
+        }
+        let best = if name == "min" { std.f64.INFINITY } else { -std.f64.INFINITY }
+        for n in nums {
+            if std.f64.is_nan(n) { best = n; break }
+            if name == "min" {
+                if n < best || (n == 0.0 && best == 0.0 && 1.0 / n < 0.0) { best = n }
+            } else {
+                if n > best || (n == 0.0 && best == 0.0 && 1.0 / best < 0.0) { best = n }
+            }
+        }
+        return .Num(best)
+    }
+    let x = it.to_number(Interp.arg(args, 0))?
+    if name == "pow" {
+        let y = it.to_number(Interp.arg(args, 1))?
+        return .Num(js_pow(x, y))
+    }
+    if name == "atan2" {
+        let y = it.to_number(Interp.arg(args, 1))?
+        return .Num(std.f64.atan2(x, y))
+    }
+    if name == "imul" {
+        let y = it.to_number(Interp.arg(args, 1))?
+        let a = to_int32(x)
+        let b = to_int32(y)
+        return .Num(to_int32((a * b).to_f64()).to_f64())
+    }
+    if name == "abs" { return .Num(std.f64.abs(x)) }
+    if name == "floor" { return .Num(std.f64.floor(x)) }
+    if name == "ceil" { return .Num(std.f64.ceil(x)) }
+    if name == "trunc" { return .Num(std.f64.trunc(x)) }
+    if name == "round" {
+        if !std.f64.is_finite(x) || x == 0.0 { return .Num(x) }
+        let f = std.f64.floor(x)
+        let r = if x - f >= 0.5 { f + 1.0 } else { f }
+        if r == 0.0 && x < 0.0 { return .Num(-0.0) }
+        return .Num(r)
+    }
+    if name == "sign" {
+        if std.f64.is_nan(x) || x == 0.0 { return .Num(x) }
+        return .Num(if x > 0.0 { 1.0 } else { -1.0 })
+    }
+    if name == "sqrt" { return .Num(std.f64.sqrt(x)) }
+    if name == "cbrt" { return .Num(std.f64.cbrt(x)) }
+    if name == "sin" { return .Num(std.f64.sin(x)) }
+    if name == "cos" { return .Num(std.f64.cos(x)) }
+    if name == "tan" { return .Num(std.f64.tan(x)) }
+    if name == "asin" { return .Num(std.f64.asin(x)) }
+    if name == "acos" { return .Num(std.f64.acos(x)) }
+    if name == "atan" { return .Num(std.f64.atan(x)) }
+    if name == "sinh" { return .Num(std.f64.sinh(x)) }
+    if name == "cosh" { return .Num(std.f64.cosh(x)) }
+    if name == "tanh" { return .Num(std.f64.tanh(x)) }
+    if name == "log" { return .Num(std.f64.ln(x)) }
+    if name == "log2" { return .Num(std.f64.log2(x)) }
+    if name == "log10" { return .Num(std.f64.log10(x)) }
+    if name == "log1p" { return .Num(std.f64.ln(1.0 + x)) }
+    if name == "exp" { return .Num(std.f64.exp(x)) }
+    if name == "expm1" { return .Num(std.f64.exp(x) - 1.0) }
+    if name == "fround" { return .Num(x.to_f32().to_f64()) }
+    if name == "clz32" {
+        let u = to_uint32(x).to_u64()
+        if u == 0 { return .Num(32.0) }
+        let n: u64 = 0
+        let v = u
+        while v < 2147483648 { v = v * 2; n = n + 1 }
+        return .Num(n.to_f64())
+    }
+    .Num(std.f64.NAN)
+}
+
+pub fn Interp.error_native(mut it: Interp, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let _ = fo
+    if id == N_ERR_TOSTRING {
+        let _ = it.check_receiver(this_val)?
+        let n = it.get_property(this_val, "name")?
+        let m = it.get_property(this_val, "message")?
+        let ns = if n is .Undefined { "Error" } else { it.to_string(n)? }
+        let ms = if m is .Undefined { "" } else { it.to_string(m)? }
+        if ns.is_empty() { return it.rt.intern(ms) }
+        if ms.is_empty() { return it.rt.intern(ns) }
+        let out = ns
+        out.push(": ")
+        out.push(ms)
+        return it.rt.intern(out)
+    }
+    let kind = (id - N_ERROR).to_u64()
+    let a0 = Interp.arg(args, 0)
+    let msg = if a0 is .Undefined { "" } else { it.to_string(a0)? }
+    let _ = construct
+    .Obj(match it.rt.make_error(kind, msg) {
+        .Obj(o) => o,
+        _ => 0,
+    })
+}

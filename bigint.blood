@@ -1,0 +1,233 @@
+namespace sangre_js
+
+// Unsigned big integers as little-endian base 1e9 limbs, for exact
+// decimal formatting of doubles.
+
+priv const LIMB: u64 = 1000000000
+
+pub fn big_from_u64(x: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let v = x
+    while v > 0 {
+        out.push((v % LIMB).to_u32())
+        v = v / LIMB
+    }
+    if out.is_empty() { out.push(0) }
+    out
+}
+
+pub fn big_mul_small(a: Vec<u32>, m: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let carry: u64 = 0
+    for limb in a {
+        let cur = limb.to_u64() * m + carry
+        out.push((cur % LIMB).to_u32())
+        carry = cur / LIMB
+    }
+    while carry > 0 {
+        out.push((carry % LIMB).to_u32())
+        carry = carry / LIMB
+    }
+    out
+}
+
+pub fn big_add_small(a: Vec<u32>, m: u64) -> Vec<u32> {
+    let out = a.clone()
+    let carry = m
+    let i: u64 = 0
+    while carry > 0 {
+        if i >= out.len() { out.push(0) }
+        let cur = out[i].to_u64() + carry
+        out[i] = (cur % LIMB).to_u32()
+        carry = cur / LIMB
+        i = i + 1
+    }
+    out
+}
+
+/// Divides by 2, returning the quotient; sets nothing.
+pub fn big_shr1(a: Vec<u32>) -> Vec<u32> {
+    let out = a.clone()
+    let carry: u64 = 0
+    let i = out.len()
+    while i > 0 {
+        let cur = carry * LIMB + out[i - 1].to_u64()
+        out[i - 1] = (cur / 2).to_u32()
+        carry = cur % 2
+        i = i - 1
+    }
+    while out.len() > 1 && out[out.len() - 1] == 0 { let _ = out.pop() ?? 0 }
+    out
+}
+
+pub fn big_is_odd(a: Vec<u32>) -> bool { a[0] % 2 == 1 }
+
+pub fn big_to_string(a: Vec<u32>) -> str {
+    let out = ""
+    std.text.push_u64(mut out, a[a.len() - 1].to_u64())
+    let i = a.len() - 1
+    while i > 0 {
+        let part = ""
+        std.text.push_u64(mut part, a[i - 1].to_u64())
+        for _ in 0..(9 - part.len()) { out.push("0") }
+        out.push(part)
+        i = i - 1
+    }
+    out
+}
+
+/// Decomposes a finite non-negative double into m * 2^e.
+pub fn f64_parts(v: f64) -> (u64, i64) {
+    let bits = std.f64.to_bits(v)
+    let mant = bits & 0xfffffffffffff
+    let exp = ((bits >> 52) & 0x7ff).to_i64()
+    if exp == 0 { return (mant, -1074) }
+    (mant | 0x10000000000000, exp - 1075)
+}
+
+/// Fixed-point string with `digits` fraction digits, rounding ties away
+/// from zero on the exact value.
+pub fn fixed_string(x: f64, digits: u64) -> str {
+    let neg = x < 0.0
+    let v = std.f64.abs(x)
+    let (m, e) = f64_parts(v)
+    // value * 10^digits = m * 2^(e+digits) * 5^digits
+    let num = big_from_u64(m)
+    for _ in 0..digits { num = big_mul_small(num, 5) }
+    let p = e + digits.to_i64()
+    if p >= 0 {
+        for _ in 0..p.to_u64() { num = big_mul_small(num, 2) }
+    } else {
+        let k = (-p).to_u64()
+        // round: look at bit k-1 and lower bits
+        let q = num.clone()
+        let round_up = false
+        for i in 0..k {
+            let bit = big_is_odd(q)
+            q = big_shr1(q)
+            if i == k - 1 && bit { round_up = true }
+        }
+        num = q
+        if round_up { num = big_add_small(num, 1) }
+    }
+    let ds = big_to_string(num)
+    while ds.len() <= digits {
+        let z = "0"
+        z.push(ds)
+        ds = z
+    }
+    let out = ""
+    if digits == 0 {
+        out.push(ds)
+    } else {
+        out.push(ds[0..ds.len() - digits])
+        out.push(".")
+        out.push(ds[ds.len() - digits..ds.len()])
+    }
+    if neg && v != 0.0 {
+        let r = "-"
+        r.push(out)
+        return r
+    }
+    out
+}
+
+/// Number.prototype.toString(radix) for radix != 10.
+pub fn radix_string(x: f64, radix: u64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    if x == 0.0 { return "0" }
+    let neg = x < 0.0
+    let v = std.f64.abs(x)
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    // integer part
+    let ip = std.f64.floor(v)
+    let frac = v - ip
+    let ints = ""
+    if ip < 9007199254740992.0 {
+        let n = ip.to_u64()
+        if n == 0 { ints.push("0") }
+        while n > 0 {
+            let d = n % radix
+            ints = prepend(digits[d..d + 1].clone(), ints)
+            n = n / radix
+        }
+    } else {
+        let (m, e) = f64_parts(ip)
+        let b = big_from_u64(m)
+        for _ in 0..e.to_u64() { b = big_mul_small(b, 2) }
+        // repeated division by radix
+        while !(b.len() == 1 && b[0] == 0) {
+            let rem = big_divmod_small(mut b, radix)
+            ints = prepend(digits[rem..rem + 1].clone(), ints)
+        }
+    }
+    let out = ints
+    if frac > 0.0 {
+        out.push(".")
+        // exact fraction: frac = fm * 2^fe
+        let count: u64 = 0
+        let (fm, fe) = f64_parts(frac)
+        let numr = big_from_u64(fm)
+        let den_shift = (-fe).to_u64()
+        while numr.len() > 1 || numr[0] != 0 {
+            if count >= 1100 { break }
+            numr = big_mul_small(numr, radix)
+            // digit = numr >> den_shift
+            let q = numr.clone()
+            for _ in 0..den_shift { q = big_shr1(q) }
+            let d = q[0].to_u64()
+            if q.len() > 1 { d = 35 }
+            out.push(digits[d..d + 1])
+            // numr -= d << den_shift
+            let sub = q.clone()
+            for _ in 0..den_shift { sub = big_mul_small(sub, 2) }
+            numr = big_sub(numr, sub)
+            count = count + 1
+        }
+    }
+    if neg {
+        let r = "-"
+        r.push(out)
+        return r
+    }
+    out
+}
+
+/// Divides big by small, returning remainder.
+pub fn big_divmod_small(mut a: Vec<u32>, d: u64) -> u64 {
+    let rem: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        let cur = rem * LIMB + a[i - 1].to_u64()
+        a[i - 1] = (cur / d).to_u32()
+        rem = cur % d
+        i = i - 1
+    }
+    while a.len() > 1 && a[a.len() - 1] == 0 { let _ = a.pop() ?? 0 }
+    rem
+}
+
+pub fn prepend(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+pub fn big_sub(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out = a.clone()
+    let borrow: i64 = 0
+    for i in 0..out.len() {
+        let bv = if i < b.len() { b[i].to_i64() } else { 0 }
+        let cur = out[i].to_i64() - bv - borrow
+        if cur < 0 {
+            out[i] = (cur + LIMB.to_i64()).to_u32()
+            borrow = 1
+        } else {
+            out[i] = cur.to_u32()
+            borrow = 0
+        }
+    }
+    while out.len() > 1 && out[out.len() - 1] == 0 { let _ = out.pop() ?? 0 }
+    out
+}

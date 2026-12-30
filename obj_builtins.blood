@@ -1,0 +1,559 @@
+namespace sangre_js
+
+pub fn Interp.to_object(mut it: Interp, v: Value) -> u32 fails { Thrown } {
+    if v is .Obj(o) { return o }
+    it.box_primitive(v)?
+}
+
+pub fn Interp.object_native(mut it: Interp, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    if id == N_OBJECT {
+        if construct || !(a0 is .Undefined || a0 is .Null) {
+            if a0 is .Undefined || a0 is .Null {
+                return .Obj(it.rt.new_object(.Some(it.rt.object_proto)))
+            }
+            return .Obj(it.to_object(a0)?)
+        }
+        return .Obj(it.rt.new_object(.Some(it.rt.object_proto)))
+    }
+    if id == N_OBJECT_KEYS || id == N_OBJECT_VALUES || id == N_OBJECT_ENTRIES {
+        let _ = it.check_receiver(a0)?
+        let o = it.to_object(a0)?
+        let keys = it.rt.enumerable_keys(o)
+        // string exotic indices
+        let arr = it.new_array()
+        let n: u64 = 0
+        if it.rt.objects[o.to_u64()].boxed {
+            if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
+                let units = utf16_units(it.rt.s(sid))
+                for i in 0..units.len() {
+                    let k = ""
+                    std.text.push_u64(mut k, i)
+                    let kv = it.rt.intern(k)
+                    let v = if id == N_OBJECT_KEYS { kv } else if id == N_OBJECT_VALUES { it.rt.intern(utf16_to_string([units[i]])) } else {
+                        let pair = it.new_array()
+                        it.rt.put_own(pair, "0", kv)
+                        it.rt.put_own(pair, "1", it.rt.intern(utf16_to_string([units[i]])))
+                        it.set_array_length(pair, 2)
+                        Value.Obj(pair)
+                    }
+                    let idx = ""
+                    std.text.push_u64(mut idx, n)
+                    it.rt.put_own(arr, idx, v)
+                    n = n + 1
+                }
+            }
+        }
+        for k in keys {
+            let kv = it.rt.intern(k)
+            let v = if id == N_OBJECT_KEYS { kv } else if id == N_OBJECT_VALUES { it.get_property(.Obj(o), k)? } else {
+                let pair = it.new_array()
+                it.rt.put_own(pair, "0", kv)
+                it.rt.put_own(pair, "1", it.get_property(.Obj(o), k)?)
+                it.set_array_length(pair, 2)
+                Value.Obj(pair)
+            }
+            let idx = ""
+            std.text.push_u64(mut idx, n)
+            it.rt.put_own(arr, idx, v)
+            n = n + 1
+        }
+        it.set_array_length(arr, n)
+        return .Obj(arr)
+    }
+    if id == N_OBJECT_ASSIGN {
+        let _ = it.check_receiver(a0)?
+        let target = it.to_object(a0)?
+        for i in 1..args.len() {
+            it.copy_props(target, args[i])?
+        }
+        return .Obj(target)
+    }
+    if id == N_OBJECT_CREATE {
+        let proto: Option<u32> = .None
+        if a0 is .Obj(p) { proto = .Some(p) }
+        else if !(a0 is .Null) { fail it.type_error("object prototype may only be an object or null") }
+        let o = it.rt.new_object(proto)
+        let props = Interp.arg(args, 1)
+        if !(props is .Undefined) {
+            let _ = it.object_native(N_OBJECT_DEFINES, .Undefined, [.Obj(o), props], false)?
+        }
+        return .Obj(o)
+    }
+    if id == N_OBJECT_FREEZE {
+        if a0 is .Obj(o) {
+            it.rt.objects[o.to_u64()].extensible = false
+            let keys = it.rt.own_keys(o)
+            for k in keys {
+                if it.rt.own(o, k) is .Some(p) {
+                    let np = p
+                    np.writable = false
+                    np.configurable = false
+                    it.rt.define(o, k, np)
+                }
+            }
+        }
+        return a0
+    }
+    if id == N_OBJECT_GETPROTO {
+        let _ = it.check_receiver(a0)?
+        let o = it.to_object(a0)?
+        if it.rt.objects[o.to_u64()].proto is .Some(p) { return .Obj(p) }
+        return .Null
+    }
+    if id == N_OBJECT_SETPROTO {
+        let a1 = Interp.arg(args, 1)
+        if a0 is .Undefined || a0 is .Null {
+            fail it.type_error("object prototype may only be an object or null")
+        }
+        if a0 is .Obj(o) {
+            if a1 is .Obj(p) { it.rt.objects[o.to_u64()].proto = .Some(p) }
+            else if a1 is .Null { it.rt.objects[o.to_u64()].proto = .None }
+            else { fail it.type_error("object prototype may only be an object or null") }
+        }
+        return a0
+    }
+    if id == N_OBJECT_DEFINE {
+        let o = it.require_object(a0, "object")?
+        let key = it.to_key(Interp.arg(args, 1))?
+        let d = it.to_descriptor(Interp.arg(args, 2))?
+        it.define_own_property(o, key, d)?
+        return .Obj(o)
+    }
+    if id == N_OBJECT_IS {
+        let b = Interp.arg(args, 1)
+        if a0 is .Num(x) && b is .Num(y) {
+            if std.f64.is_nan(x) && std.f64.is_nan(y) { return .Bool(true) }
+            if x == 0.0 && y == 0.0 {
+                return .Bool((1.0 / x) == (1.0 / y))
+            }
+        }
+        return .Bool(it.strict_equals(a0, b))
+    }
+    if id == N_OBJECT_NAMES {
+        let _ = it.check_receiver(a0)?
+        let o = it.to_object(a0)?
+        let arr = it.new_array()
+        let n: u64 = 0
+        for k in it.rt.own_keys(o) {
+            let idx = ""
+            std.text.push_u64(mut idx, n)
+            it.rt.put_own(arr, idx, it.rt.intern(k))
+            n = n + 1
+        }
+        it.set_array_length(arr, n)
+        return .Obj(arr)
+    }
+    if id == N_OBJECT_GETDESC {
+        let _ = it.check_receiver(a0)?
+        let o = it.to_object(a0)?
+        let key = it.to_key(Interp.arg(args, 1))?
+        return it.descriptor_of(o, key)
+    }
+    if id == N_OBJECT_GETDESCS {
+        let _ = it.check_receiver(a0)?
+        let o = it.to_object(a0)?
+        let out = it.rt.new_object(.Some(it.rt.object_proto))
+        for k in it.rt.own_keys(o) {
+            let d = it.descriptor_of(o, k)
+            it.rt.put_own(out, k, d)
+        }
+        return .Obj(out)
+    }
+    if id == N_OBJECT_DEFINES {
+        let o = it.require_object(a0, "object")?
+        let props = Interp.arg(args, 1)
+        if props is .Undefined || props is .Null { fail it.type_error("cannot convert undefined or null to object") }
+        let po = it.to_object(props)?
+        for k in it.rt.own_keys(po) {
+            if it.rt.own(po, k) is .Some(pp) {
+                if pp.enumerable {
+                    let d = it.get_property(.Obj(po), k)?
+                    let _ = it.object_native(N_OBJECT_DEFINE, .Undefined, [.Obj(o), it.rt.intern(k), d], false)?
+                }
+            }
+        }
+        return .Obj(o)
+    }
+    if id == N_OBJECT_PREVENT {
+        if a0 is .Obj(o) { it.rt.objects[o.to_u64()].extensible = false }
+        return a0
+    }
+    if id == N_OBJECT_ISEXT {
+        if a0 is .Obj(o) { return .Bool(it.rt.objects[o.to_u64()].extensible) }
+        return .Bool(false)
+    }
+    if id == N_OBJECT_SEAL {
+        if a0 is .Obj(o) {
+            it.rt.objects[o.to_u64()].extensible = false
+            for k in it.rt.own_keys(o) {
+                if it.rt.own(o, k) is .Some(p) {
+                    let np = p
+                    np.configurable = false
+                    it.rt.define(o, k, np)
+                }
+            }
+        }
+        return a0
+    }
+    if id == N_OBJECT_ISSEALED || id == N_OBJECT_ISFROZEN {
+        if a0 is .Obj(o) {
+            if it.rt.objects[o.to_u64()].extensible { return .Bool(false) }
+            for k in it.rt.own_keys(o) {
+                if it.rt.own(o, k) is .Some(p) {
+                    if p.configurable { return .Bool(false) }
+                    if id == N_OBJECT_ISFROZEN && p.kind == .Data && p.writable { return .Bool(false) }
+                }
+            }
+            return .Bool(true)
+        }
+        return .Bool(true)
+    }
+    if id == N_HASOWN {
+        let key = it.to_key(a0)?
+        let _ = it.check_receiver(this_val)?
+        let o = it.to_object(this_val)?
+        if it.rt.objects[o.to_u64()].boxed {
+            if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
+                if key == "length" { return .Bool(true) }
+                if array_index(key) is .Some(i) {
+                    if i < utf16_units(it.rt.s(sid)).len() { return .Bool(true) }
+                }
+            }
+        }
+        return .Bool(it.rt.has_own(o, key))
+    }
+    if id == N_OBJ_TOSTRING {
+        if this_val is .Undefined { return it.rt.intern("[object Undefined]") }
+        if this_val is .Null { return it.rt.intern("[object Null]") }
+        let o = it.to_object(this_val)?
+        let tag = if it.rt.objects[o.to_u64()].callable is .Some(_) { "Function" }
+            else if it.rt.objects[o.to_u64()].class == .Array { "Array" }
+            else if it.rt.objects[o.to_u64()].class == .Error { "Error" }
+            else if it.rt.objects[o.to_u64()].class == .Arguments { "Arguments" }
+            else if it.rt.objects[o.to_u64()].boxed {
+                match it.rt.objects[o.to_u64()].primitive {
+                    .Some(.Str(_)) => "String",
+                    .Some(.Num(_)) => "Number",
+                    .Some(.Bool(_)) => "Boolean",
+                    _ => "Object",
+                }
+            } else { "Object" }
+        let out = "[object "
+        out.push(tag)
+        out.push("]")
+        return it.rt.intern(out)
+    }
+    if id == N_OBJ_VALUEOF {
+        let _ = it.check_receiver(this_val)?
+        return .Obj(it.to_object(this_val)?)
+    }
+    if id == N_ISPROTO {
+        let _ = it.check_receiver(this_val)?
+        if a0 is .Obj(o) {
+            let target = it.to_object(this_val)?
+            let cur = it.rt.objects[o.to_u64()].proto
+            while cur is .Some(c) {
+                if c == target { return .Bool(true) }
+                cur = it.rt.objects[c.to_u64()].proto
+            }
+        }
+        return .Bool(false)
+    }
+    if id == N_PROP_ENUM {
+        let key = it.to_key(a0)?
+        let _ = it.check_receiver(this_val)?
+        let o = it.to_object(this_val)?
+        if it.rt.own(o, key) is .Some(p) { return .Bool(p.enumerable) }
+        return .Bool(false)
+    }
+    .Undefined
+}
+
+pub fn Interp.function_native(mut it: Interp, id: u32, fo: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    let _ = fo
+    if id == N_FUNCTION { return .Undefined }
+    if !it.rt.is_callable(this_val) {
+        fail it.type_error("function method called on incompatible receiver")
+    }
+    if id == N_FN_CALL {
+        let rest: Vec<Value> = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        return it.call_value(this_val, Interp.arg(args, 0), rest)?
+    }
+    if id == N_FN_APPLY {
+        let list = Interp.arg(args, 1)
+        let rest = if list is .Undefined || list is .Null { [] } else { it.array_like(list)? }
+        return it.call_value(this_val, Interp.arg(args, 0), rest)?
+    }
+    if id == N_FN_BIND {
+        let rest: Vec<Value> = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        let b = it.rt.native("bound", N_BOUND, 0, true)
+        if this_val is .Obj(t) {
+            it.rt.objects[b.to_u64()].is_constructor = it.rt.objects[t.to_u64()].is_constructor
+        }
+        it.rt.objects[b.to_u64()].bound = .Some((this_val, Interp.arg(args, 0), rest))
+        return .Obj(b)
+    }
+    if id == N_FN_TOSTRING {
+        let name = ""
+        if this_val is .Obj(o) {
+            if it.rt.objects[o.to_u64()].callable is .Some(c) {
+                name = match c {
+                    .Native { name: n, .. } => n.clone(),
+                    .User(f) => f.name.clone(),
+                }
+            }
+        }
+        let out = "function "
+        out.push(name)
+        out.push("() { [native code] }")
+        return it.rt.intern(out)
+    }
+    .Undefined
+}
+
+/// Elements of an array-like object.
+pub fn Interp.array_like(mut it: Interp, v: Value) -> Vec<Value> fails { Thrown } {
+    let _ = it.check_receiver(v)?
+    let lenv = it.get_property(v, "length")?
+    let n = it.to_length(lenv)?
+    let out: Vec<Value> = []
+    for i in 0..n {
+        let k = ""
+        std.text.push_u64(mut k, i)
+        out.push(it.get_property(v, k)?)
+    }
+    out
+}
+
+/// Build the descriptor object for an own property, or undefined.
+pub fn Interp.descriptor_of(mut it: Interp, o: u32, key: str) -> Value {
+    if it.rt.own(o, key) is .Some(p) {
+        let d = it.rt.new_object(.Some(it.rt.object_proto))
+        if p.kind == .Accessor {
+            it.rt.put_own(d, "get", p.getter)
+            it.rt.put_own(d, "set", p.setter)
+        } else {
+            it.rt.put_own(d, "value", p.value)
+            it.rt.put_own(d, "writable", .Bool(p.writable))
+        }
+        it.rt.put_own(d, "enumerable", .Bool(p.enumerable))
+        it.rt.put_own(d, "configurable", .Bool(p.configurable))
+        return .Obj(d)
+    }
+    if it.rt.objects[o.to_u64()].boxed {
+        if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
+            let units = utf16_units(it.rt.s(sid))
+            if key == "length" {
+                let d = it.rt.new_object(.Some(it.rt.object_proto))
+                it.rt.put_own(d, "value", .Num(units.len().to_f64()))
+                it.rt.put_own(d, "writable", .Bool(false))
+                it.rt.put_own(d, "enumerable", .Bool(false))
+                it.rt.put_own(d, "configurable", .Bool(false))
+                return .Obj(d)
+            }
+            if array_index(key) is .Some(i) {
+                if i < units.len() {
+                    let d = it.rt.new_object(.Some(it.rt.object_proto))
+                    let ch = utf16_to_string([units[i]])
+                    it.rt.put_own(d, "value", it.rt.intern(ch))
+                    it.rt.put_own(d, "writable", .Bool(false))
+                    it.rt.put_own(d, "enumerable", .Bool(true))
+                    it.rt.put_own(d, "configurable", .Bool(false))
+                    return .Obj(d)
+                }
+            }
+        }
+    }
+    .Undefined
+}
+
+/// A property descriptor read from a descriptor object.
+@derive(Copy)
+pub struct Desc {
+    pub has_value: bool = false,
+    pub value: Value = .Undefined,
+    pub has_writable: bool = false,
+    pub writable: bool = false,
+    pub has_get: bool = false,
+    pub getter: Value = .Undefined,
+    pub has_set: bool = false,
+    pub setter: Value = .Undefined,
+    pub has_enumerable: bool = false,
+    pub enumerable: bool = false,
+    pub has_configurable: bool = false,
+    pub configurable: bool = false,
+}
+
+pub fn Interp.to_descriptor(mut it: Interp, v: Value) -> Desc fails { Thrown } {
+    let o = it.require_object(v, "property descriptor")?
+    let d = Desc {}
+    if it.rt.has_own(o, "enumerable") || it.has_inherited(o, "enumerable") {
+        d.has_enumerable = true
+        d.enumerable = to_boolean(it.rt, it.get_property(.Obj(o), "enumerable")?)
+    }
+    if it.rt.has_own(o, "configurable") || it.has_inherited(o, "configurable") {
+        d.has_configurable = true
+        d.configurable = to_boolean(it.rt, it.get_property(.Obj(o), "configurable")?)
+    }
+    if it.rt.has_own(o, "value") || it.has_inherited(o, "value") {
+        d.has_value = true
+        d.value = it.get_property(.Obj(o), "value")?
+    }
+    if it.rt.has_own(o, "writable") || it.has_inherited(o, "writable") {
+        d.has_writable = true
+        d.writable = to_boolean(it.rt, it.get_property(.Obj(o), "writable")?)
+    }
+    if it.rt.has_own(o, "get") || it.has_inherited(o, "get") {
+        d.has_get = true
+        d.getter = it.get_property(.Obj(o), "get")?
+        if !(d.getter is .Undefined) && !it.rt.is_callable(d.getter) { fail it.type_error("getter must be a function") }
+    }
+    if it.rt.has_own(o, "set") || it.has_inherited(o, "set") {
+        d.has_set = true
+        d.setter = it.get_property(.Obj(o), "set")?
+        if !(d.setter is .Undefined) && !it.rt.is_callable(d.setter) { fail it.type_error("setter must be a function") }
+    }
+    if (d.has_get || d.has_set) && (d.has_value || d.has_writable) {
+        fail it.type_error("invalid property descriptor: cannot mix accessors and data")
+    }
+    d
+}
+
+pub fn Interp.has_inherited(it: Interp, o: u32, key: str) -> bool {
+    if it.rt.find_prop(o, key) is .Some(_) { return true }
+    false
+}
+
+fn same_value(a: Value, b: Value) -> bool {
+    if a is .Num(x) && b is .Num(y) {
+        if std.f64.is_nan(x) && std.f64.is_nan(y) { return true }
+        if x == 0.0 && y == 0.0 { return (1.0 / x) == (1.0 / y) }
+        return x == y
+    }
+    if a is .Str(x) && b is .Str(y) { return x == y }
+    if a is .Bool(x) && b is .Bool(y) { return x == y }
+    if a is .Obj(x) && b is .Obj(y) { return x == y }
+    if a is .Undefined && b is .Undefined { return true }
+    if a is .Null && b is .Null { return true }
+    false
+}
+
+/// DefineOwnProperty with the validation rules of the spec (ordinary objects,
+/// plus the array `length` property).
+pub fn Interp.define_own_property(mut it: Interp, o: u32, key: str, d: Desc) -> () fails { Thrown } {
+    let is_array_len = it.rt.objects[o.to_u64()].class == .Array && key == "length"
+    if is_array_len {
+        it.define_array_length(o, d)?
+        return
+    }
+    let exists = it.rt.has_own(o, key)
+    if !exists {
+        if !it.rt.objects[o.to_u64()].extensible { fail it.type_error("cannot define property ${key}, object is not extensible") }
+        let p = Property {}
+        if d.has_get || d.has_set {
+            p.kind = .Accessor
+            if d.has_get { p.getter = d.getter }
+            if d.has_set { p.setter = d.setter }
+        } else {
+            if d.has_value { p.value = d.value }
+            p.writable = d.has_writable && d.writable
+        }
+        p.enumerable = d.has_enumerable && d.enumerable
+        p.configurable = d.has_configurable && d.configurable
+        it.rt.define(o, key, p)
+        return
+    }
+    let cur = Property {}
+    if it.rt.own(o, key) is .Some(c) { cur = c }
+    let p = cur
+    if !cur.configurable {
+        if d.has_configurable && d.configurable { fail it.type_error("cannot redefine property ${key}") }
+        if d.has_enumerable && d.enumerable != cur.enumerable { fail it.type_error("cannot redefine property ${key}") }
+        let d_accessor = d.has_get || d.has_set
+        let d_data = d.has_value || d.has_writable
+        if d_accessor && cur.kind == .Data { fail it.type_error("cannot redefine property ${key}") }
+        if d_data && cur.kind == .Accessor { fail it.type_error("cannot redefine property ${key}") }
+        if cur.kind == .Accessor {
+            if d.has_get && !same_value(d.getter, cur.getter) { fail it.type_error("cannot redefine property ${key}") }
+            if d.has_set && !same_value(d.setter, cur.setter) { fail it.type_error("cannot redefine property ${key}") }
+        } else if !cur.writable {
+            if d.has_writable && d.writable { fail it.type_error("cannot redefine property ${key}") }
+            if d.has_value && !same_value(d.value, cur.value) { fail it.type_error("cannot redefine property ${key}") }
+        }
+    }
+    if d.has_get || d.has_set {
+        if cur.kind == .Data {
+            p.kind = .Accessor
+            p.getter = .Undefined
+            p.setter = .Undefined
+            p.value = .Undefined
+            p.writable = false
+        }
+        if d.has_get { p.getter = d.getter }
+        if d.has_set { p.setter = d.setter }
+    } else if d.has_value || d.has_writable {
+        if cur.kind == .Accessor {
+            p.kind = .Data
+            p.getter = .Undefined
+            p.setter = .Undefined
+            p.value = .Undefined
+            p.writable = false
+        }
+        if d.has_value { p.value = d.value }
+        if d.has_writable { p.writable = d.writable }
+    }
+    if d.has_enumerable { p.enumerable = d.enumerable }
+    if d.has_configurable { p.configurable = d.configurable }
+    it.rt.define(o, key, p)
+}
+
+/// Array length: must be a valid length, and cannot be made configurable or enumerable.
+/// Set array length, keeping the writable flag of the length property.
+pub fn Interp.array_set_length_checked(mut it: Interp, o: u32, n: i64) {
+    let w = true
+    if it.rt.own(o, "length") is .Some(c) { w = c.writable }
+    let old = it.array_length(o)
+    if n.to_u64() < old {
+        for k in it.rt.own_keys(o) {
+            if array_index(k) is .Some(i) {
+                if i >= n.to_u64() { let _ = it.rt.delete_own(o, k) }
+            }
+        }
+    }
+    it.set_array_length(o, n.to_u64())
+    if !w {
+        if it.rt.own(o, "length") is .Some(c) {
+            let np = c
+            np.writable = false
+            it.rt.define(o, "length", np)
+        }
+    }
+}
+
+pub fn Interp.define_array_length(mut it: Interp, o: u32, d: Desc) -> () fails { Thrown } {
+    let cur = Property { enumerable: false }
+    if it.rt.own(o, "length") is .Some(c) { cur = c }
+    if d.has_get || d.has_set { fail it.type_error("invalid array length") }
+    if d.has_enumerable && d.enumerable { fail it.type_error("cannot redefine property length") }
+    if d.has_configurable && d.configurable { fail it.type_error("cannot redefine property length") }
+    if !cur.writable {
+        if d.has_writable && d.writable { fail it.type_error("cannot redefine property length") }
+    }
+    if d.has_value {
+        let n = it.to_number(d.value)?
+        let u = to_uint32(n)
+        if u.to_f64() != n { fail it.throw_error(2, "invalid array length") }
+        if !cur.writable && u.to_u64() != it.array_length(o) { fail it.type_error("cannot redefine property length") }
+        it.array_set_length_checked(o, u)
+    }
+    if d.has_writable && !d.writable {
+        if it.rt.own(o, "length") is .Some(c) {
+            let np = c
+            np.writable = false
+            it.rt.define(o, "length", np)
+        }
+    }
+}
