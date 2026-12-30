@@ -198,7 +198,7 @@ priv fn Lexer.skip_trivia(mut l: Lexer) -> () fails { SyntaxError } {
                 let _ = l.advance()
             }
             if !closed { fail l.error_at("unterminated block comment", sl, sc) }
-        } else if c == '<' && l.pos + 4 <= l.src.len() && l.src[l.pos..l.pos + 4] == "<!--" {
+        } else if c == '<' && l.pos + 4 <= l.src.len() && std.text.matches_at(l.src, l.pos, "<!--") {
             // Annex B: HTML-like comments run to the end of the line.
             while !l.at_end() && !is_line_terminator(l.peek()) { let _ = l.advance() }
         } else if c == '-' && l.byte_at(1) == '-' && l.byte_at(2) == '>' && l.newline {
@@ -564,7 +564,7 @@ priv fn Lexer.finish_number(mut l: Lexer, start: u64, value: f64) -> Token fails
 priv const PUNCTUATORS: Vec<str> = [
     ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", "&&=", "||=", "??=",
     "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", ">>>", "**",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>>", ">>", "**",
     "{", "}", "(", ")", "[", "]", ".", ";", ",", "<", ">", "+", "-", "*",
     "/", "%", "&", "|", "^", "!", "~", "?", ":", "=",
 ]

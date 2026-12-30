@@ -8,6 +8,7 @@ pub struct Parser {
     /// True inside the init of a classic for loop, where `in` is not an operator.
     no_in: bool = false,
     loops: u64 = 0,
+    switches: u64 = 0,
     functions: u64 = 0,
     /// Labels of enclosing labeled statements in this function.
     labels: Vec<str> = [],
@@ -584,6 +585,16 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
             let a = p.assignment()?
             props.push(Prop { key: "...", value: p.add(.Spread(a)) })
         } else {
+            let accessor = p.accessor_kind()
+            if accessor is .Some(ak) {
+                let _ = p.next()
+                let (gkey, gcomputed) = p.property_key()?
+                let gf = p.method_function()?
+                props.push(Prop { key: gkey, value: gf, computed: gcomputed, kind: ak })
+                if p.is_punct("}") { break }
+                p.expect_punct(",")?
+                continue
+            }
             let (key, computed) = p.property_key()?
             if p.eat_punct(":") {
                 let value = p.assignment()?
@@ -771,7 +782,7 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
         p.semicolon()?
         return p.add(.Debugger)
     }
-    if p.is_kw("switch") { fail p.error("switch statements are not supported yet") }
+    if p.is_kw("switch") { return p.switch_statement()? }
     if p.is_kw("class") { fail p.error("classes are not supported yet") }
     if p.is_kw("import") || p.is_kw("export") { fail p.error("modules are not supported yet") }
     if p.is_kw("with") { fail p.error("'with' statements are not supported") }
@@ -960,7 +971,7 @@ priv fn Parser.break_statement(mut p: Parser) -> u32 fails { SyntaxError } {
         if !found { fail p.error("undefined label") }
         label = .Some(name)
     } else if is_break {
-        if p.loops == 0 && p.labels.is_empty() { fail p.error("'break' outside of loop") }
+        if p.loops == 0 && p.switches == 0 && p.labels.is_empty() { fail p.error("'break' outside of loop or switch") }
     } else if p.loops == 0 {
         fail p.error("'continue' outside of loop")
     }
@@ -1017,4 +1028,50 @@ pub fn parse(src: str) -> Program fails { SyntaxError } {
     }
     let root = p.add(.Program(body))
     Program { nodes: move p.nodes, root }
+}
+
+priv fn Parser.switch_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let _ = p.next()
+    p.expect_punct("(")?
+    let cond = p.expression()?
+    p.expect_punct(")")?
+    p.expect_punct("{")?
+    let cases: Vec<SwitchCase> = []
+    let seen_default = false
+    p.switches = p.switches + 1
+    while !p.is_punct("}") {
+        if p.is_eof() { fail p.error("unexpected end of input in switch") }
+        let cond: Option<u32> = .None
+        if p.is_kw("case") {
+            let _ = p.next()
+            cond = .Some(p.expression()?)
+        } else if p.is_kw("default") {
+            let _ = p.next()
+            if seen_default { fail p.error("more than one default clause in switch") }
+            seen_default = true
+        } else {
+            fail p.error("expected 'case' or 'default'")
+        }
+        p.expect_punct(":")?
+        let body: Vec<u32> = []
+        while !p.is_punct("}") && !p.is_kw("case") && !p.is_kw("default") {
+            if p.is_eof() { fail p.error("unexpected end of input in switch") }
+            body.push(p.statement()?)
+        }
+        cases.push(SwitchCase { cond, body })
+    }
+    p.switches = p.switches - 1
+    p.expect_punct("}")?
+    p.add(.Switch { cond, cases })
+}
+
+/// `get` or `set` followed by a property name starts an accessor.
+priv fn Parser.accessor_kind(p: Parser) -> Option<PropKind> {
+    let t = p.toks[p.pos]
+    if t.kind != .Ident { return .None }
+    if t.text != "get" && t.text != "set" { return .None }
+    if p.pos + 1 >= p.toks.len() { return .None }
+    let n = p.toks[p.pos + 1]
+    if n.kind == .Ident || n.kind == .Str || n.kind == .Number || n.kind == .Keyword || n.text == "[" { return .Some(if t.text == "get" { PropKind.Get } else { PropKind.Set }) }
+    .None
 }

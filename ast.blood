@@ -50,6 +50,8 @@ pub enum Node {
     Try { block: u32, catch_param: Option<str>, catch_body: Option<u32>, finally_body: Option<u32> },
     ExprStmt(u32),
     Debugger,
+    /// switch (cond) { case ...: ... default: ... }
+    Switch { cond: u32, cases: Vec<SwitchCase> },
     Labeled { label: str, body: u32 },
     /// break/continue with an optional label.
     Jump { is_break: bool, label: Option<str> },
@@ -75,6 +77,12 @@ pub enum Node {
     New { callee: u32, args: Vec<u32> },
     Seq(Vec<u32>),
     Spread(u32),
+}
+
+pub struct SwitchCase {
+    /// None for `default`.
+    pub cond: Option<u32> = .None,
+    pub body: Vec<u32> = [],
 }
 
 /// A parsed program: nodes in an arena, referred to by index.

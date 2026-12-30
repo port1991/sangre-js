@@ -174,6 +174,21 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
         .New { callee, args } => { out.push("(new"); p.kid(mut out, callee); p.list(mut out, args); out.push(")") },
         .Seq(items) => { out.push("(seq"); p.list(mut out, items); out.push(")") },
         .Spread(e) => { out.push("(spread"); p.kid(mut out, e); out.push(")") },
+        .Switch { cond, cases } => {
+            out.push("(switch")
+            p.kid(mut out, cond)
+            for c in cases {
+                if c.cond is .Some(t) {
+                    out.push(" (case")
+                    p.kid(mut out, t)
+                } else {
+                    out.push(" (default")
+                }
+                p.list(mut out, c.body)
+                out.push(")")
+            }
+            out.push(")")
+        },
     }
 }
 
@@ -193,7 +208,7 @@ priv fn Program.write_func(p: Program, mut out: str, f: Func, label: str) {
 }
 
 /// Parses source and returns its S-expression form.
-pub fn parse_to_sexpr(src: str) -> str fails { SyntaxError } {
+priv fn parse_to_sexpr(src: str) -> str fails { SyntaxError } {
     let prog = parse(src)?
     let out = ""
     prog.write(mut out, prog.root)

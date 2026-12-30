@@ -83,11 +83,11 @@ test "parser errors with positions" {
     assert perr("1 = 2") == "SyntaxError: invalid assignment target at 1:5"
     assert perr("try {}") == "SyntaxError: missing catch or finally after try at 1:7"
     assert perr("return 1") == "SyntaxError: 'return' outside of function at 1:8"
-    assert perr("break") == "SyntaxError: 'break' outside of loop at 1:6"
+    assert perr("break") == "SyntaxError: 'break' outside of loop or switch at 1:6"
     assert perr("(a || b ?? c)") == "SyntaxError: cannot mix '??' with '||' or '&&' without parentheses at 1:13"
     assert perr("throw\n1") == "SyntaxError: line break not allowed after 'throw' at 2:1"
     assert perr("(a") == "SyntaxError: unexpected end of input, expected ')' at 1:3"
-    assert perr("switch (a) {}") == "SyntaxError: switch statements are not supported yet at 1:1"
+    assert perr("switch (a) {") == "SyntaxError: unexpected end of input in switch at 1:13"
 }
 
 test "parser labels" {
