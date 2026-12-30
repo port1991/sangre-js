@@ -1,0 +1,8 @@
+Package {
+    name: "sangre_js_cli"
+    version: "0.1.0"
+    entry: "sangre_js_cli.main"
+    deps: [
+        Dep { name: "sangre_js", source: .Path { path: ".." } }
+    ]
+}

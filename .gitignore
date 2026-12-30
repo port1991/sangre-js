@@ -2,3 +2,4 @@
 *.o
 /sangre-js
 /bin/
+/cli/sangre_js_cli

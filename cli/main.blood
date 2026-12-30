@@ -1,4 +1,4 @@
-namespace sangre_js
+namespace sangre_js_cli
 
 /// sangre-js: run a JavaScript file and print its console output.
 /// Usage: sangre-js <file.js>
@@ -6,8 +6,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "--api-check" {
         // Keeps the Engine API reachable for lint; Sangre calls it as a library.
-        let h = NoHost {}
-        let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: args[1].clone() })
+        let h = sangre_js.NoHost {}
+        let r = sangre_js.Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: args[1].clone() })
         let _ = r.run_microtasks(mut h)
         let d = h.document()
         let _ = r.dispatch_event(mut h, d, sangre_js.binding.Event { kind: "load" })
@@ -17,11 +17,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let _ = r.output()
         let _ = r.aborted()
         let _ = r.wrapper_nodes()
-        let f = FakeHost.new_page()
+        let f = sangre_js.FakeHost.new_page()
         let b = f.body_index()
         let e = f.add_element(b, "div", "x", "")
         f.destroy(e)
-        let _ = drive(mut r, mut f, 1)
+        let _ = sangre_js.drive(mut r, mut f, 1)
         return 0
     }
     if args.len() != 1 {
@@ -34,7 +34,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         return 2
     }
     let src = read ?? ""
-    let r = run_source(src)
+    let r = sangre_js.run_source(src)
     for line in r.output {
         std.sys.Stdio.write_out("${line}\n") ?? return 1
     }
