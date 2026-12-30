@@ -144,6 +144,8 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
                     .Method => out.push("method "),
                     .Get => out.push("get "),
                     .Set => out.push("set "),
+                    .Field => out.push("field "),
+                    .StaticBlock => out.push("static-block "),
                 }
                 if pr.computed {
                     out.push("(computed")
@@ -169,6 +171,19 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
         .Binary { op, left, right } => { out.push("("); out.push(op); p.kid(mut out, left); p.kid(mut out, right); out.push(")") },
         .Assign { op, target, value } => { out.push("("); out.push(op); p.kid(mut out, target); p.kid(mut out, value); out.push(")") },
         .Cond { cond, cons, alt } => { out.push("(?"); p.kid(mut out, cond); p.kid(mut out, cons); p.kid(mut out, alt); out.push(")") },
+        .PrivateMember { object, name } => {
+            out.push("(. ")
+            p.write(mut out, object)
+            out.push(" ")
+            out.push(name)
+            out.push(")")
+        },
+        .PrivateIn { name, right } => {
+            out.push("(in ")
+            out.push(name)
+            p.kid(mut out, right)
+            out.push(")")
+        },
         .Member { object, property, computed } => {
             out.push(if computed { "(index" } else { "(." })
             p.kid(mut out, object)
@@ -299,6 +314,8 @@ priv fn Program.write_class(p: Program, mut out: str, c: ClassDef, label: str) {
             .Init | .Method => out.push("method "),
             .Get => out.push("get "),
             .Set => out.push("set "),
+            .Field => out.push("field "),
+            .StaticBlock => out.push("static-block "),
         }
         if el.computed {
             out.push("(computed")

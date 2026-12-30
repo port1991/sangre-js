@@ -12,7 +12,7 @@ pub struct Declarator {
 }
 
 @derive(Copy, Eq, Show)
-pub enum PropKind { Init, Method, Get, Set }
+pub enum PropKind { Init, Method, Get, Set, Field, StaticBlock }
 
 pub struct Prop {
     /// Key text: identifier name, decoded string, or number source text.
@@ -47,6 +47,8 @@ pub struct ClassElem {
     pub key_expr: u32 = 0,
     pub computed: bool = false,
     pub is_static: bool = false,
+    pub is_private: bool = false,
+    pub has_init: bool = false,
     pub kind: PropKind = .Method,
     pub value: u32,
 }
@@ -134,6 +136,8 @@ pub enum Node {
     Assign { op: str, target: u32, value: u32 },
     Cond { cond: u32, cons: u32, alt: u32 },
     Member { object: u32, property: u32, computed: bool },
+    PrivateMember { object: u32, name: str },
+    PrivateIn { name: str, right: u32 },
     Call { callee: u32, args: Vec<u32> },
     New { callee: u32, args: Vec<u32> },
     Seq(Vec<u32>),

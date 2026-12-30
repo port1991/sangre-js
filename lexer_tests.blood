@@ -18,6 +18,7 @@ priv fn lex_show(src: str) -> str fails { SyntaxError } {
             .TemplateTail => { out.push("tail:"); out.push(t.cooked ?? "<bad>") },
             .Punct => out.push(t.text),
             .Regex => { out.push("re:/"); out.push(t.text); out.push("/"); out.push(t.value) },
+            .PrivateIdent => { out.push("priv:"); out.push(t.text) },
         }
     }
     out

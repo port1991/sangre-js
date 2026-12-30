@@ -17,6 +17,7 @@ pub enum Ref {
     /// Static identifier member access; keeps a plain string key.
     StaticProp { base: Value, key: str },
     SuperProp { base: Value, receiver: Value, key: PropKey },
+    PrivProp { base: Value, name: str, env: u32 },
 }
 
 
@@ -588,16 +589,23 @@ pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             it.create_binding(mut host, penv, "arguments", .Mutable, a)
         }
     }
-    it.bind_params(mut host, func.params, args, penv)?
+    let bp = try { it.bind_params(mut host, func.params, args, penv)? }
+    if bp is .Err(t) { it.src = saved; fail t }
     let benv = if separate { it.rt.new_env(.Some(penv), true) } else { fenv }
-    let result = if func.expression_body {
-        it.eval_expr(mut host, func.body, benv)?
-    } else if separate {
-        it.run_function_body_params(mut host, func.body, benv, penv)?
-    } else {
-        it.run_function_body(mut host, func.body, benv)?
+    let body_res = try {
+        if func.expression_body {
+            it.eval_expr(mut host, func.body, benv)?
+        } else if separate {
+            it.run_function_body_params(mut host, func.body, benv, penv)?
+        } else {
+            it.run_function_body(mut host, func.body, benv)?
+        }
     }
     it.src = saved
+    let result = match body_res {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
     if f.derived { return it.finish_derived_ctor(mut host, fenv, result)? }
     result
 }

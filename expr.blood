@@ -38,6 +38,14 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
                 it.eval_expr(mut host, alt, env)?
             }
         },
+        .PrivateMember { object, name } => {
+            let base = it.eval_expr(mut host, object, env)?
+            it.get_priv_prop(mut host, base, name, env)?
+        },
+        .PrivateIn { name, right } => {
+            let obj = it.eval_expr(mut host, right, env)?
+            .Bool(it.eval_private_in(mut host, name, obj, env)?)
+        },
         .Member { object, property, computed } => {
             if !computed && !(it.node_is_super(mut host, object)) {
                 let base = it.eval_expr(mut host, object, env)?
@@ -236,6 +244,10 @@ pub fn Interp.node_is_super<H: sangre_js.binding.Host>(it: Interp, mut host: H, 
 pub fn Interp.eval_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, env: u32) -> Ref fails { Thrown } {
     match it.node(mut host, id) {
         .Ident(name) => .Binding { name, env: it.resolve(mut host, env, name) },
+        .PrivateMember { object, name } => {
+            let base = it.eval_expr(mut host, object, env)?
+            .PrivProp { base, name, env }
+        },
         .Member { object, property, computed } => {
             if it.node(mut host, object) is .Super {
                 return it.eval_super_ref(mut host, property, computed, env)?
@@ -290,6 +302,7 @@ pub fn Interp.get_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
         .StaticProp { base, key } => it.get_property(mut host, base, key)?,
         .Prop { base, key } => it.get_prop_key(mut host, base, key)?,
         .SuperProp { base, receiver, key } => it.get_super_prop(mut host, base, receiver, key)?,
+        .PrivProp { base, name, env } => it.get_priv_prop(mut host, base, name, env)?,
     }
 }
 
@@ -319,5 +332,6 @@ pub fn Interp.put_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
         .StaticProp { base, key } => it.set_property(mut host, base, key, value)?,
         .Prop { base, key } => it.set_prop_key(mut host, base, key, value)?,
         .SuperProp { base, receiver, key } => it.set_super_prop(mut host, base, receiver, key, value)?,
+        .PrivProp { base, name, env } => it.set_priv_prop(mut host, base, name, value, env)?,
     }
 }

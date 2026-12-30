@@ -290,7 +290,7 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
 
 pub fn Interp.function_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
     let _ = fo
-    if id == N_FUNCTION { return .Undefined }
+    if id == N_FUNCTION { return it.create_dynamic_fn(mut host, args, 0)? }
     if !it.rt.is_callable(this_val) {
         fail it.type_error(mut host, "function method called on incompatible receiver")
     }

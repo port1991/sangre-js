@@ -39,10 +39,48 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
 
     let proto = it.rt.new_object(proto_parent)
 
+    // Allocate per-class-evaluation private brand ids.
+    let inst_brand_id = it.rt.next_priv_id
+    it.rt.next_priv_id = it.rt.next_priv_id + 1
+    let static_brand_id = it.rt.next_priv_id
+    it.rt.next_priv_id = it.rt.next_priv_id + 1
+    let has_inst_brand = false
+    let has_static_brand = false
+
+    // Register all private names declared in this class into class_scope.priv_names.
+    for el in c.body {
+        if !el.is_private { continue }
+        let existing_idx: Option<u64> = .None
+        let pi: u64 = 0
+        while pi < it.rt.envs[class_scope.to_u64()].priv_names.len() {
+            if it.rt.envs[class_scope.to_u64()].priv_names[pi].0 == el.key {
+                existing_idx = .Some(pi)
+                break
+            }
+            pi = pi + 1
+        }
+        if existing_idx is .None {
+            let pid = it.rt.next_priv_id
+            it.rt.next_priv_id = it.rt.next_priv_id + 1
+            let pkind = if el.kind == .Field {
+                PrivKind.Field
+            } else if el.kind == .Get || el.kind == .Set {
+                PrivKind.Accessor
+            } else {
+                PrivKind.Method
+            }
+            let bid = if el.is_static { static_brand_id } else { inst_brand_id }
+            it.rt.envs[class_scope.to_u64()].priv_names.push((
+                el.key.clone(),
+                PrivEntry { id: pid, kind: pkind, is_static: el.is_static, brand_id: bid },
+            ))
+        }
+    }
+
     // Find explicit constructor, if any.
     let ctor_node: Option<u32> = .None
     for el in c.body {
-        if !el.is_static && !el.computed && el.key == "constructor" {
+        if !el.is_static && !el.is_private && !el.computed && el.kind == .Method && el.key == "constructor" {
             ctor_node = .Some(el.value)
         }
     }
@@ -62,8 +100,90 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
     })
 
     // Evaluate class elements in source order (skipping explicit constructor).
+    // Collect instance fields and static fields/blocks (interleaved in source order).
+    let inst_fields: Vec<FieldInit> = []
+    // static_ops: (is_block, block_node, field_init)
+    let static_ops: Vec<(bool, u32, FieldInit)> = []
     for el in c.body {
-        if !el.is_static && !el.computed && el.key == "constructor" { continue }
+        if !el.is_static && !el.is_private && !el.computed && el.kind == .Method && el.key == "constructor" { continue }
+        if el.kind == .StaticBlock {
+            static_ops.push((true, el.value, FieldInit {}))
+            continue
+        }
+        if el.kind == .Field {
+            if el.is_private {
+                let pid = it.find_own_priv_id(class_scope, el.key)
+                let fi = FieldInit {
+                    key: .Str(el.key.clone()),
+                    is_private: true,
+                    priv_id: pid,
+                    has_init: el.has_init,
+                    init_node: el.value,
+                }
+                if el.is_static {
+                    static_ops.push((false, 0, fi))
+                } else {
+                    inst_fields.push(fi)
+                }
+            } else {
+                let key = if el.computed {
+                    let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
+                    it.to_key(mut host, kv)?
+                } else {
+                    PropKey.Str(el.key.clone())
+                }
+                if el.is_static && key == PropKey.Str("prototype") {
+                    fail it.type_error(mut host, "classes may not have a static property named 'prototype'")
+                }
+                let fi = FieldInit {
+                    key,
+                    is_private: false,
+                    priv_id: 0,
+                    has_init: el.has_init,
+                    init_node: el.value,
+                }
+                if el.is_static {
+                    static_ops.push((false, 0, fi))
+                } else {
+                    inst_fields.push(fi)
+                }
+            }
+            continue
+        }
+        if el.is_private {
+            let target = if el.is_static { ctor_o } else { proto }
+            if el.is_static { has_static_brand = true } else { has_inst_brand = true }
+            let fname = match el.kind {
+                .Get => {
+                    let s = "get "
+                    s.push(el.key)
+                    s
+                },
+                .Set => {
+                    let s = "set "
+                    s.push(el.key)
+                    s
+                },
+                _ => el.key.clone(),
+            }
+            let fv = it.make_function(mut host, el.value, class_scope, fname)
+            it.set_home_obj(mut host, fv, target)
+            let pi: u64 = 0
+            while pi < it.rt.envs[class_scope.to_u64()].priv_names.len() {
+                if it.rt.envs[class_scope.to_u64()].priv_names[pi].0 == el.key {
+                    if el.kind == .Get {
+                        it.rt.envs[class_scope.to_u64()].priv_names[pi].1.getter = fv
+                    } else if el.kind == .Set {
+                        it.rt.envs[class_scope.to_u64()].priv_names[pi].1.setter = fv
+                    } else {
+                        it.rt.envs[class_scope.to_u64()].priv_names[pi].1.value = fv
+                    }
+                    break
+                }
+                pi = pi + 1
+            }
+            continue
+        }
         let key = if el.computed {
             let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
             it.to_key(mut host, kv)?
@@ -127,6 +247,47 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
             c.name.clone(),
             Binding { value: .Obj(ctor_o), mutable: false, initialized: true },
         )
+    }
+
+    // Attach instance initializer data if needed.
+    if has_inst_brand || inst_fields.len() > 0 {
+        it.rt.class_inits.push(ClassInitData {
+            inst_brand_id,
+            has_inst_brand,
+            inst_fields: move inst_fields,
+            class_scope,
+            proto,
+            source: it.src,
+        })
+        it.rt.objects[ctor_o.to_u64()].class_init_id = it.rt.class_inits.len().to_u32()
+    }
+
+    // Stamp static private brand before evaluating static fields/blocks.
+    if has_static_brand {
+        it.rt.objects[ctor_o.to_u64()].priv_brands.push(static_brand_id)
+    }
+
+    // Execute static fields and static blocks in exact source order.
+    for op in static_ops {
+        if op.0 {
+            // Static initialization block.
+            let sb_env = it.rt.new_env(.Some(class_scope), true)
+            it.rt.envs[sb_env.to_u64()].strict = true
+            it.rt.envs[sb_env.to_u64()].this_val = .Some(.Obj(ctor_o))
+            it.rt.envs[sb_env.to_u64()].new_target = .Undefined
+            it.rt.envs[sb_env.to_u64()].home_obj = .Some(ctor_o)
+            it.rt.envs[sb_env.to_u64()].active_fn = .Some(ctor_o)
+            let stmts = match it.node(mut host, op.1) {
+                .Block(s) => s,
+                _ => [],
+            }
+            it.hoist(mut host, stmts, sb_env, sb_env)
+            for st in stmts {
+                let _ = it.eval_stmt(mut host, st, sb_env)?
+            }
+        } else {
+            it.define_class_field(mut host, ctor_o, ctor_o, ctor_o, class_scope, it.src, op.2)?
+        }
     }
 
     .Obj(ctor_o)
@@ -248,6 +409,9 @@ pub fn Interp.construct_with_target<H: sangre_js.binding.Host>(mut it: Interp, m
                             } else {
                                 let p = it.proto_from_ctor(mut host, new_target, it.rt.object_proto)?
                                 let obj = it.rt.new_object(.Some(p))
+                                if f.is_class_ctor && !f.derived {
+                                    it.init_instance_elements(mut host, .Obj(obj), o)?
+                                }
                                 let res = it.call_user_ex(mut host, o, f, .Obj(obj), args, new_target)?
                                 if res is .Obj(_) { res } else { Value.Obj(obj) }
                             }
@@ -280,7 +444,9 @@ pub fn Interp.run_implicit_ctor<H: sangre_js.binding.Host>(
 ) -> Value fails { Thrown } {
     if !f.derived { return this_val }
     if it.rt.objects[fo.to_u64()].proto is .Some(sc) {
-        return it.construct_with_target(mut host, .Obj(sc), args, new_target)?
+        let res = it.construct_with_target(mut host, .Obj(sc), args, new_target)?
+        it.init_instance_elements(mut host, res, fo)?
+        return res
     }
     fail it.type_error(mut host, "super constructor is not a constructor")
 }
@@ -362,6 +528,7 @@ pub fn Interp.eval_super_call<H: sangre_js.binding.Host>(mut it: Interp, mut hos
     }
     it.rt.envs[fenv.to_u64()].this_val = .Some(res)
     it.rt.envs[fenv.to_u64()].this_initialized = true
+    it.init_instance_elements(mut host, res, fo)?
     res
 }
 
@@ -434,4 +601,199 @@ pub fn Interp.set_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host
         return
     }
     fail it.type_error(mut host, "cannot create property on non-object")
+}
+
+// ------------------------------------------------------------ class fields & private elements
+
+priv fn Interp.find_own_priv_id(it: Interp, env: u32, name: str) -> u32 {
+    for p in it.rt.envs[env.to_u64()].priv_names {
+        if p.0 == name { return p.1.id }
+    }
+    0
+}
+
+priv fn Interp.resolve_priv_entry(it: Interp, env: u32, name: str) -> Option<PrivEntry> {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        for p in it.rt.envs[e.to_u64()].priv_names {
+            if p.0 == name { return .Some(p.1) }
+        }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    .None
+}
+
+priv fn has_u32(v: Vec<u32>, x: u32) -> bool {
+    for item in v {
+        if item == x { return true }
+    }
+    false
+}
+
+/// Evaluates one field initializer and defines it on `target`.
+priv fn Interp.define_class_field<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    target: u32,
+    ctor_o: u32,
+    home: u32,
+    class_scope: u32,
+    source: u32,
+    fi: FieldInit,
+) -> () fails { Thrown } {
+    let val = if fi.has_init {
+        let saved_src = it.src
+        it.src = source
+        let init_env = it.rt.new_env(.Some(class_scope), true)
+        it.rt.envs[init_env.to_u64()].strict = true
+        it.rt.envs[init_env.to_u64()].this_val = .Some(.Obj(target))
+        it.rt.envs[init_env.to_u64()].new_target = .Undefined
+        it.rt.envs[init_env.to_u64()].home_obj = .Some(home)
+        it.rt.envs[init_env.to_u64()].active_fn = .Some(ctor_o)
+        let fname = it.rt.prop_key_name(fi.key)
+        let r = try { it.eval_named(mut host, fi.init_node, init_env, fname)? }
+        it.src = saved_src
+        match r {
+            .Ok(v) => v,
+            .Err(t) => fail t,
+        }
+    } else {
+        Value.Undefined
+    }
+    if fi.is_private {
+        for slot in it.rt.objects[target.to_u64()].priv_slots {
+            if slot.0 == fi.priv_id {
+                fail it.type_error(mut host, "cannot initialize private field twice on the same object")
+            }
+        }
+        it.rt.objects[target.to_u64()].priv_slots.push((fi.priv_id, val))
+        return
+    }
+    // CreateDataPropertyOrThrow(target, key, val)
+    if it.rt.own_key(target, fi.key) is .Some(existing) {
+        if !existing.configurable {
+            fail it.type_error(mut host, "cannot redefine non-configurable property")
+        }
+    } else if !it.rt.objects[target.to_u64()].extensible {
+        fail it.type_error(mut host, "cannot define property on non-extensible object")
+    }
+    it.rt.define_key(target, fi.key, Property {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+    })
+}
+
+/// Initializes instance private brand and instance fields for `ctor_o` on `receiver`.
+pub fn Interp.init_instance_elements<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, receiver: Value, ctor_o: u32) -> () fails { Thrown } {
+    let cid = it.rt.objects[ctor_o.to_u64()].class_init_id
+    if cid == 0 { return }
+    let target = match receiver {
+        .Obj(o) => o,
+        _ => fail it.type_error(mut host, "cannot initialize class fields on non-object"),
+    }
+    let data = it.rt.class_inits[(cid - 1).to_u64()].clone()
+    if data.has_inst_brand {
+        if has_u32(it.rt.objects[target.to_u64()].priv_brands, data.inst_brand_id) {
+            fail it.type_error(mut host, "cannot initialize private methods twice on the same object")
+        }
+        it.rt.objects[target.to_u64()].priv_brands.push(data.inst_brand_id)
+    }
+    for fi in data.inst_fields {
+        it.define_class_field(mut host, target, ctor_o, data.proto, data.class_scope, data.source, fi)?
+    }
+}
+
+/// Reads a private field, method, or getter on `base`.
+pub fn Interp.get_priv_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, name: str, env: u32) -> Value fails { Thrown } {
+    let o = match base {
+        .Obj(o) => o,
+        _ => fail it.type_error(mut host, "cannot read private member from non-object"),
+    }
+    let entry = match it.resolve_priv_entry(env, name) {
+        .Some(e) => e,
+        .None => fail it.type_error(mut host, "cannot read undeclared private member"),
+    }
+    match entry.kind {
+        .Field => {
+            for slot in it.rt.objects[o.to_u64()].priv_slots {
+                if slot.0 == entry.id { return slot.1 }
+            }
+            fail it.type_error(mut host, "cannot read private member from an object whose class did not declare it")
+        },
+        .Method => {
+            if !has_u32(it.rt.objects[o.to_u64()].priv_brands, entry.brand_id) {
+                fail it.type_error(mut host, "cannot read private method from an object whose class did not declare it")
+            }
+            entry.value
+        },
+        .Accessor => {
+            if !has_u32(it.rt.objects[o.to_u64()].priv_brands, entry.brand_id) {
+                fail it.type_error(mut host, "cannot read private accessor from an object whose class did not declare it")
+            }
+            if entry.getter is .Undefined {
+                fail it.type_error(mut host, "private property was defined without a getter")
+            }
+            it.call_value(mut host, entry.getter, base, [])?
+        },
+    }
+}
+
+/// Writes a private field or setter on `base`.
+pub fn Interp.set_priv_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, name: str, value: Value, env: u32) -> () fails { Thrown } {
+    let o = match base {
+        .Obj(o) => o,
+        _ => fail it.type_error(mut host, "cannot write private member on non-object"),
+    }
+    let entry = match it.resolve_priv_entry(env, name) {
+        .Some(e) => e,
+        .None => fail it.type_error(mut host, "cannot write undeclared private member"),
+    }
+    match entry.kind {
+        .Field => {
+            let i: u64 = 0
+            while i < it.rt.objects[o.to_u64()].priv_slots.len() {
+                if it.rt.objects[o.to_u64()].priv_slots[i].0 == entry.id {
+                    it.rt.objects[o.to_u64()].priv_slots[i].1 = value
+                    return
+                }
+                i = i + 1
+            }
+            fail it.type_error(mut host, "cannot write private member to an object whose class did not declare it")
+        },
+        .Method => {
+            fail it.type_error(mut host, "private method is not writable")
+        },
+        .Accessor => {
+            if !has_u32(it.rt.objects[o.to_u64()].priv_brands, entry.brand_id) {
+                fail it.type_error(mut host, "cannot write private accessor on an object whose class did not declare it")
+            }
+            if entry.setter is .Undefined {
+                fail it.type_error(mut host, "private property was defined without a setter")
+            }
+            let _ = it.call_value(mut host, entry.setter, base, [value])?
+        },
+    }
+}
+
+/// Evaluates `#name in right` ergonomic brand check.
+pub fn Interp.eval_private_in<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, name: str, right: Value, env: u32) -> bool fails { Thrown } {
+    let o = match right {
+        .Obj(o) => o,
+        _ => fail it.type_error(mut host, "cannot use 'in' operator to search for private name in non-object"),
+    }
+    let entry = match it.resolve_priv_entry(env, name) {
+        .Some(e) => e,
+        .None => return false,
+    }
+    match entry.kind {
+        .Field => {
+            for slot in it.rt.objects[o.to_u64()].priv_slots {
+                if slot.0 == entry.id { return true }
+            }
+            false
+        },
+        .Method | .Accessor => has_u32(it.rt.objects[o.to_u64()].priv_brands, entry.brand_id),
+    }
 }

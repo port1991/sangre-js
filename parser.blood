@@ -32,6 +32,10 @@ pub struct Parser {
     in_gen_params: bool = false,
     /// True while parsing async parameter defaults (`await` forbidden).
     in_async_params: bool = false,
+    /// True inside a class field initializer (`arguments` forbidden, `new.target` allowed).
+    in_field_init: bool = false,
+    /// True inside a class static block (`arguments` and `await` forbidden, `new.target` allowed).
+    in_static_block: bool = false,
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -103,6 +107,7 @@ priv fn Parser.describe(p: Parser) -> str {
         .TemplateNoSub | .TemplateHead | .TemplateMiddle | .TemplateTail => out.push("template literal"),
         .Regex => out.push("regular expression literal"),
         .Punct => { out.push("'"); out.push(t.text); out.push("'") },
+        .PrivateIdent => { out.push("'"); out.push(t.text); out.push("'") },
     }
     out
 }
@@ -338,7 +343,7 @@ priv fn Parser.assignment_inner(mut p: Parser) -> u32 fails { SyntaxError } {
 priv fn Parser.is_assignable(p: Parser, id: u32) -> bool {
     let n = p.nodes[id.to_u64()].clone()
     match n {
-        .Ident(_) | .Member { .. } => true,
+        .Ident(_) | .Member { .. } | .PrivateMember { .. } => true,
         .Array(_) | .Object(_) => true,
         .PatArray(_) | .PatObject(_) => true,
         _ => false,
@@ -360,7 +365,14 @@ priv fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 priv fn Parser.binary(mut p: Parser, min_prec: u64) -> u32 fails { SyntaxError } {
-    let left = p.unary()?
+    let left = if min_prec <= 11 && p.kind() == .PrivateIdent && !p.no_in && p.is_kw_at(1, "in") {
+        let name = p.next().text
+        let _ = p.next()
+        let right = p.binary(12)?
+        p.add(.PrivateIn { name, right })
+    } else {
+        p.unary()?
+    }
     loop {
         let prec = p.binary_prec()
         if prec < min_prec { break }
@@ -417,6 +429,9 @@ priv fn Parser.unary_inner(mut p: Parser) -> u32 fails { SyntaxError } {
             let column = p.cur().column
             let _ = p.next()
             let arg = p.unary()?
+            if t == "delete" && p.nodes[arg.to_u64()].clone() is .PrivateMember { .. } {
+                fail SyntaxError { message: "private fields can not be deleted", line, column }
+            }
             let node = p.add(.Unary { op: t, arg })
             if p.is_punct("**") { fail SyntaxError { message: "unary operator before '**' needs parentheses", line, column } }
             return node
@@ -440,7 +455,7 @@ priv fn Parser.unary_inner(mut p: Parser) -> u32 fails { SyntaxError } {
 priv fn Parser.is_simple_target(p: Parser, id: u32) -> bool {
     let n = p.nodes[id.to_u64()].clone()
     match n {
-        .Ident(_) | .Member { .. } => true,
+        .Ident(_) | .Member { .. } | .PrivateMember { .. } => true,
         _ => false,
     }
 }
@@ -462,7 +477,7 @@ priv fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxError } {
         if p.eat_punct(".") {
             if !p.is_ident_named("target") { fail p.error("expected 'target' after 'new.'") }
             let _ = p.next()
-            if p.functions == 0 { fail p.error("'new.target' is only valid inside functions") }
+            if p.functions == 0 && !p.in_field_init && !p.in_static_block { fail p.error("'new.target' is only valid inside functions") }
             let n = p.add(.NewTarget)
             return p.suffixes(n, true)?
         }
@@ -483,7 +498,7 @@ priv fn Parser.member_only(mut p: Parser) -> u32 fails { SyntaxError } {
         if p.eat_punct(".") {
             if !p.is_ident_named("target") { fail p.error("expected 'target' after 'new.'") }
             let _ = p.next()
-            if p.functions == 0 { fail p.error("'new.target' is only valid inside functions") }
+            if p.functions == 0 && !p.in_field_init && !p.in_static_block { fail p.error("'new.target' is only valid inside functions") }
             let n = p.add(.NewTarget)
             return p.suffixes(n, false)?
         }
@@ -511,8 +526,15 @@ priv fn Parser.suffixes(mut p: Parser, base: u32, calls: bool) -> u32 fails { Sy
     loop {
         if p.eat_punct(".") {
             let t = p.cur()
+            if t.kind == .PrivateIdent {
+                if p.nodes[e.to_u64()].clone() is .Super {
+                    fail p.error("cannot access private member on 'super'")
+                }
+                let _ = p.next()
+                e = p.add(.PrivateMember { object: e, name: t.text })
+                continue
+            }
             if t.kind != .Ident && t.kind != .Keyword {
-                if t.kind == .Punct && t.text == "#" { fail p.error("private names are not supported yet") }
                 fail p.error_here("a property name")
             }
             let _ = p.next()
@@ -571,8 +593,11 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             if (p.in_generator || p.in_gen_params) && t.text == "yield" {
                 fail p.error("'yield' cannot be used as an identifier here")
             }
-            if (p.in_async || p.in_async_params) && t.text == "await" {
+            if (p.in_async || p.in_async_params || p.in_static_block) && t.text == "await" {
                 fail p.error("'await' cannot be used as an identifier here")
+            }
+            if (p.in_field_init || p.in_static_block) && t.text == "arguments" {
+                fail p.error("'arguments' is not allowed in class field initializers or static blocks")
             }
             let _ = p.next()
             return p.add(.Ident(t.text))
@@ -824,10 +849,14 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
     let saved_async = p.in_async
     let saved_gp = p.in_gen_params
     let saved_ap = p.in_async_params
+    let saved_fi = p.in_field_init
+    let saved_sb = p.in_static_block
     p.in_generator = false
     p.in_async = false
     p.in_gen_params = is_gen
     p.in_async_params = is_async
+    p.in_field_init = false
+    p.in_static_block = false
     let params = p.params()?
     p.in_gen_params = false
     p.in_async_params = false
@@ -836,6 +865,8 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
         p.in_async = saved_async
         p.in_gen_params = saved_gp
         p.in_async_params = saved_ap
+        p.in_field_init = saved_fi
+        p.in_static_block = saved_sb
         fail p.error_here("'{'")
     }
     p.functions = p.functions + 1
@@ -862,6 +893,8 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
     p.label_on_loop = saved_label_loops
     p.allow_super_prop = saved_sp
     p.allow_super_call = saved_sc
+    p.in_field_init = saved_fi
+    p.in_static_block = saved_sb
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
     let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
@@ -889,6 +922,10 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
     p.allow_super_call = super_call
     p.in_generator = false
     p.in_async = false
+    let saved_fi = p.in_field_init
+    let saved_sb = p.in_static_block
+    p.in_field_init = false
+    p.in_static_block = false
     p.in_gen_params = is_gen
     p.in_async_params = is_async
     let params = p.params()?
@@ -914,6 +951,8 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
     p.label_on_loop = saved_label_loops
     p.allow_super_prop = saved_sp
     p.allow_super_call = saved_sc
+    p.in_field_init = saved_fi
+    p.in_static_block = saved_sb
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
     let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
@@ -978,9 +1017,13 @@ priv fn Parser.arrow_function_with(mut p: Parser, is_async: bool) -> u32 fails {
     p.loops = 0
     let saved_labels = p.labels.clone()
     let saved_label_loops = p.label_on_loop.clone()
+    let saved_fi = p.in_field_init
+    let saved_sb = p.in_static_block
     p.labels = []
     p.label_on_loop = []
     p.in_async = is_async
+    if saved_sb { p.in_field_init = true }
+    p.in_static_block = false
     let expression_body = !p.is_punct("{")
     let body_start = p.pos
     let body = if expression_body { p.assignment()? } else { p.block()? }
@@ -991,6 +1034,8 @@ priv fn Parser.arrow_function_with(mut p: Parser, is_async: bool) -> u32 fails {
     p.loops = saved_loops
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
+    p.in_field_init = saved_fi
+    p.in_static_block = saved_sb
     p.functions = p.functions - 1
     let anames: Vec<str> = []
     for prm in params { p.pattern_names(prm.pattern, mut anames) }
@@ -1353,6 +1398,10 @@ priv fn Parser.try_statement(mut p: Parser) -> u32 fails { SyntaxError } {
 
 /// Parses a whole script.
 pub fn parse(src: str) -> Program fails { SyntaxError } {
+    parse_with_privs(src, [])?
+}
+
+pub fn parse_with_privs(src: str, outer_privs: Vec<str>) -> Program fails { SyntaxError } {
     let toks = tokenize(src)?
     let p = Parser { toks: move toks }
     let body: Vec<u32> = []
@@ -1361,6 +1410,7 @@ pub fn parse(src: str) -> Program fails { SyntaxError } {
     }
     let root = p.add(.Program(body))
     if p.has_cover(root) { fail p.error("invalid shorthand property initializer") }
+    p.validate_priv_names(root, outer_privs)?
     Program { nodes: move p.nodes, root }
 }
 
@@ -1402,11 +1452,12 @@ priv fn Parser.switch_statement(mut p: Parser) -> u32 fails { SyntaxError } {
 /// `get` or `set` followed by a property name starts an accessor.
 priv fn Parser.accessor_kind(p: Parser) -> Option<PropKind> {
     let t = p.toks[p.pos]
-    if t.kind != .Ident { return .None }
+    if t.kind != .Ident || t.escaped { return .None }
     if t.text != "get" && t.text != "set" { return .None }
     if p.pos + 1 >= p.toks.len() { return .None }
     let n = p.toks[p.pos + 1]
-    if n.kind == .Ident || n.kind == .Str || n.kind == .Number || n.kind == .Keyword || n.text == "[" { return .Some(if t.text == "get" { PropKind.Get } else { PropKind.Set }) }
+    if n.newline_before { return .None }
+    if n.kind == .Ident || n.kind == .PrivateIdent || n.kind == .Str || n.kind == .Number || n.kind == .Keyword || n.text == "[" { return .Some(if t.text == "get" { PropKind.Get } else { PropKind.Set }) }
     .None
 }
 // Parsing of binding patterns and conversion of assignment targets to patterns.
@@ -1416,7 +1467,7 @@ priv fn Parser.at_binding_name(p: Parser) -> bool {
     if p.kind() == .Ident {
         let t = p.text()
         if (p.in_generator || p.in_gen_params) && t == "yield" { return false }
-        if (p.in_async || p.in_async_params) && t == "await" { return false }
+        if (p.in_async || p.in_async_params || p.in_static_block) && t == "await" { return false }
         return true
     }
     if p.kind() == .Keyword {
@@ -1574,7 +1625,7 @@ priv fn Parser.is_literal_pattern(p: Parser, id: u32) -> bool {
 priv fn Parser.to_assign_pattern(mut p: Parser, id: u32) -> u32 fails { SyntaxError } {
     let n = p.nodes[id.to_u64()].clone()
     match n {
-        .Ident(_) | .Member { .. } => id,
+        .Ident(_) | .Member { .. } | .PrivateMember { .. } => id,
         .Array(items) => p.array_assign_pattern(items)?,
         .Object(props) => p.object_assign_pattern(props)?,
         _ => fail p.error("invalid destructuring assignment target"),
@@ -1621,7 +1672,7 @@ priv fn Parser.object_assign_pattern(mut p: Parser, props: Vec<Prop>) -> u32 fai
             if sn is .Spread(inner) {
                 let int = p.nodes[inner.to_u64()].clone()
                 match int {
-                    .Ident(_) | .Member { .. } => {},
+                    .Ident(_) | .Member { .. } | .PrivateMember { .. } => {},
                     _ => fail p.error("invalid rest target in object pattern"),
                 }
                 elems.push(ObjElem { key: "", target: inner, rest: true })
@@ -1837,6 +1888,9 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
     p.in_class = p.in_class + 1
     let body: Vec<ClassElem> = []
     let has_ctor = false
+    // Track declared private names and kind bitmask:
+    // 1=inst get, 2=inst set, 4=static get, 8=static set, 16=field/method
+    let priv_decls: Vec<(str, u8)> = []
     while !p.is_punct("}") {
         if p.is_eof() {
             p.in_class = p.in_class - 1
@@ -1844,15 +1898,54 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
         }
         if p.eat_punct(";") { continue }
         let is_static = false
-        if p.is_ident_named("static") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") {
+        if p.is_ident_named("static") && !p.cur().escaped && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") {
             let _ = p.next()
             is_static = true
+            // ClassStaticBlock: static { ... }
+            if p.is_punct("{") {
+                let saved_fn = p.functions
+                let saved_loops = p.loops
+                let saved_sw = p.switches
+                let saved_labels = p.labels.clone()
+                let saved_ll = p.label_on_loop.clone()
+                let saved_sp = p.allow_super_prop
+                let saved_sc = p.allow_super_call
+                let saved_gen = p.in_generator
+                let saved_async = p.in_async
+                let saved_fi = p.in_field_init
+                let saved_sb = p.in_static_block
+                p.functions = 0
+                p.loops = 0
+                p.switches = 0
+                p.labels = []
+                p.label_on_loop = []
+                p.allow_super_prop = true
+                p.allow_super_call = false
+                p.in_generator = false
+                p.in_async = false
+                p.in_field_init = false
+                p.in_static_block = true
+                let blk = p.block()?
+                p.functions = saved_fn
+                p.loops = saved_loops
+                p.switches = saved_sw
+                p.labels = saved_labels
+                p.label_on_loop = saved_ll
+                p.allow_super_prop = saved_sp
+                p.allow_super_call = saved_sc
+                p.in_generator = saved_gen
+                p.in_async = saved_async
+                p.in_field_init = saved_fi
+                p.in_static_block = saved_sb
+                body.push(ClassElem { is_static: true, kind: .StaticBlock, value: blk })
+                continue
+            }
         }
         let is_gen = false
         let is_async = false
         if p.eat_punct("*") {
             is_gen = true
-        } else if p.is_ident_named("async") && p.pos + 1 < p.toks.len() && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") && !p.toks[p.pos + 1].newline_before {
+        } else if p.is_ident_named("async") && !p.cur().escaped && p.pos + 1 < p.toks.len() && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") && !p.toks[p.pos + 1].newline_before {
             let _ = p.next()
             if p.is_punct("*") {
                 p.in_class = p.in_class - 1
@@ -1867,12 +1960,78 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
                 kind = ak
             }
         }
-        let (key, computed, key_expr) = p.property_key()?
-        if !p.is_punct("(") {
-            p.in_class = p.in_class - 1
-            fail p.error("class fields are not supported yet")
+        let is_private = false
+        let key = ""
+        let computed = false
+        let key_expr: u32 = 0
+        if p.kind() == .PrivateIdent {
+            is_private = true
+            key = p.next().text
+            if key == "#constructor" {
+                p.in_class = p.in_class - 1
+                fail p.error("classes may not have a private element named '#constructor'")
+            }
+        } else {
+            let (k, c, ke) = p.property_key()?
+            key = k
+            computed = c
+            key_expr = ke
         }
-        let is_ctor = !is_static && !computed && key == "constructor"
+        if !p.is_punct("(") {
+            // Class field!
+            if is_gen || is_async || kind != .Method {
+                p.in_class = p.in_class - 1
+                fail p.error_here("'('")
+            }
+            if !is_private && !computed && key == "constructor" {
+                p.in_class = p.in_class - 1
+                fail p.error("classes may not have a field named 'constructor'")
+            }
+            if is_static && !is_private && !computed && key == "prototype" {
+                p.in_class = p.in_class - 1
+                fail p.error("classes may not have a static property named 'prototype'")
+            }
+            if is_private {
+                if !p.record_priv_decl(mut priv_decls, key, 16) {
+                    p.in_class = p.in_class - 1
+                    fail p.error("duplicate private name")
+                }
+            }
+            let has_init = false
+            let init_node: u32 = 0
+            if p.eat_punct("=") {
+                has_init = true
+                let saved_sp = p.allow_super_prop
+                let saved_sc = p.allow_super_call
+                let saved_gen = p.in_generator
+                let saved_async = p.in_async
+                let saved_fi = p.in_field_init
+                let saved_sb = p.in_static_block
+                let saved_no_in = p.no_in
+                p.allow_super_prop = true
+                p.allow_super_call = false
+                p.in_generator = false
+                p.in_async = false
+                p.in_field_init = true
+                p.in_static_block = false
+                p.no_in = false
+                init_node = p.assignment()?
+                p.allow_super_prop = saved_sp
+                p.allow_super_call = saved_sc
+                p.in_generator = saved_gen
+                p.in_async = saved_async
+                p.in_field_init = saved_fi
+                p.in_static_block = saved_sb
+                p.no_in = saved_no_in
+            }
+            if !p.eat_punct(";") && !p.is_punct("}") && !p.cur().newline_before {
+                p.in_class = p.in_class - 1
+                fail p.error_here("';'")
+            }
+            body.push(ClassElem { key, key_expr, computed, is_static, is_private, has_init, kind: .Field, value: init_node })
+            continue
+        }
+        let is_ctor = !is_static && !is_private && !computed && key == "constructor"
         if is_ctor {
             if kind != .Method || is_gen || is_async {
                 p.in_class = p.in_class - 1
@@ -1884,17 +2043,191 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
             }
             has_ctor = true
         }
-        if is_static && !computed && key == "prototype" {
+        if is_static && !is_private && !computed && key == "prototype" {
             p.in_class = p.in_class - 1
             fail p.error("classes may not have a static property named 'prototype'")
         }
+        if is_private {
+            let bit: u8 = if kind == .Get {
+                if is_static { 4 } else { 1 }
+            } else if kind == .Set {
+                if is_static { 8 } else { 2 }
+            } else {
+                16
+            }
+            if !p.record_priv_decl(mut priv_decls, key, bit) {
+                p.in_class = p.in_class - 1
+                fail p.error("duplicate private name")
+            }
+        }
         let fn_node = p.method_function_ext(true, is_ctor && derived, is_gen, is_async)?
         if kind == .Get || kind == .Set { p.check_accessor_params(kind, fn_node)? }
-        body.push(ClassElem { key, key_expr, computed, is_static, kind, value: fn_node })
+        body.push(ClassElem { key, key_expr, computed, is_static, is_private, kind, value: fn_node })
     }
     p.in_class = p.in_class - 1
     p.expect_punct("}")?
     let def = ClassDef { name, super_class: move super_class, body: move body }
     if is_expr { return p.add(.ClassExpr(def)) }
     p.add(.ClassDecl(def))
+}
+
+priv fn Parser.record_priv_decl(p: Parser, mut decls: Vec<(str, u8)>, name: str, bit: u8) -> bool {
+    let i: u64 = 0
+    while i < decls.len() {
+        if decls[i].0 == name {
+            let cur = decls[i].1
+            if bit == 16 || cur == 16 { return false }
+            if (cur & bit) != 0 { return false }
+            // Must be matching staticness get+set pair: (1+2=3) or (4+8=12).
+            let combined = cur | bit
+            if combined != 3 && combined != 12 { return false }
+            decls[i].1 = combined
+            return true
+        }
+        i = i + 1
+    }
+    decls.push((name.clone(), bit))
+    true
+}
+
+priv fn has_priv_name(list: Vec<str>, name: str) -> bool {
+    for n in list {
+        if n == name { return true }
+    }
+    false
+}
+
+priv fn Parser.validate_priv_names(p: Parser, id: u32, active: Vec<str>) -> () fails { SyntaxError } {
+    match p.nodes[id.to_u64()].clone() {
+        .PrivateMember { object, name } => {
+            if !has_priv_name(active, name) { fail p.error("undeclared private name") }
+            p.validate_priv_names(object, active)?
+        },
+        .PrivateIn { name, right } => {
+            if !has_priv_name(active, name) { fail p.error("undeclared private name") }
+            p.validate_priv_names(right, active)?
+        },
+        .ClassDecl(c) | .ClassExpr(c) => {
+            if c.super_class is .Some(sc) {
+                p.validate_priv_names(sc, active)?
+            }
+            let inner = active.clone()
+            for el in c.body {
+                if el.is_private && !has_priv_name(inner, el.key) {
+                    inner.push(el.key.clone())
+                }
+            }
+            for el in c.body {
+                if el.computed { p.validate_priv_names(el.key_expr, inner)? }
+                if el.kind == .Field {
+                    if el.has_init { p.validate_priv_names(el.value, inner)? }
+                } else {
+                    p.validate_priv_names(el.value, inner)?
+                }
+            }
+        },
+        .Program(s) | .Block(s) | .Seq(s) => {
+            for x in s { p.validate_priv_names(x, active)? }
+        },
+        .ExprStmt(e) | .Throw(e) | .Spread(e) | .Await(e) => p.validate_priv_names(e, active)?,
+        .Return(opt) => { if opt is .Some(e) { p.validate_priv_names(e, active)? } },
+        .Yield { arg, .. } => { if arg is .Some(e) { p.validate_priv_names(e, active)? } },
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                p.validate_priv_names(d.target, active)?
+                if d.init is .Some(i) { p.validate_priv_names(i, active)? }
+            }
+        },
+        .Function(f) | .FunctionExpr(f) => {
+            for prm in f.params {
+                p.validate_priv_names(prm.pattern, active)?
+                if prm.default is .Some(d) { p.validate_priv_names(d, active)? }
+            }
+            p.validate_priv_names(f.body, active)?
+        },
+        .If { cond, cons, alt } => {
+            p.validate_priv_names(cond, active)?
+            p.validate_priv_names(cons, active)?
+            if alt is .Some(a) { p.validate_priv_names(a, active)? }
+        },
+        .While { cond, body } | .DoWhile { body, cond } => {
+            p.validate_priv_names(cond, active)?
+            p.validate_priv_names(body, active)?
+        },
+        .For { init, cond, update, body } => {
+            if init is .Some(i) { p.validate_priv_names(i, active)? }
+            if cond is .Some(c) { p.validate_priv_names(c, active)? }
+            if update is .Some(u) { p.validate_priv_names(u, active)? }
+            p.validate_priv_names(body, active)?
+        },
+        .ForIn { left, right, body, .. } => {
+            p.validate_priv_names(left, active)?
+            p.validate_priv_names(right, active)?
+            p.validate_priv_names(body, active)?
+        },
+        .Switch { cond, cases } => {
+            p.validate_priv_names(cond, active)?
+            for cs in cases {
+                if cs.cond is .Some(c) { p.validate_priv_names(c, active)? }
+                for st in cs.body { p.validate_priv_names(st, active)? }
+            }
+        },
+        .Try { block, catch_param, catch_body, finally_body } => {
+            p.validate_priv_names(block, active)?
+            if catch_param is .Some(cp) { p.validate_priv_names(cp, active)? }
+            if catch_body is .Some(cb) { p.validate_priv_names(cb, active)? }
+            if finally_body is .Some(fb) { p.validate_priv_names(fb, active)? }
+        },
+        .Labeled { body, .. } => p.validate_priv_names(body, active)?,
+        .Unary { arg, .. } | .Update { arg, .. } => p.validate_priv_names(arg, active)?,
+        .Binary { left, right, .. } => {
+            p.validate_priv_names(left, active)?
+            p.validate_priv_names(right, active)?
+        },
+        .Assign { target, value, .. } => {
+            p.validate_priv_names(target, active)?
+            p.validate_priv_names(value, active)?
+        },
+        .Cond { cond, cons, alt } => {
+            p.validate_priv_names(cond, active)?
+            p.validate_priv_names(cons, active)?
+            p.validate_priv_names(alt, active)?
+        },
+        .Call { callee, args } | .New { callee, args } => {
+            p.validate_priv_names(callee, active)?
+            for a in args { p.validate_priv_names(a, active)? }
+        },
+        .Member { object, property, computed } => {
+            p.validate_priv_names(object, active)?
+            if computed { p.validate_priv_names(property, active)? }
+        },
+        .Array(items) => {
+            for it in items { if it is .Some(e) { p.validate_priv_names(e, active)? } }
+        },
+        .Object(props) => {
+            for pr in props {
+                if pr.computed { p.validate_priv_names(pr.key_expr, active)? }
+                p.validate_priv_names(pr.value, active)?
+            }
+        },
+        .Template { exprs, .. } => {
+            for e in exprs { p.validate_priv_names(e, active)? }
+        },
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) {
+                    p.validate_priv_names(el.target, active)?
+                    if el.default is .Some(d) { p.validate_priv_names(d, active)? }
+                }
+            }
+        },
+        .PatObject(elems) => {
+            for e in elems {
+                if e.computed { p.validate_priv_names(e.key_expr, active)? }
+                p.validate_priv_names(e.target, active)?
+                if e.default is .Some(d) { p.validate_priv_names(d, active)? }
+            }
+        },
+        _ => {},
+    }
 }

@@ -1,0 +1,2 @@
+static:Base,sub-pre,base-pub,base-ctor,sub-field:true,sub-post
+1 99 22 30 fn 100 true false

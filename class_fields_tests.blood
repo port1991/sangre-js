@@ -1,0 +1,118 @@
+namespace sangre_js
+
+test "class fields public, computed, static, and static blocks" {
+    let src = "
+        let order = [];
+        let k = () => { order.push('key'); return 'dyn'; };
+        class A {
+            x = (order.push('x'), 10);
+            [k()] = (order.push('dyn'), 20);
+            static s = (order.push('s'), 30);
+            static { order.push('sb:' + this.s); this.s2 = this.s + 1; }
+            constructor() { order.push('ctor:' + this.x); }
+        }
+        let a = new A();
+        let b = new A();
+        console.log(order.join(',') + '|' + a.dyn + ',' + b.dyn + ',' + A.s2);
+    "
+    assert run_out(src) == "key,s,sb:30,x,dyn,ctor:10,x,dyn,ctor:10|20,20,31
+"
+}
+
+test "class fields private fields, methods, accessors, and brand check" {
+    let src = "
+        class Box {
+            #v = 1;
+            static #count = 0;
+            static { this.#count = 10; }
+            constructor(n) { this.#v = n; Box.#count++; }
+            #double() { return this.#v * 2; }
+            get #val() { return this.#v; }
+            set #val(x) { this.#v = x; }
+            static #getCount() { return this.#count; }
+            read() { return this.#double() + ':' + this.#val; }
+            write(x) { this.#val = x; }
+            static has(o) { return (#v in o) && (#double in o) && (#val in o); }
+            static total() { return this.#getCount(); }
+        }
+        let b = new Box(5);
+        b.write(7);
+        console.log([
+            b.read(),
+            Box.has(b),
+            Box.has({}),
+            Box.total(),
+            Object.keys(b).length,
+            Object.getOwnPropertyNames(b).length,
+            Object.getOwnPropertySymbols(b).length,
+        ].join('|'));
+    "
+    assert run_out(src) == "14:7|true|false|11|0|0|0
+"
+}
+
+test "class fields derived initializer order, scope, and NamedEvaluation" {
+    let src = "
+        let log = [];
+        class Base {
+            b = (log.push('base-field'), 1);
+            m() { return 41; }
+            constructor() { log.push('base-ctor:' + this.b); }
+        }
+        class Sub extends Base {
+            s = (log.push('sub-field:' + typeof new.target), super.m() + this.b);
+            fn = function() {};
+            cls = class {};
+            constructor() {
+                log.push('sub-before');
+                super();
+                log.push('sub-after:' + this.s);
+            }
+        }
+        let x = new Sub();
+        console.log(log.join(',') + '|' + x.fn.name + ',' + x.cls.name);
+    "
+    assert run_out(src) == "sub-before,base-field,base-ctor:1,sub-field:undefined,sub-after:42|fn,cls
+"
+}
+
+test "class fields lexical private scoping across evaluations" {
+    let src = "
+        function make() {
+            return class {
+                #x = 42;
+                static read(o) { return o.#x; }
+                static has(o) { return #x in o; }
+            };
+        }
+        let C1 = make();
+        let C2 = make();
+        let a = new C1();
+        let b = new C2();
+        let err = false;
+        try { C1.read(b); } catch (e) { err = e instanceof TypeError; }
+        console.log([C1.read(a), C2.read(b), C1.has(a), C1.has(b), err].join(','));
+    "
+    assert run_out(src) == "42,42,true,false,true
+"
+}
+
+test "class fields early errors" {
+    let bad = [
+        "class C { #x; #x; }",
+        "class C { #constructor; }",
+        "class C { constructor = 1; }",
+        "class C { static constructor = 1; }",
+        "class C { x = arguments; }",
+        "class C { static { arguments; } }",
+        "class C { static { return 1; } }",
+        "class C { #x = 1; m() { delete this.#x; } }",
+        "class C { m() { return this.#missing; } }",
+        "class C extends Base { #x = 1; m() { return super.#x; } }",
+        "class C { get #x() {} static set #x(v) {} }",
+    ]
+    for src in bad {
+        let r = try { parse(src)? }
+        assert r is .Err(_)
+    }
+}

@@ -35,6 +35,7 @@ pub enum TokenKind {
     TemplateTail,
     Punct,
     Regex,
+    PrivateIdent,
 }
 
 /// One lexical token.
@@ -123,12 +124,14 @@ priv fn hex_value(c: u32) -> u64 {
 priv fn is_ident_start(c: u32) -> bool {
     if c == '_' || c == '$' { return true }
     if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    if c == 0x1885 || c == 0x1886 || c == 0x2118 || c == 0x212e || c == 0x309b || c == 0x309c { return true }
     std.text.is_alphabetic(as_char(c))
 }
 
 priv fn is_ident_part(c: u32) -> bool {
     if is_ident_start(c) || is_digit(c) || c == 0x200c || c == 0x200d { return true }
     if c < 128 { return false }
+    if c == 0x00b7 || c == 0x0387 || (c >= 0x1369 && c <= 0x1371) || c == 0x19da || c == 0x30fb || c == 0xff65 { return true }
     std.text.is_alphanumeric(as_char(c))
 }
 
@@ -751,6 +754,16 @@ priv fn Lexer.scan_token_body(mut l: Lexer) -> Token fails { SyntaxError } {
     let c = l.peek()
     if c == '\\' || is_ident_start(c) {
         return l.scan_identifier()?
+    }
+    if c == '#' {
+        let _ = l.advance()
+        if l.at_end() || !(is_ident_start(l.peek()) || l.peek() == '\\') {
+            fail l.error("invalid private identifier")
+        }
+        let id = l.scan_identifier()?
+        let name = "#"
+        name.push(id.text)
+        return Token { kind: .PrivateIdent, text: move name, escaped: id.escaped }
     }
     if is_digit(c) || (c == '.' && is_digit(l.byte_at(1))) {
         return l.scan_number()?

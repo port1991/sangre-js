@@ -74,6 +74,10 @@ pub struct Rt {
     pub regexp_ctor: u32 = 0,
     pub regexp_iter_proto: u32 = 0,
     pub regexp_iters: Vec<ReIterState> = [],
+    /// Next unique id for private fields and class brands.
+    pub next_priv_id: u32 = 1,
+    /// Per-class instance field/brand initializers (1-based index stored on constructor Obj).
+    pub class_inits: Vec<ClassInitData> = [],
     pub dom: Dom = Dom {},
 }
 

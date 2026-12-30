@@ -285,6 +285,7 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 return .Bool(true)
             },
             .SuperProp { .. } => fail it.throw_error(mut host, 4, "cannot delete super property"),
+            .PrivProp { .. } => fail it.throw_error(mut host, 3, "private fields can not be deleted"),
             .Binding { name, env: e } => {
                 if e is .Some(_) { return .Bool(false) }
                 return .Bool(it.rt.delete_own(it.rt.global, name))
@@ -361,7 +362,7 @@ pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         return it.eval_super_call(mut host, args, env)?
     }
     // method call: this is the receiver
-    if it.node(mut host, callee) is .Member { object, .. } {
+    if it.node(mut host, callee) is .Member { .. } | .PrivateMember { .. } {
         let rf = it.eval_ref(mut host, callee, env)?
         let f = it.get_ref(mut host, rf)?
         // Use the receiver from the reference; evaluating `object` again
@@ -369,7 +370,8 @@ pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         let base = match rf {
             .Prop { base: b, .. } | .StaticProp { base: b, .. } => b,
             .SuperProp { receiver, .. } => receiver,
-            .Binding { .. } => it.eval_expr(mut host, object, env)?,
+            .PrivProp { base, .. } => base,
+            .Binding { .. } => Value.Undefined,
         }
         let a = it.eval_args(mut host, args, env)?
         return it.call_value(mut host, f, base, a)?

@@ -24,7 +24,7 @@ pub fn Interp.bind_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         .PatObject(elems) => it.bind_object_pattern(mut host, elems, value, env, kind)?,
         .PatIdent(name) => it.bind_name(mut host, name, value, env, kind)?,
         .Ident(name) => it.bind_name(mut host, name, value, env, kind)?,
-        .Member { .. } => {
+        .Member { .. } | .PrivateMember { .. } => {
             let rf = it.eval_ref(mut host, target, env)?
             it.put_ref(mut host, rf, value)?
         },
@@ -86,7 +86,7 @@ priv fn Interp.bind_array_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut
             if e is .Some(el) {
                 if el.rest {
                     // Evaluate member target before draining iterator per spec.
-                    let mref: Option<Ref> = if it.node(mut host, el.target) is .Member { .. } { .Some(it.eval_ref(mut host, el.target, env)?) } else { .None }
+                    let mref: Option<Ref> = if it.node(mut host, el.target) is .Member { .. } || it.node(mut host, el.target) is .PrivateMember { .. } { .Some(it.eval_ref(mut host, el.target, env)?) } else { .None }
                     let rest = it.new_array(mut host)
                     let n: u64 = 0
                     while !rec.done {
@@ -109,7 +109,7 @@ priv fn Interp.bind_array_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut
                     continue
                 }
                 // Member targets are evaluated before IteratorStep per spec.
-                let mref: Option<Ref> = if it.node(mut host, el.target) is .Member { .. } { .Some(it.eval_ref(mut host, el.target, env)?) } else { .None }
+                let mref: Option<Ref> = if it.node(mut host, el.target) is .Member { .. } || it.node(mut host, el.target) is .PrivateMember { .. } { .Some(it.eval_ref(mut host, el.target, env)?) } else { .None }
                 let v = if !rec.done { (it.iterator_step(mut host, mut rec)?) ?? Value.Undefined } else { Value.Undefined }
                 if mref is .Some(rf) {
                     let w = it.default_value(mut host, v, el.default, el.target, env)?
@@ -168,7 +168,7 @@ priv fn Interp.bind_object_pattern<H: sangre_js.binding.Host>(mut it: Interp, mu
         }
         used.push(key.clone())
         let v = it.get_prop_key(mut host, value, key)?
-        if e.default is .Some(d) && v is .Undefined && it.node(mut host, e.target) is .Member { .. } {
+        if e.default is .Some(d) && v is .Undefined && (it.node(mut host, e.target) is .Member { .. } || it.node(mut host, e.target) is .PrivateMember { .. }) {
             let rf = it.eval_ref(mut host, e.target, env)?
             let dv = it.eval_expr(mut host, d, env)?
             it.put_ref(mut host, rf, dv)?

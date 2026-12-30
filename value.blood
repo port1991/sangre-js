@@ -94,6 +94,12 @@ pub struct Obj {
     pub promise_handled: bool = false,
     /// Generator/async execution state id in Rt.gens.
     pub gen_id: Option<u32> = .None,
+    /// Private field values keyed by unique per-class-eval private id.
+    pub priv_slots: Vec<(u32, Value)> = [],
+    /// Class private brand ids stamped on this object (for private methods/accessors).
+    pub priv_brands: Vec<u32> = [],
+    /// 1-based index into Rt.class_inits for class constructors with instance fields/brands.
+    pub class_init_id: u32 = 0,
     /// Event state.
     pub ev: Option<EventState> = .None,
     /// Built-in iterator state: 0 none, 1 array values, 2 array keys, 3 array entries, 4 string.
@@ -167,6 +173,39 @@ pub struct Env {
     pub active_fn: Option<u32> = .None,
     /// True inside strict code (e.g. class bodies).
     pub strict: bool = false,
+    /// Lexically scoped private names declared in this class environment.
+    pub priv_names: Vec<(str, PrivEntry)> = [],
+}
+
+@derive(Copy, Eq)
+pub enum PrivKind { Field, Method, Accessor }
+
+@derive(Copy)
+pub struct PrivEntry {
+    pub id: u32 = 0,
+    pub kind: PrivKind = .Field,
+    pub is_static: bool = false,
+    pub brand_id: u32 = 0,
+    pub value: Value = .Undefined,
+    pub getter: Value = .Undefined,
+    pub setter: Value = .Undefined,
+}
+
+pub struct FieldInit {
+    pub key: PropKey = .Str(""),
+    pub is_private: bool = false,
+    pub priv_id: u32 = 0,
+    pub has_init: bool = false,
+    pub init_node: u32 = 0,
+}
+
+pub struct ClassInitData {
+    pub inst_brand_id: u32 = 0,
+    pub has_inst_brand: bool = false,
+    pub inst_fields: Vec<FieldInit> = [],
+    pub class_scope: u32 = 0,
+    pub proto: u32 = 0,
+    pub source: u32 = 0,
 }
 
 /// A JavaScript exception: any thrown value.
