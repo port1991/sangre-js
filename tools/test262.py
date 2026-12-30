@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 import os, re, subprocess, sys, json
 import pathlib
-ROOT = sys.argv[1] if len(sys.argv) > 1 else str(pathlib.Path(__file__).resolve().parent.parent / "test262")          # test262 checkout or vendored dir
-BIN = sys.argv[2] if len(sys.argv) > 2 else str(pathlib.Path(__file__).resolve().parent.parent / "sangre_js")
-DIRS = sys.argv[3].split(',') if len(sys.argv) > 3 else ['test']
-ALLOWED_FEATURES = set()
+ROOT = str(pathlib.Path(__file__).resolve().parent.parent / "test262")          # test262 checkout or vendored dir
+BIN = str(pathlib.Path(__file__).resolve().parent.parent / "sangre_js")
+DIRS = ['test']
+ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters'}
 ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js'}
 SKIP_FLAGS = {'module', 'async', 'onlyStrict', 'raw'}
 
@@ -21,15 +21,34 @@ def listval(md, key):
         return [x.strip()[2:].strip() for x in m.group(1).splitlines() if x.strip()]
     return []
 
+# Optional: --manifest=FILE runs only the files listed in FILE (paths relative to ROOT),
+# for example test262/manifest-core.txt for the original subset.
+MANIFEST = None
+args = []
+for a in sys.argv[1:]:
+    if a.startswith('--manifest='):
+        MANIFEST = a[len('--manifest='):]
+    else:
+        args.append(a)
+ROOT = args[0] if len(args) > 0 and args[0] != '-v' else ROOT
+BIN = args[1] if len(args) > 1 else BIN
+DIRS = args[2].split(',') if len(args) > 2 and args[2] != '-v' else DIRS
+
 harness = {h: open(os.path.join(ROOT, 'harness', h)).read() for h in ALLOWED_INCLUDES}
 sta = open(os.path.join(ROOT, 'harness', 'sta.js')).read()
 
 files = []
-for d in DIRS:
-    for dp, dn, fn in os.walk(os.path.join(ROOT, d)):
-        for f in fn:
-            if f.endswith('.js') and not f.endswith('_FIXTURE.js'):
-                files.append(os.path.join(dp, f))
+if MANIFEST:
+    for line in open(MANIFEST):
+        line = line.strip()
+        if line:
+            files.append(os.path.join(ROOT, line))
+else:
+    for d in DIRS:
+        for dp, dn, fn in os.walk(os.path.join(ROOT, d)):
+            for f in fn:
+                if f.endswith('.js') and not f.endswith('_FIXTURE.js'):
+                    files.append(os.path.join(dp, f))
 files.sort()
 passed = failed = skipped = 0
 fails = []
