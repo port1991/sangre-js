@@ -125,7 +125,7 @@ only replaces the evaluator.
 The authoritative interface is
 [docs/dom-binding-interface.md](https://github.com/port1991/sangre/blob/main/docs/dom-binding-interface.md)
 in the sangre repo. This section only summarizes it. If the two differ, that
-document wins. The DOM layer is not implemented in this slice.
+document wins. The engine side of the DOM layer is implemented: the shared types and `Host` in `sangre_js.binding`, the `Realm` Engine API, and the JS-visible bindings, tested with a fake in-memory `Host`.
 
 Summary:
 
@@ -166,3 +166,31 @@ Additions from our side, now agreed and included in [docs/dom-binding-interface.
   engine from the attribute text read through `Host.attr`.
 - `Collected.released` reported per node, so Sangre knows exactly which
   detached nodes lost their last wrapper.
+
+### Engine-side implementation notes
+
+- Blood 0.0.26 rejects generic methods inside a trait (`not_built_yet: trait_call`),
+  so there is no `trait Engine`. The Engine API is a set of methods on
+  `struct Realm` with the same names and signatures as the doc, each generic
+  over `H: Host` where the doc is, for example
+  `Realm.eval<H: Host>(mut r: Realm, mut host: H, source: str, origin: str)`.
+  Sangre calls them as `realm.eval(mut host, source, origin)`.
+- The host is passed per call and never stored in the realm. Internally every
+  interpreter method that can reach a DOM operation takes `mut host: H`.
+- `collect` is a stub that frees nothing and returns an empty `released` list.
+  There is no garbage collector yet. `heap_stats` reports object and wrapper
+  counts; `used_bytes` is 0.
+- `HostError` values become `Error` objects whose `name` is the matching
+  DOMException name: `Stale` gives `InvalidStateError`, `NotFound` gives
+  `NotFoundError`, `Hierarchy` gives `HierarchyRequestError`,
+  `InvalidSelector` gives `SyntaxError`, `InvalidName` gives
+  `InvalidCharacterError`, `Refused` gives `NotAllowedError`, and `Limit`
+  gives `QuotaExceededError`. There is no `DOMException` constructor yet.
+- `console.log` writes to the realm output buffer and, in a DOM realm, also
+  calls `Host.console` with level `Log`.
+- Step-limit stops are reported as `Completion.Aborted`. Memory limits are not
+  enforced until the collector exists.
+- `queue_task` fails with `HostError.Limit` when the queue is full.
+- The promise implementation is minimal: `then`, `catch`, `finally`,
+  `Promise.resolve`, `Promise.reject`, and the executor form. Jobs run when
+  `run_microtasks` or `run_task` drains the microtask queue.

@@ -17,19 +17,31 @@ Stage 1 in progress. What exists and is tested today:
 
 Test results with Blood 0.0.26:
 
-- `blood test`: 29 passed, 0 failed. This includes the parse corpus (29 of 29) and the execution corpus.
+- `blood test`: 47 passed, 0 failed. This includes the parse corpus (29 of 29), the execution corpus (33 of 33), 17 DOM tests and the DOM corpus (6 of 6).
 - `corpus/run/`: 33 of 33 scripts match their expected output. Expected output was generated with Node.js.
 - test262 subset in `test262/`: 8186 of 9097 passed (911 failed), run with `python3 tools/test262.py`. See [test262/README.md](test262/README.md) for how the subset was chosen and for attribution.
 
+- **DOM binding layer (engine side)**: the shared types and the `Host` trait in `sangre_js.binding`, and the `Realm` Engine API (`create_realm`, `eval`, `run_microtasks`, `queue_task`, `run_task`, `dispatch_event`, `nodes_destroyed`, `release_callback`, `set_limits`, `heap_stats`, `collect` as a stub). JS-visible bindings: `window`, `document` (getElementById, querySelector, querySelectorAll, createElement, createTextNode, body, documentElement, head), node and element wrappers with one wrapper per node (tree navigation and mutation, textContent, innerHTML, attributes, id, className, classList, style properties, value, checked, tagName, matches, closest, offsetWidth and getBoundingClientRect), events (addEventListener and removeEventListener with capture, once and passive, bubbling, stopPropagation, preventDefault, script dispatchEvent, inline `on*` handlers), timers, requestAnimationFrame, queueMicrotask, fetch with a minimal `Response`, and a minimal `Promise`. Stale nodes throw `InvalidStateError`.
+- DOM tests use a fake in-memory `Host` (`fake_host.blood`, `fake_host_impl.blood`).
+
+Not done in the DOM layer:
+
+- No garbage collector, so `collect` does nothing.
+- No `DOMException` constructor; host errors are `Error` objects with DOMException names.
+- Promises have no `Promise.all`, `race` or `allSettled`, and there is no `async`/`await`.
+- Events have no `EventTarget` constructor, custom event details, or shadow DOM retargeting. `window` listeners attach to the document node.
+- `fetch` ignores headers and credentials options, and `Response` has no headers object.
+- The fake host's selectors support tags, `*`, `#id`, `.class`, attributes, descendant and child combinators, and comma lists only.
+- Sangre has not implemented `Host` yet, so nothing has been hooked up to the browser.
+
 Not done yet:
 
-- Default parameters, destructuring, rest parameters, computed property names, regular expressions, tagged templates, classes, optional chaining, modules, generators, promises and `async`.
+- Default parameters, destructuring, rest parameters, computed property names, regular expressions, tagged templates, classes, optional chaining, modules, generators and `async`. A minimal `Promise` exists in DOM realms only.
 - `eval`, `Date`, `RegExp`, `Symbol`, `Map`, `Set`, `Proxy`, `Array.from`, and some methods such as `String.prototype.match` and locale methods.
 - Some early errors are not enforced, for example function declarations in some statement positions, and some sloppy-mode failed assignments are silent.
 - No garbage collector yet; objects live until the realm is dropped.
 - Lone surrogate escapes are stored as U+FFFD, because strings are kept as UTF-8.
 - `Error.stack` is not provided. `console.log` prints array holes as `<empty>`.
-- No DOM bindings yet.
 
 ## Build and test
 
@@ -64,6 +76,9 @@ Each parse corpus file starts with `# ok <expected S-expression>` or `# error <t
 - `corpus/run/`: execution tests, each with a `.expected` file
 - `corpus/parse/`: hand-written parse tests
 - `test262/`: vendored test262 subset (BSD license)
+- `corpus/dom/`: DOM corpus scripts with `.expected` files
+- `binding.blood`, `realm.blood`, `dom*.blood`: DOM binding types, Engine API and bindings
+- `fake_host.blood`, `fake_host_impl.blood`: fake in-memory Host for tests
 - `tools/test262.py`: test262 subset runner
 - `docs/DESIGN.md`: design notes
 - `.github/workflows/ci.yml`: CI workflow (check, lint, test, parse corpus)

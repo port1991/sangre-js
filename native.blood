@@ -52,7 +52,8 @@ pub fn Interp.console_log<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
         if i > 0 { line.push(" ") }
         line.push(it.inspect(mut host, args[i], [])?)
     }
-    it.rt.output.push(line)
+    it.rt.output.push(line.clone())
+    if it.rt.dom.enabled { host.console(sangre_js.binding.Level.Log, line) }
     .Undefined
 }
 

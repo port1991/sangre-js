@@ -61,7 +61,7 @@ pub fn Realm.eval<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, source: 
     match res {
         .Ok(v) => sangre_js.binding.Completion.Value { v: r.it.out_of(mut host, v) },
         .Err(t) => {
-            if t.message_text == "step limit" || r.it.rt.steps > r.it.rt.step_limit {
+            if t.message_text == "script exceeded the step limit" {
                 return sangre_js.binding.Completion.Aborted { why: "step limit" }
             }
             sangre_js.binding.Completion.Thrown { e: r.it.exception_of(mut host, t) }
