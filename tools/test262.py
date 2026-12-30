@@ -9,9 +9,9 @@ BIN = str(_BASE / "sangre_js_cli")
 if not pathlib.Path(BIN).exists() and (_BASE / "cli" / "sangre_js_cli").exists():
     BIN = str(_BASE / "cli" / "sangre_js_cli")
 DIRS = ['test']
-ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters', 'class', 'computed-property-names', 'new.target', 'super', 'Symbol', 'Symbol.prototype.description', 'Symbol.iterator', 'Symbol.toPrimitive', 'Symbol.hasInstance', 'Symbol.toStringTag', 'Map', 'Set', 'WeakMap', 'WeakSet', 'symbols-as-weakmap-keys'}
-ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js'}
-SKIP_FLAGS = {'module', 'async', 'onlyStrict', 'raw'}
+ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters', 'class', 'computed-property-names', 'new.target', 'super', 'Symbol', 'Symbol.prototype.description', 'Symbol.iterator', 'Symbol.toPrimitive', 'Symbol.hasInstance', 'Symbol.toStringTag', 'Map', 'Set', 'WeakMap', 'WeakSet', 'symbols-as-weakmap-keys', 'Promise', 'Promise.allSettled', 'Promise.any', 'Promise.prototype.finally', 'promise-with-resolvers', 'AggregateError'}
+ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js', 'asyncHelpers.js', 'promiseHelper.js'}
+SKIP_FLAGS = {'module', 'onlyStrict', 'raw'}
 
 def meta(src):
     m = re.search(r'/\*---(.*?)---\*/', src, re.S)
@@ -40,6 +40,7 @@ BIN = args[1] if len(args) > 1 else BIN
 DIRS = args[2].split(',') if len(args) > 2 and args[2] != '-v' else DIRS
 
 harness = {h: open(os.path.join(ROOT, 'harness', h)).read() for h in ALLOWED_INCLUDES}
+harness['doneprintHandle.js'] = open(os.path.join(ROOT, 'harness', 'doneprintHandle.js')).read()
 sta = open(os.path.join(ROOT, 'harness', 'sta.js')).read()
 
 files = []
@@ -73,9 +74,13 @@ for path in files:
         continue
     neg = re.search(r'negative:\s*\n\s*phase:\s*(\w+)\s*\n\s*type:\s*(\w+)', md)
     parts = []
+    is_async = 'async' in flags
     if 'raw' not in flags:
         parts.append(sta)
         parts.append(harness['assert.js'])
+        if is_async:
+            parts.append('function print(msg) { console.log(msg); }')
+            parts.append(harness['doneprintHandle.js'])
         for i in incs:
             if i == 'assert.js': continue
             parts.append(harness[i])
@@ -88,7 +93,13 @@ for path in files:
         rc, err = p.returncode, p.stderr.strip()
     except subprocess.TimeoutExpired:
         rc, err = -1, 'timeout'
-    if neg:
+    if is_async and 'raw' not in flags:
+        out_text = p.stdout if rc != -1 else ''
+        ok = rc == 0 and 'Test262:AsyncTestComplete' in out_text and 'Test262:AsyncTestFailure' not in out_text
+        if not ok and not err:
+            lines = [l for l in out_text.splitlines() if 'Test262:' in l]
+            err = lines[0] if lines else 'async test did not complete'
+    elif neg:
         ok = rc != 0 and neg.group(2) in err
     else:
         ok = rc == 0
