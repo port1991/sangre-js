@@ -16,6 +16,10 @@ pub fn Interp.strict_equals<H: sangre_js.binding.Host>(it: Interp, mut host: H, 
             if b is .Str(y) { return it.rt.s(x) == it.rt.s(y) }
             false
         },
+        .Sym(x) => {
+            if b is .Sym(y) { return x == y }
+            false
+        },
         .Obj(x) => {
             if b is .Obj(y) { return x == y }
             false
@@ -44,12 +48,12 @@ pub fn Interp.loose_equals<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         let n = it.to_number(mut host, b)?
         return it.loose_equals(mut host, a, .Num(n))?
     }
-    if (a is .Str(_) || a is .Num(_)) && b is .Obj(_) {
-        let p = it.to_primitive(mut host, b, false)?
+    if (a is .Str(_) || a is .Num(_) || a is .Sym(_)) && b is .Obj(_) {
+        let p = it.to_primitive_hint(mut host, b, "default")?
         return it.loose_equals(mut host, a, p)?
     }
-    if a is .Obj(_) && (b is .Str(_) || b is .Num(_)) {
-        let p = it.to_primitive(mut host, a, false)?
+    if a is .Obj(_) && (b is .Str(_) || b is .Num(_) || b is .Sym(_)) {
+        let p = it.to_primitive_hint(mut host, a, "default")?
         return it.loose_equals(mut host, p, b)?
     }
     false
@@ -83,8 +87,8 @@ pub fn Interp.less_than<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
 }
 
 pub fn Interp.add<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, a: Value, b: Value) -> Value fails { Thrown } {
-    let pa = it.to_primitive(mut host, a, false)?
-    let pb = it.to_primitive(mut host, b, false)?
+    let pa = it.to_primitive_hint(mut host, a, "default")?
+    let pb = it.to_primitive_hint(mut host, b, "default")?
     if pa is .Str(_) || pb is .Str(_) {
         let sa = it.to_string(mut host, pa)?
         let sb = it.to_string(mut host, pb)?
@@ -190,15 +194,17 @@ pub fn Interp.eval_binary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     if op == "in" {
         if b is .Obj(o) {
             let k = it.to_key(mut host, a)?
-            if it.rt.objects[o.to_u64()].boxed {
-                if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
-                    if k == "length" { return .Bool(true) }
-                    if array_index(k) is .Some(i) {
-                        return .Bool(i < utf16_units(it.rt.s(sid)).len())
+            if k is .Str(ks) {
+                if it.rt.objects[o.to_u64()].boxed {
+                    if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
+                        if ks == "length" { return .Bool(true) }
+                        if array_index(ks) is .Some(i) {
+                            return .Bool(i < utf16_units(it.rt.s(sid)).len())
+                        }
                     }
                 }
             }
-            return .Bool(it.rt.find_prop(o, k) is .Some(_))
+            return .Bool(it.rt.find_prop_key(o, k) is .Some(_))
         }
         let d = it.describe(mut host, b)
         let msg = "cannot use 'in' operator to search for ... in "
@@ -212,6 +218,12 @@ pub fn Interp.eval_binary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
 }
 
 pub fn Interp.instance_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, a: Value, b: Value) -> bool fails { Thrown } {
+    if b is .Obj(_) {
+        let inst_fn = it.get_prop_key(mut host, b, .Sym(it.rt.sym_has_instance))?
+        if !(inst_fn is .Undefined || inst_fn is .Null) {
+            return to_boolean(it.rt, it.call_value(mut host, inst_fn, b, [a])?)
+        }
+    }
     if !it.rt.is_callable(b) {
         let d = it.describe(mut host, b)
         let msg = "right-hand side of 'instanceof' is not callable"
@@ -251,7 +263,7 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         let rf = it.eval_ref(mut host, arg, env)?
         match rf {
             .Prop { base, key } => {
-                if base is .Obj(o) { return .Bool(it.rt.delete_own(o, key)) }
+                if base is .Obj(o) { return .Bool(it.rt.delete_own_key(o, key)) }
                 if base is .Undefined || base is .Null {
                     let d = it.describe(mut host, base)
                     let msg = "cannot convert "

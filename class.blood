@@ -68,32 +68,33 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
             let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
             it.to_key(mut host, kv)?
         } else {
-            el.key.clone()
+            PropKey.Str(el.key.clone())
         }
-        if el.is_static && key == "prototype" {
+        if el.is_static && key == PropKey.Str("prototype") {
             fail it.type_error(mut host, "classes may not have a static property named 'prototype'")
         }
         let target = if el.is_static { ctor_o } else { proto }
+        let kname = it.rt.prop_key_name(key)
         let fname = match el.kind {
             .Get => {
                 let s = "get "
-                s.push(key)
+                s.push(kname)
                 s
             },
             .Set => {
                 let s = "set "
-                s.push(key)
+                s.push(kname)
                 s
             },
-            _ => key.clone(),
+            _ => kname,
         }
         let fv = it.make_function(mut host, el.value, class_scope, fname)
         it.set_home_obj(mut host, fv, target)
         if el.kind == .Get || el.kind == .Set {
-            let existing = it.rt.own(target, key)
+            let existing = it.rt.own_key(target, key)
             let getter = if el.kind == .Get { fv } else { if existing is .Some(e) { e.getter } else { Value.Undefined } }
             let setter = if el.kind == .Set { fv } else { if existing is .Some(e) { e.setter } else { Value.Undefined } }
-            it.rt.define(target, key, Property {
+            it.rt.define_key(target, key, Property {
                 kind: .Accessor,
                 getter,
                 setter,
@@ -101,7 +102,7 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 configurable: true,
             })
         } else {
-            it.rt.define(target, key, Property {
+            it.rt.define_key(target, key, Property {
                 value: fv,
                 writable: true,
                 enumerable: false,
@@ -373,8 +374,8 @@ pub fn Interp.eval_super_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host
         it.to_key(mut host, kv)?
     } else {
         match it.node(mut host, property) {
-            .Ident(n) => n,
-            _ => "",
+            .Ident(n) => PropKey.Str(n),
+            _ => PropKey.Str(""),
         }
     }
     let base = if it.rt.envs[fenv.to_u64()].home_obj is .Some(ho) {
@@ -386,12 +387,12 @@ pub fn Interp.eval_super_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host
 }
 
 /// Reads a `super` property with `receiver` as `this`.
-pub fn Interp.get_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, receiver: Value, key: str) -> Value fails { Thrown } {
+pub fn Interp.get_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, receiver: Value, key: PropKey) -> Value fails { Thrown } {
     let bo = match base {
         .Obj(o) => o,
         _ => fail it.type_error(mut host, "cannot read properties of null (reading super property)"),
     }
-    if it.rt.find_prop(bo, key) is .Some((_, p)) {
+    if it.rt.find_prop_key(bo, key) is .Some((_, p)) {
         if p.kind == .Accessor {
             if p.getter is .Undefined { return .Undefined }
             return it.call_value(mut host, p.getter, receiver, [])?
@@ -403,9 +404,9 @@ pub fn Interp.get_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host
 
 /// Writes a `super` property, invoking inherited setters on `base` with `receiver`,
 /// or defining/updating an own data property on `receiver`.
-pub fn Interp.set_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, receiver: Value, key: str, value: Value) -> () fails { Thrown } {
+pub fn Interp.set_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, receiver: Value, key: PropKey, value: Value) -> () fails { Thrown } {
     if base is .Obj(bo) {
-        if it.rt.find_prop(bo, key) is .Some((_, p)) {
+        if it.rt.find_prop_key(bo, key) is .Some((_, p)) {
             if p.kind == .Accessor {
                 if p.setter is .Undefined {
                     fail it.type_error(mut host, "cannot set property which has only a getter")
@@ -419,14 +420,14 @@ pub fn Interp.set_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host
         }
     }
     if receiver is .Obj(ro) {
-        if it.rt.own(ro, key) is .Some(ep) {
+        if it.rt.own_key(ro, key) is .Some(ep) {
             if ep.kind == .Accessor || !ep.writable {
                 fail it.type_error(mut host, "cannot assign to read only property")
             }
         } else if !it.rt.objects[ro.to_u64()].extensible {
             fail it.type_error(mut host, "cannot add property to non-extensible object")
         }
-        it.rt.put_own(ro, key, value)
+        it.rt.put_own_key(ro, key, value)
         return
     }
     fail it.type_error(mut host, "cannot create property on non-object")

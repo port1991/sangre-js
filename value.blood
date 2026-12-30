@@ -8,7 +8,20 @@ pub enum Value {
     Bool(bool),
     Num(f64),
     Str(u32),
+    Sym(u32),
     Obj(u32),
+}
+
+/// A property key: either a string or a symbol handle.
+@derive(Eq)
+pub enum PropKey {
+    Str(str),
+    Sym(u32),
+}
+
+/// Heap data for a Symbol value.
+pub struct SymbolData {
+    pub desc: Option<str> = .None,
 }
 
 @derive(Copy, Eq)
@@ -59,6 +72,9 @@ pub struct Obj {
     /// Properties in creation order; deleted slots are marked dead.
     pub props: Vec<(str, Property)> = [],
     pub index: Map<str, u64> = Map.new<str, u64>(),
+    /// Symbol-keyed properties in creation order; deleted slots are marked dead.
+    pub sym_props: Vec<(u32, Property)> = [],
+    pub sym_index: Map<u32, u64> = Map.new<u32, u64>(),
     pub extensible: bool = true,
     pub callable: Option<Callable> = .None,
     pub is_constructor: bool = false,

@@ -1,0 +1,148 @@
+namespace sangre_js
+
+// Native IDs for Symbol built-in (150..159).
+pub const N_SYMBOL: u32 = 150
+pub const N_SYMBOL_FOR: u32 = 151
+pub const N_SYMBOL_KEYFOR: u32 = 152
+pub const N_SYMBOL_TOSTRING: u32 = 153
+pub const N_SYMBOL_VALUEOF: u32 = 154
+pub const N_SYMBOL_DESC: u32 = 155
+pub const N_SYMBOL_TOPRIMITIVE: u32 = 156
+
+/// Creates a new unique symbol on the runtime heap.
+pub fn Rt.new_symbol(mut rt: Rt, desc: Option<str>) -> u32 {
+    rt.symbols.push(SymbolData { desc: desc.clone() })
+    (rt.symbols.len() - 1).to_u32()
+}
+
+/// SymbolDescriptiveString: "Symbol(desc)" or "Symbol()".
+pub fn Rt.sym_desc_string(rt: Rt, id: u32) -> str {
+    let out = "Symbol("
+    if rt.symbols[id.to_u64()].desc is .Some(d) { out.push(d) }
+    out.push(")")
+    out
+}
+
+/// Function name string for a symbol property key per SetFunctionName:
+/// "[desc]" when description is defined, "" when undefined.
+pub fn Rt.sym_key_name(rt: Rt, id: u32) -> str {
+    if rt.symbols[id.to_u64()].desc is .Some(d) {
+        let out = "["
+        out.push(d)
+        out.push("]")
+        return out
+    }
+    ""
+}
+
+/// Formats a PropKey for SetFunctionName.
+pub fn Rt.prop_key_name(rt: Rt, key: PropKey) -> str {
+    match key {
+        .Str(s) => s.clone(),
+        .Sym(id) => rt.sym_key_name(id),
+    }
+}
+
+/// Initializes Symbol constructor, Symbol.prototype, and well-known symbols.
+pub fn Rt.init_symbols(mut rt: Rt) {
+    rt.sym_iterator = rt.new_symbol(.Some("Symbol.iterator"))
+    rt.sym_async_iterator = rt.new_symbol(.Some("Symbol.asyncIterator"))
+    rt.sym_has_instance = rt.new_symbol(.Some("Symbol.hasInstance"))
+    rt.sym_to_primitive = rt.new_symbol(.Some("Symbol.toPrimitive"))
+    rt.sym_to_string_tag = rt.new_symbol(.Some("Symbol.toStringTag"))
+    rt.sym_species = rt.new_symbol(.Some("Symbol.species"))
+    rt.sym_is_concat_spreadable = rt.new_symbol(.Some("Symbol.isConcatSpreadable"))
+    rt.sym_unscopables = rt.new_symbol(.Some("Symbol.unscopables"))
+    rt.sym_match = rt.new_symbol(.Some("Symbol.match"))
+    rt.sym_replace = rt.new_symbol(.Some("Symbol.replace"))
+    rt.sym_search = rt.new_symbol(.Some("Symbol.search"))
+    rt.sym_split = rt.new_symbol(.Some("Symbol.split"))
+
+    rt.symbol_proto = rt.new_object(.Some(rt.object_proto))
+    let sym_ctor = rt.native("Symbol", N_SYMBOL, 0, true)
+    rt.define(sym_ctor, "prototype", Property { value: .Obj(rt.symbol_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(rt.symbol_proto, "constructor", Property { value: .Obj(sym_ctor), enumerable: false })
+
+    let _ = rt.method(sym_ctor, "for", N_SYMBOL_FOR, 1)
+    let _ = rt.method(sym_ctor, "keyFor", N_SYMBOL_KEYFOR, 1)
+
+    let wk: Vec<(str, u32)> = [
+        ("iterator", rt.sym_iterator),
+        ("asyncIterator", rt.sym_async_iterator),
+        ("hasInstance", rt.sym_has_instance),
+        ("toPrimitive", rt.sym_to_primitive),
+        ("toStringTag", rt.sym_to_string_tag),
+        ("species", rt.sym_species),
+        ("isConcatSpreadable", rt.sym_is_concat_spreadable),
+        ("unscopables", rt.sym_unscopables),
+        ("match", rt.sym_match),
+        ("replace", rt.sym_replace),
+        ("search", rt.sym_search),
+        ("split", rt.sym_split),
+    ]
+    for (wname, wid) in wk {
+        rt.define(sym_ctor, wname, Property {
+            value: .Sym(wid),
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        })
+    }
+
+    let sp = rt.symbol_proto
+    let _ = rt.method(sp, "toString", N_SYMBOL_TOSTRING, 0)
+    let _ = rt.method(sp, "valueOf", N_SYMBOL_VALUEOF, 0)
+    let desc_get = rt.native("get description", N_SYMBOL_DESC, 0, false)
+    rt.define(sp, "description", Property { kind: .Accessor, getter: .Obj(desc_get), enumerable: false, configurable: true })
+    let to_prim = rt.native("[Symbol.toPrimitive]", N_SYMBOL_TOPRIMITIVE, 1, false)
+    rt.define_key(sp, .Sym(rt.sym_to_primitive), Property { value: .Obj(to_prim), writable: false, enumerable: false, configurable: true })
+    rt.define_key(sp, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("Symbol"), writable: false, enumerable: false, configurable: true })
+
+    rt.global_var("Symbol", .Obj(sym_ctor))
+}
+
+priv fn Interp.this_symbol_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u32 fails { Thrown } {
+    if v is .Sym(id) { return id }
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].primitive is .Some(.Sym(id)) { return id }
+    }
+    fail it.type_error(mut host, "Symbol method requires that 'this' be a Symbol")
+}
+
+pub fn Interp.symbol_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    if id == N_SYMBOL {
+        if construct { fail it.type_error(mut host, "Symbol is not a constructor") }
+        let desc: Option<str> = if a0 is .Undefined { .None } else { .Some(it.to_string(mut host, a0)?) }
+        return .Sym(it.rt.new_symbol(desc))
+    }
+    if id == N_SYMBOL_FOR {
+        let key = it.to_string(mut host, a0)?
+        if it.rt.sym_registry.get_view(key) is .Some(sid) { return .Sym(sid) }
+        let sid = it.rt.new_symbol(.Some(key.clone()))
+        let _ = it.rt.sym_registry.insert(key.clone(), sid)
+        let _ = it.rt.sym_registry_rev.insert(sid, key)
+        return .Sym(sid)
+    }
+    if id == N_SYMBOL_KEYFOR {
+        if a0 is .Sym(sid) {
+            let found = ""; if it.rt.sym_registry_rev.get_view(sid) is .Some(k) { found = k.to_owned(); return it.rt.intern(found) }
+            return .Undefined
+        }
+        fail it.type_error(mut host, "Symbol.keyFor requires a Symbol argument")
+    }
+    if id == N_SYMBOL_TOSTRING {
+        let sid = it.this_symbol_value(mut host, this_val)?
+        return it.rt.intern(it.rt.sym_desc_string(sid))
+    }
+    if id == N_SYMBOL_VALUEOF || id == N_SYMBOL_TOPRIMITIVE {
+        let sid = it.this_symbol_value(mut host, this_val)?
+        return .Sym(sid)
+    }
+    if id == N_SYMBOL_DESC {
+        let sid = it.this_symbol_value(mut host, this_val)?
+        if it.rt.symbols[sid.to_u64()].desc is .Some(d) { return it.rt.intern(d) }
+        return .Undefined
+    }
+    .Undefined
+}

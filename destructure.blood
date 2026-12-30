@@ -127,15 +127,20 @@ priv fn Interp.check_coercible<H: sangre_js.binding.Host>(mut it: Interp, mut ho
 
 priv fn Interp.bind_object_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, elems: Vec<ObjElem>, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
     it.check_coercible(mut host, value)?
-    let used: Vec<str> = []
+    let used: Vec<PropKey> = []
     for e in elems {
         if e.rest {
             let obj = it.rt.new_object(.Some(it.rt.object_proto))
             let src = if value is .Obj(o) { o } else { it.box_primitive(mut host, value)? }
             for k in it.rt.enumerable_keys(src) {
-                if used.contains(k) { continue }
+                if used.contains(.Str(k.clone())) { continue }
                 let v = it.get_property(mut host, value, k)?
                 it.rt.put_own(obj, k, v)
+            }
+            for sid in it.rt.enumerable_symbols(src) {
+                if used.contains(.Sym(sid)) { continue }
+                let v = it.get_prop_key(mut host, value, .Sym(sid))?
+                it.rt.put_own_key(obj, .Sym(sid), v)
             }
             it.bind_pattern(mut host, e.target, .Obj(obj), env, kind)?
             continue
@@ -144,10 +149,10 @@ priv fn Interp.bind_object_pattern<H: sangre_js.binding.Host>(mut it: Interp, mu
             let kv = it.eval_expr(mut host, e.key_expr, env)?
             it.to_key(mut host, kv)?
         } else {
-            e.key.clone()
+            PropKey.Str(e.key.clone())
         }
         used.push(key.clone())
-        let v = it.get_property(mut host, value, key)?
+        let v = it.get_prop_key(mut host, value, key)?
         if e.default is .Some(d) && v is .Undefined && it.node(mut host, e.target) is .Member { .. } {
             let rf = it.eval_ref(mut host, e.target, env)?
             let dv = it.eval_expr(mut host, d, env)?

@@ -4,6 +4,9 @@ namespace sangre_js
 pub struct Rt {
     pub progs: Vec<Program> = [],
     pub strings: Vec<str> = [],
+    pub symbols: Vec<SymbolData> = [],
+    pub sym_registry: Map<str, u32> = Map.new<str, u32>(),
+    pub sym_registry_rev: Map<u32, str> = Map.new<u32, str>(),
     pub objects: Vec<Obj> = [],
     pub envs: Vec<Env> = [],
     pub global: u32 = 0,
@@ -23,6 +26,19 @@ pub struct Rt {
     pub string_proto: u32 = 0,
     pub number_proto: u32 = 0,
     pub boolean_proto: u32 = 0,
+    pub symbol_proto: u32 = 0,
+    pub sym_iterator: u32 = 0,
+    pub sym_async_iterator: u32 = 0,
+    pub sym_has_instance: u32 = 0,
+    pub sym_to_primitive: u32 = 0,
+    pub sym_to_string_tag: u32 = 0,
+    pub sym_species: u32 = 0,
+    pub sym_is_concat_spreadable: u32 = 0,
+    pub sym_unscopables: u32 = 0,
+    pub sym_match: u32 = 0,
+    pub sym_replace: u32 = 0,
+    pub sym_search: u32 = 0,
+    pub sym_split: u32 = 0,
     pub error_protos: Vec<u32> = [],
     pub dom: Dom = Dom {},
 }
@@ -186,4 +202,113 @@ pub fn Rt.enumerable_keys(rt: Rt, id: u32) -> Vec<str> {
 pub fn Rt.new_env(mut rt: Rt, parent: Option<u32>, var_scope: bool) -> u32 {
     rt.envs.push(Env { parent, var_scope })
     (rt.envs.len() - 1).to_u32()
+}
+
+// ------------------------------------------------------------ PropKey helpers
+
+pub fn Rt.own_key(rt: Rt, id: u32, key: PropKey) -> Option<Property> {
+    match key {
+        .Str(s) => rt.own(id, s),
+        .Sym(sid) => {
+            let o = rt.objects[id.to_u64()]
+            if o.sym_index.get_view(sid) is .Some(i) { return .Some(o.sym_props[i].1) }
+            .None
+        },
+    }
+}
+
+pub fn Rt.has_own_key(rt: Rt, id: u32, key: PropKey) -> bool {
+    match key {
+        .Str(s) => rt.has_own(id, s),
+        .Sym(sid) => rt.objects[id.to_u64()].sym_index.contains(sid),
+    }
+}
+
+pub fn Rt.put_own_key(mut rt: Rt, id: u32, key: PropKey, value: Value) {
+    match key {
+        .Str(s) => rt.put_own(id, s, value),
+        .Sym(sid) => {
+            let o = id.to_u64()
+            if rt.objects[o].sym_index.get_view(sid) is .Some(i) {
+                rt.objects[o].sym_props[i].1.value = value
+                rt.objects[o].sym_props[i].1.kind = .Data
+                return
+            }
+            if !rt.objects[o].extensible { return }
+            rt.objects[o].sym_props.push((sid, Property { value }))
+            rt.objects[o].sym_index.insert(sid, rt.objects[o].sym_props.len() - 1)
+        },
+    }
+}
+
+pub fn Rt.define_key(mut rt: Rt, id: u32, key: PropKey, move p: Property) {
+    match key {
+        .Str(s) => rt.define(id, s, move p),
+        .Sym(sid) => {
+            let o = id.to_u64()
+            if rt.objects[o].sym_index.get_view(sid) is .Some(i) {
+                rt.objects[o].sym_props[i].1 = p
+                return
+            }
+            rt.objects[o].sym_props.push((sid, p))
+            rt.objects[o].sym_index.insert(sid, rt.objects[o].sym_props.len() - 1)
+        },
+    }
+}
+
+pub fn Rt.delete_own_key(mut rt: Rt, id: u32, key: PropKey) -> bool {
+    match key {
+        .Str(s) => rt.delete_own(id, s),
+        .Sym(sid) => {
+            let o = id.to_u64()
+            if rt.objects[o].sym_index.get_view(sid) is .Some(i) {
+                if !rt.objects[o].sym_props[i].1.configurable { return false }
+                let _ = rt.objects[o].sym_index.remove(sid)
+                rt.objects[o].sym_props[i].1.dead = true
+            }
+            true
+        },
+    }
+}
+
+pub fn Rt.own_symbols(rt: Rt, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (sid, p) in rt.objects[id.to_u64()].sym_props {
+        if !p.dead { out.push(sid) }
+    }
+    out
+}
+
+pub fn Rt.enumerable_symbols(rt: Rt, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (sid, p) in rt.objects[id.to_u64()].sym_props {
+        if !p.dead && p.enumerable { out.push(sid) }
+    }
+    out
+}
+
+/// OwnPropertyKeys per spec: integer indices ascending, then strings in
+/// insertion order, then symbols in insertion order.
+pub fn Rt.own_prop_keys(rt: Rt, id: u32) -> Vec<PropKey> {
+    let out: Vec<PropKey> = []
+    for k in rt.own_keys(id) { out.push(.Str(k.clone())) }
+    for sid in rt.own_symbols(id) { out.push(.Sym(sid)) }
+    out
+}
+
+pub fn Rt.find_prop_key(rt: Rt, obj: u32, key: PropKey) -> Option<(u32, Property)> {
+    match key {
+        .Str(s) => rt.find_prop(obj, s),
+        .Sym(sid) => {
+            let cur = Option.Some(obj)
+            let guard: u64 = 0
+            while cur is .Some(o) {
+                if rt.own_key(o, .Sym(sid)) is .Some(p) { return .Some((o, p)) }
+                cur = rt.objects[o.to_u64()].proto
+                guard = guard + 1
+                if guard > 100000 { break }
+            }
+            .None
+        },
+    }
 }

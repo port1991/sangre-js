@@ -66,7 +66,7 @@ pub fn units_rfind(hay: Vec<u32>, needle: Vec<u32>, from: u64) -> i64 {
 pub fn Interp.string_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     let a0 = Interp.arg(args, 0)
     if id == N_STRING {
-        let s = if args.is_empty() { "" } else { it.to_string(mut host, a0)? }
+        let s = if args.is_empty() { "" } else if !construct && a0 is .Sym(sid) { it.rt.sym_desc_string(sid) } else { it.to_string(mut host, a0)? }
         let sv = it.rt.intern(s)
         if construct {
             let o = it.rt.new_object(.Some(it.rt.string_proto))

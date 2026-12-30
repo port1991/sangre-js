@@ -7,6 +7,7 @@ pub fn Rt.type_of(rt: Rt, v: Value) -> str {
         .Bool(_) => "boolean",
         .Num(_) => "number",
         .Str(_) => "string",
+        .Sym(_) => "symbol",
         .Obj(o) => {
             if rt.objects[o.to_u64()].callable is .Some(_) { "function" } else { "object" }
         },
@@ -24,6 +25,7 @@ pub fn to_boolean(rt: Rt, v: Value) -> bool {
         .Bool(b) => b,
         .Num(n) => !(n == 0.0 || std.f64.is_nan(n)),
         .Str(s) => !rt.strings[s.to_u64()].is_empty(),
+        .Sym(_) => true,
         .Obj(_) => true,
     }
 }

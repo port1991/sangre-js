@@ -21,6 +21,7 @@ priv const N_OBJECT_ISEXT: u32 = 135
 priv const N_OBJECT_SEAL: u32 = 136
 priv const N_OBJECT_ISSEALED: u32 = 137
 priv const N_OBJECT_ISFROZEN: u32 = 138
+priv const N_OBJECT_SYMBOLS: u32 = 139
 priv const N_HASOWN: u32 = 13
 priv const N_OBJ_TOSTRING: u32 = 14
 priv const N_OBJ_VALUEOF: u32 = 15
@@ -177,6 +178,7 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(object, "defineProperty", N_OBJECT_DEFINE, 3)
     let _ = rt.method(object, "is", N_OBJECT_IS, 2)
     let _ = rt.method(object, "getOwnPropertyNames", N_OBJECT_NAMES, 1)
+    let _ = rt.method(object, "getOwnPropertySymbols", N_OBJECT_SYMBOLS, 1)
     let _ = rt.method(object, "getOwnPropertyDescriptor", N_OBJECT_GETDESC, 2)
     let _ = rt.method(object, "getOwnPropertyDescriptors", N_OBJECT_GETDESCS, 1)
     let _ = rt.method(object, "defineProperties", N_OBJECT_DEFINES, 2)
@@ -351,6 +353,7 @@ pub fn Interp.new() -> Interp {
     rt.global_var("console", .Obj(console))
 
     // globals
+    rt.init_symbols()
     rt.global_var("globalThis", .Obj(rt.global))
     rt.define(rt.global, "undefined", Property { value: .Undefined, writable: false, enumerable: false, configurable: false })
     rt.define(rt.global, "NaN", Property { value: .Num(std.f64.NAN), writable: false, enumerable: false, configurable: false })

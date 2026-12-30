@@ -1,0 +1,38 @@
+namespace sangre_js
+
+test "symbol basics registry and conversions" {
+    let src = "const a = Symbol('x'); const b = Symbol('x'); const c = Symbol();\n"
+    src.push("console.log(typeof a, a === a, a === b, a.description, c.description, a.toString(), String(a), String(c))\n")
+    src.push("const g1 = Symbol.for('k'); const g2 = Symbol.for('k');\n")
+    src.push("console.log(g1 === g2, Symbol.keyFor(g1), Symbol.keyFor(a))\n")
+    src.push("try { new Symbol(); } catch (e) { console.log(e.name); }\n")
+    src.push("try { '' + a; } catch (e) { console.log(e.name); }\n")
+    src.push("try { +a; } catch (e) { console.log(e.name); }\n")
+    src.push("console.log(Object(a) == a, Object(a) === a, Boolean(a))\n")
+    assert run_out(src) == "symbol true false x undefined Symbol(x) Symbol(x) Symbol()\ntrue k undefined\nTypeError\nTypeError\nTypeError\ntrue false true\n"
+}
+
+test "symbol properties enumeration and well-known hooks" {
+    let src = "const s1 = Symbol('s1'); const s2 = Symbol('s2');\n"
+    src.push("const o = { b: 1, 2: 'two', [s1]: 10, a: 2, 0: 'zero', [s2]: 20 };\n")
+    src.push("console.log(Object.keys(o).join(','), Object.getOwnPropertySymbols(o).map(s => s.description).join(','))\n")
+    src.push("let fk = []; for (const k in o) fk.push(k); console.log(fk.join(','), JSON.stringify(o))\n")
+    src.push("const copy = { ...o }; const ass = Object.assign({}, o);\n")
+    src.push("console.log(copy[s1], copy[s2], ass[s1], ass[s2], s1 in o)\n")
+    src.push("const p = { [Symbol.toPrimitive](hint) { return hint === 'number' ? 42 : 'hi:' + hint; } };\n")
+    src.push("console.log(+p, String(p), p + '!')\n")
+    src.push("const T = { [Symbol.hasInstance](x) { return x === 7; } };\n")
+    src.push("console.log(7 instanceof T, 8 instanceof T)\n")
+    src.push("const tagged = { [Symbol.toStringTag]: 'Custom' };\n")
+    src.push("console.log(Object.prototype.toString.call(tagged), Object.prototype.toString.call(s1))\n")
+    let want = "0,2,b,a s1,s2\n0,2,b,a {\"0\":\"zero\",\"2\":\"two\",\"b\":1,\"a\":2}\n10 20 10 20 true\n42 hi:string hi:default!\ntrue false\n[object Custom] [object Symbol]\n"
+    assert run_out(src) == want
+}
+
+test "symbol realm out summary" {
+    let (r, h) = limited(100000)
+    let c = r.eval(mut h, "Symbol('demo')", "test")
+    assert c is .Value { v: .Other { summary } } && summary == "Symbol(demo)"
+    let c2 = r.eval(mut h, "Symbol()", "test")
+    assert c2 is .Value { v: .Other { summary } } && summary == "Symbol()"
+}

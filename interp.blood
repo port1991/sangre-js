@@ -13,8 +13,8 @@ pub struct Completion {
 /// A resolved reference (environment binding or object property).
 pub enum Ref {
     Binding { name: str, env: Option<u32> },
-    Prop { base: Value, key: str },
-    SuperProp { base: Value, receiver: Value, key: str },
+    Prop { base: Value, key: PropKey },
+    SuperProp { base: Value, receiver: Value, key: PropKey },
 }
 
 
@@ -50,6 +50,7 @@ pub fn Interp.describe<H: sangre_js.binding.Host>(it: Interp, mut host: H, v: Va
     match v {
         .Undefined => "undefined",
         .Null => "null",
+        .Sym(id) => it.rt.sym_desc_string(id),
         .Obj(o) => {
             if it.rt.objects[o.to_u64()].callable is .Some(_) { return "function" }
             "object"
@@ -69,9 +70,17 @@ priv fn Interp.to_string_lossy<H: sangre_js.binding.Host>(it: Interp, mut host: 
 
 // ------------------------------------------------------------ conversions
 
-/// ToPrimitive with default hint (number, except Date which we don't have).
-pub fn Interp.to_primitive<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, prefer_string: bool) -> Value fails { Thrown } {
+/// ToPrimitive with an explicit hint ("string", "number", or "default").
+pub fn Interp.to_primitive_hint<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, hint: str) -> Value fails { Thrown } {
     if v is .Obj(o) {
+        let exotic = it.get_prop_key(mut host, v, .Sym(it.rt.sym_to_primitive))?
+        if !(exotic is .Undefined || exotic is .Null) {
+            if !it.rt.is_callable(exotic) { fail it.type_error(mut host, "Symbol.toPrimitive is not a function") }
+            let res = it.call_value(mut host, exotic, v, [it.rt.intern(hint)])?
+            if res is .Obj(_) { fail it.type_error(mut host, "cannot convert object to primitive value") }
+            return res
+        }
+        let prefer_string = hint == "string"
         // Try valueOf/toString in order.
         let first = if prefer_string { "toString" } else { "valueOf" }
         let second = if prefer_string { "valueOf" } else { "toString" }
@@ -91,6 +100,10 @@ pub fn Interp.to_primitive<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     v
 }
 
+pub fn Interp.to_primitive<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, prefer_string: bool) -> Value fails { Thrown } {
+    it.to_primitive_hint(mut host, v, if prefer_string { "string" } else { "number" })?
+}
+
 pub fn Interp.to_number<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> f64 fails { Thrown } {
     match v {
         .Undefined => std.f64.NAN,
@@ -98,6 +111,7 @@ pub fn Interp.to_number<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         .Bool(b) => if b { 1.0 } else { 0.0 },
         .Num(n) => n,
         .Str(s) => string_to_number(it.rt.s(s)),
+        .Sym(_) => fail it.type_error(mut host, "cannot convert a Symbol value to a number"),
         .Obj(_) => {
             let p = it.to_primitive(mut host, v, false)?
             it.to_number(mut host, p)?
@@ -112,6 +126,7 @@ pub fn Interp.to_string<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         .Bool(b) => if b { "true" } else { "false" },
         .Num(n) => number_to_string(n),
         .Str(s) => it.rt.s(s),
+        .Sym(_) => fail it.type_error(mut host, "cannot convert a Symbol value to a string"),
         .Obj(_) => {
             let p = it.to_primitive(mut host, v, true)?
             it.to_string(mut host, p)?
@@ -124,9 +139,11 @@ pub fn Interp.to_str_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     it.rt.intern(s)
 }
 
-/// ToPropertyKey (symbols not supported).
-pub fn Interp.to_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> str fails { Thrown } {
-    it.to_string(mut host, v)?
+/// ToPropertyKey: returns PropKey (.Str or .Sym).
+pub fn Interp.to_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> PropKey fails { Thrown } {
+    let p = if v is .Obj(_) { it.to_primitive(mut host, v, true)? } else { v }
+    if p is .Sym(sid) { return .Sym(sid) }
+    .Str(it.to_string(mut host, p)?)
 }
 
 pub fn Interp.to_integer<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> f64 fails { Thrown } {
@@ -166,6 +183,12 @@ pub fn Interp.box_primitive<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         },
         .Bool(_) => {
             let o = it.rt.new_object(.Some(it.rt.boolean_proto))
+            it.rt.objects[o.to_u64()].primitive = .Some(v)
+            it.rt.objects[o.to_u64()].boxed = true
+            o
+        },
+        .Sym(_) => {
+            let o = it.rt.new_object(.Some(it.rt.symbol_proto))
             it.rt.objects[o.to_u64()].primitive = .Some(v)
             it.rt.objects[o.to_u64()].boxed = true
             o
@@ -213,6 +236,53 @@ pub fn Interp.get_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         return p.value
     }
     .Undefined
+}
+
+/// Get property by PropKey (string fast path delegates to get_property).
+pub fn Interp.get_prop_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, key: PropKey) -> Value fails { Thrown } {
+    match key {
+        .Str(s) => it.get_property(mut host, base, s)?,
+        .Sym(sid) => {
+            let obj = if base is .Obj(o) { o } else { it.box_primitive(mut host, base)? }
+            if it.rt.find_prop_key(obj, .Sym(sid)) is .Some((_, p)) {
+                if p.kind == .Accessor {
+                    if p.getter is .Undefined { return .Undefined }
+                    return it.call_value(mut host, p.getter, base, [])?
+                }
+                return p.value
+            }
+            .Undefined
+        },
+    }
+}
+
+/// Set property by PropKey (string fast path delegates to set_property).
+pub fn Interp.set_prop_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, key: PropKey, value: Value) -> () fails { Thrown } {
+    match key {
+        .Str(s) => it.set_property(mut host, base, s, value)?,
+        .Sym(sid) => {
+            if base is .Obj(o) {
+                if it.rt.find_prop_key(o, .Sym(sid)) is .Some((_, p)) {
+                    if p.kind == .Accessor {
+                        if p.setter is .Undefined { fail it.type_error(mut host, "cannot set property which has only a getter") }
+                        let _ = it.call_value(mut host, p.setter, base, [value])?
+                        return
+                    }
+                }
+                if it.rt.own_key(o, .Sym(sid)) is .Some(p) {
+                    if !p.writable { return }
+                }
+                it.rt.put_own_key(o, .Sym(sid), value)
+                return
+            }
+            if base is .Undefined || base is .Null {
+                let d = it.describe(mut host, base)
+                let msg = "cannot set properties of "
+                msg.push(d)
+                fail it.type_error(mut host, msg)
+            }
+        },
+    }
 }
 
 /// Set property `key` of object `obj`.

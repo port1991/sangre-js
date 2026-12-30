@@ -83,13 +83,12 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     if id == N_OBJECT_FREEZE {
         if a0 is .Obj(o) {
             it.rt.objects[o.to_u64()].extensible = false
-            let keys = it.rt.own_keys(o)
-            for k in keys {
-                if it.rt.own(o, k) is .Some(p) {
+            for k in it.rt.own_prop_keys(o) {
+                if it.rt.own_key(o, k) is .Some(p) {
                     let np = p
                     np.writable = false
                     np.configurable = false
-                    it.rt.define(o, k, np)
+                    it.rt.define_key(o, k, np)
                 }
             }
         }
@@ -117,8 +116,22 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         let o = it.require_object(mut host, a0, "object")?
         let key = it.to_key(mut host, Interp.arg(args, 1))?
         let d = it.to_descriptor(mut host, Interp.arg(args, 2))?
-        it.define_own_property(mut host, o, key, d)?
+        it.define_own_property_key(mut host, o, key, d)?
         return .Obj(o)
+    }
+    if id == N_OBJECT_SYMBOLS {
+        let _ = it.check_receiver(mut host, a0)?
+        let o = it.to_object(mut host, a0)?
+        let arr = it.new_array(mut host)
+        let n: u64 = 0
+        for sid in it.rt.own_symbols(o) {
+            let idx = ""
+            std.text.push_u64(mut idx, n)
+            it.rt.put_own(arr, idx, .Sym(sid))
+            n = n + 1
+        }
+        it.set_array_length(mut host, arr, n)
+        return .Obj(arr)
     }
     if id == N_OBJECT_IS {
         let b = Interp.arg(args, 1)
@@ -148,15 +161,15 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         let _ = it.check_receiver(mut host, a0)?
         let o = it.to_object(mut host, a0)?
         let key = it.to_key(mut host, Interp.arg(args, 1))?
-        return it.descriptor_of(mut host, o, key)
+        return it.descriptor_of_key(mut host, o, key)
     }
     if id == N_OBJECT_GETDESCS {
         let _ = it.check_receiver(mut host, a0)?
         let o = it.to_object(mut host, a0)?
         let out = it.rt.new_object(.Some(it.rt.object_proto))
-        for k in it.rt.own_keys(o) {
-            let d = it.descriptor_of(mut host, o, k)
-            it.rt.put_own(out, k, d)
+        for k in it.rt.own_prop_keys(o) {
+            let d = it.descriptor_of_key(mut host, o, k)
+            it.rt.put_own_key(out, k, d)
         }
         return .Obj(out)
     }
@@ -165,11 +178,12 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         let props = Interp.arg(args, 1)
         if props is .Undefined || props is .Null { fail it.type_error(mut host, "cannot convert undefined or null to object") }
         let po = it.to_object(mut host, props)?
-        for k in it.rt.own_keys(po) {
-            if it.rt.own(po, k) is .Some(pp) {
+        for k in it.rt.own_prop_keys(po) {
+            if it.rt.own_key(po, k) is .Some(pp) {
                 if pp.enumerable {
-                    let d = it.get_property(mut host, .Obj(po), k)?
-                    let _ = it.object_native(mut host, N_OBJECT_DEFINE, .Undefined, [.Obj(o), it.rt.intern(k), d], false)?
+                    let d = it.get_prop_key(mut host, .Obj(po), k)?
+                    let kv = match k { .Str(ks) => it.rt.intern(ks), .Sym(sid) => Value.Sym(sid) }
+                    let _ = it.object_native(mut host, N_OBJECT_DEFINE, .Undefined, [.Obj(o), kv, d], false)?
                 }
             }
         }
@@ -186,11 +200,11 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     if id == N_OBJECT_SEAL {
         if a0 is .Obj(o) {
             it.rt.objects[o.to_u64()].extensible = false
-            for k in it.rt.own_keys(o) {
-                if it.rt.own(o, k) is .Some(p) {
+            for k in it.rt.own_prop_keys(o) {
+                if it.rt.own_key(o, k) is .Some(p) {
                     let np = p
                     np.configurable = false
-                    it.rt.define(o, k, np)
+                    it.rt.define_key(o, k, np)
                 }
             }
         }
@@ -199,8 +213,8 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     if id == N_OBJECT_ISSEALED || id == N_OBJECT_ISFROZEN {
         if a0 is .Obj(o) {
             if it.rt.objects[o.to_u64()].extensible { return .Bool(false) }
-            for k in it.rt.own_keys(o) {
-                if it.rt.own(o, k) is .Some(p) {
+            for k in it.rt.own_prop_keys(o) {
+                if it.rt.own_key(o, k) is .Some(p) {
                     if p.configurable { return .Bool(false) }
                     if id == N_OBJECT_ISFROZEN && p.kind == .Data && p.writable { return .Bool(false) }
                 }
@@ -213,15 +227,15 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         let key = it.to_key(mut host, a0)?
         let _ = it.check_receiver(mut host, this_val)?
         let o = it.to_object(mut host, this_val)?
-        if it.rt.objects[o.to_u64()].boxed {
+        if key is .Str(ks) && it.rt.objects[o.to_u64()].boxed {
             if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
-                if key == "length" { return .Bool(true) }
-                if array_index(key) is .Some(i) {
+                if ks == "length" { return .Bool(true) }
+                if array_index(ks) is .Some(i) {
                     if i < utf16_units(it.rt.s(sid)).len() { return .Bool(true) }
                 }
             }
         }
-        return .Bool(it.rt.has_own(o, key))
+        return .Bool(it.rt.has_own_key(o, key))
     }
     if id == N_OBJ_TOSTRING {
         if this_val is .Undefined { return it.rt.intern("[object Undefined]") }
@@ -239,6 +253,8 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
                     _ => "Object",
                 }
             } else { "Object" }
+        let custom = it.get_prop_key(mut host, .Obj(o), .Sym(it.rt.sym_to_string_tag))?
+        if custom is .Str(tsid) { tag = it.rt.s(tsid) }
         let out = "[object "
         out.push(tag)
         out.push("]")
@@ -264,7 +280,7 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         let key = it.to_key(mut host, a0)?
         let _ = it.check_receiver(mut host, this_val)?
         let o = it.to_object(mut host, this_val)?
-        if it.rt.own(o, key) is .Some(p) { return .Bool(p.enumerable) }
+        if it.rt.own_key(o, key) is .Some(p) { return .Bool(p.enumerable) }
         return .Bool(false)
     }
     .Undefined
@@ -326,6 +342,28 @@ pub fn Interp.array_like<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         out.push(it.get_property(mut host, v, k)?)
     }
     out
+}
+
+pub fn Interp.descriptor_of_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, key: PropKey) -> Value {
+    match key {
+        .Str(s) => it.descriptor_of(mut host, o, s),
+        .Sym(sid) => {
+            if it.rt.own_key(o, .Sym(sid)) is .Some(p) {
+                let d = it.rt.new_object(.Some(it.rt.object_proto))
+                if p.kind == .Accessor {
+                    it.rt.put_own(d, "get", p.getter)
+                    it.rt.put_own(d, "set", p.setter)
+                } else {
+                    it.rt.put_own(d, "value", p.value)
+                    it.rt.put_own(d, "writable", .Bool(p.writable))
+                }
+                it.rt.put_own(d, "enumerable", .Bool(p.enumerable))
+                it.rt.put_own(d, "configurable", .Bool(p.configurable))
+                return .Obj(d)
+            }
+            .Undefined
+        },
+    }
 }
 
 /// Build the descriptor object for an own property, or undefined.
@@ -435,6 +473,7 @@ fn same_value(a: Value, b: Value) -> bool {
     }
     if a is .Str(x) && b is .Str(y) { return x == y }
     if a is .Bool(x) && b is .Bool(y) { return x == y }
+    if a is .Sym(x) && b is .Sym(y) { return x == y }
     if a is .Obj(x) && b is .Obj(y) { return x == y }
     if a is .Undefined && b is .Undefined { return true }
     if a is .Null && b is .Null { return true }
@@ -444,14 +483,18 @@ fn same_value(a: Value, b: Value) -> bool {
 /// DefineOwnProperty with the validation rules of the spec (ordinary objects,
 /// plus the array `length` property).
 pub fn Interp.define_own_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, key: str, d: Desc) -> () fails { Thrown } {
-    let is_array_len = it.rt.objects[o.to_u64()].class == .Array && key == "length"
+    it.define_own_property_key(mut host, o, .Str(key.clone()), d)?
+}
+
+pub fn Interp.define_own_property_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, key: PropKey, d: Desc) -> () fails { Thrown } {
+    let is_array_len = it.rt.objects[o.to_u64()].class == .Array && key == PropKey.Str("length")
     if is_array_len {
         it.define_array_length(mut host, o, d)?
         return
     }
-    let exists = it.rt.has_own(o, key)
+    let exists = it.rt.has_own_key(o, key)
     if !exists {
-        if !it.rt.objects[o.to_u64()].extensible { fail it.type_error(mut host, "cannot define property ${key}, object is not extensible") }
+        if !it.rt.objects[o.to_u64()].extensible { fail it.type_error(mut host, "cannot define property, object is not extensible") }
         let p = Property {}
         if d.has_get || d.has_set {
             p.kind = .Accessor
@@ -463,25 +506,25 @@ pub fn Interp.define_own_property<H: sangre_js.binding.Host>(mut it: Interp, mut
         }
         p.enumerable = d.has_enumerable && d.enumerable
         p.configurable = d.has_configurable && d.configurable
-        it.rt.define(o, key, p)
+        it.rt.define_key(o, key, p)
         return
     }
     let cur = Property {}
-    if it.rt.own(o, key) is .Some(c) { cur = c }
+    if it.rt.own_key(o, key) is .Some(c) { cur = c }
     let p = cur
     if !cur.configurable {
-        if d.has_configurable && d.configurable { fail it.type_error(mut host, "cannot redefine property ${key}") }
-        if d.has_enumerable && d.enumerable != cur.enumerable { fail it.type_error(mut host, "cannot redefine property ${key}") }
+        if d.has_configurable && d.configurable { fail it.type_error(mut host, "cannot redefine property") }
+        if d.has_enumerable && d.enumerable != cur.enumerable { fail it.type_error(mut host, "cannot redefine property") }
         let d_accessor = d.has_get || d.has_set
         let d_data = d.has_value || d.has_writable
-        if d_accessor && cur.kind == .Data { fail it.type_error(mut host, "cannot redefine property ${key}") }
-        if d_data && cur.kind == .Accessor { fail it.type_error(mut host, "cannot redefine property ${key}") }
+        if d_accessor && cur.kind == .Data { fail it.type_error(mut host, "cannot redefine property") }
+        if d_data && cur.kind == .Accessor { fail it.type_error(mut host, "cannot redefine property") }
         if cur.kind == .Accessor {
-            if d.has_get && !same_value(d.getter, cur.getter) { fail it.type_error(mut host, "cannot redefine property ${key}") }
-            if d.has_set && !same_value(d.setter, cur.setter) { fail it.type_error(mut host, "cannot redefine property ${key}") }
+            if d.has_get && !same_value(d.getter, cur.getter) { fail it.type_error(mut host, "cannot redefine property") }
+            if d.has_set && !same_value(d.setter, cur.setter) { fail it.type_error(mut host, "cannot redefine property") }
         } else if !cur.writable {
-            if d.has_writable && d.writable { fail it.type_error(mut host, "cannot redefine property ${key}") }
-            if d.has_value && !same_value(d.value, cur.value) { fail it.type_error(mut host, "cannot redefine property ${key}") }
+            if d.has_writable && d.writable { fail it.type_error(mut host, "cannot redefine property") }
+            if d.has_value && !same_value(d.value, cur.value) { fail it.type_error(mut host, "cannot redefine property") }
         }
     }
     if d.has_get || d.has_set {
@@ -507,7 +550,7 @@ pub fn Interp.define_own_property<H: sangre_js.binding.Host>(mut it: Interp, mut
     }
     if d.has_enumerable { p.enumerable = d.enumerable }
     if d.has_configurable { p.configurable = d.configurable }
-    it.rt.define(o, key, p)
+    it.rt.define_key(o, key, p)
 }
 
 /// Array length: must be a valid length, and cannot be made configurable or enumerable.

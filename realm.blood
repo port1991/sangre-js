@@ -45,6 +45,7 @@ pub fn Interp.out_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: 
     if v is .Bool(b) { return .Bool { v: b } }
     if v is .Num(n) { return .Number { v: n } }
     if v is .Str(s) { return .Str { v: it.rt.s(s) } }
+    if v is .Sym(_) { return .Other { summary: it.describe(mut host, v) } }
     if v is .Obj(o) {
         if it.rt.objects[o.to_u64()].class == .Wrapper {
             if it.rt.objects[o.to_u64()].node is .Some(n) { return .Node { v: n } }
