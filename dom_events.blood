@@ -1,0 +1,297 @@
+namespace sangre_js
+
+pub fn Interp.event_state(mut it: Interp, o: u32) -> EventState {
+    if it.rt.objects[o.to_u64()].ev is .Some(e) {
+        return EventState {
+            kind: e.kind.clone(), bubbles: e.bubbles, cancelable: e.cancelable, trusted: e.trusted,
+            target: e.target, current: e.current, phase: e.phase, stopped: e.stopped, stopped_now: e.stopped_now,
+            prevented: e.prevented, in_dispatch: e.in_dispatch, x: e.x, y: e.y, button: e.button,
+            key: e.key.clone(), code: e.code.clone(), ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta, data: e.data.clone(),
+        }
+    }
+    EventState {}
+}
+
+pub fn Interp.new_event<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, e: sangre_js.binding.Event) -> u32 {
+    let o = it.rt.new_object(.Some(it.rt.dom.event_proto))
+    it.rt.objects[o.to_u64()].class = .EventObj
+    it.rt.objects[o.to_u64()].ev = .Some(EventState {
+        kind: e.kind.clone(), bubbles: e.bubbles, cancelable: e.cancelable, trusted: e.trusted,
+        x: e.x, y: e.y, button: e.button, key: e.key.clone(), code: e.code.clone(),
+        ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta, data: e.data.clone(),
+    })
+    let _ = host
+    o
+}
+
+pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    if id == D_EVENT_CTOR {
+        let kind = it.to_string(mut host, Interp.arg(args, 0))?
+        let init = Interp.arg(args, 1)
+        let e = sangre_js.binding.Event { kind, trusted: false }
+        let o = it.new_event(mut host, e)
+        if init is .Obj(io) {
+            let st = it.event_state(o)
+            if it.rt.has_own(io, "bubbles") { st.bubbles = to_boolean(it.rt, it.get_property(mut host, init, "bubbles")?) }
+            if it.rt.has_own(io, "cancelable") { st.cancelable = to_boolean(it.rt, it.get_property(mut host, init, "cancelable")?) }
+            it.rt.objects[o.to_u64()].ev = .Some(st)
+        }
+        return .Obj(o)
+    }
+    if id == D_EV_GET { return it.event_get(mut host, fo, this_val)? }
+    if id == D_EV_PREVENT || id == D_EV_STOP || id == D_EV_STOP_NOW {
+        if !(this_val is .Obj(_)) { fail it.type_error(mut host, "called on incompatible receiver") }
+        let o = if this_val is .Obj(x) { x } else { 0 }
+        if it.rt.objects[o.to_u64()].class != .EventObj { fail it.type_error(mut host, "called on incompatible receiver") }
+        let st = it.event_state(o)
+        if id == D_EV_PREVENT {
+            if st.cancelable { st.prevented = true }
+        } else {
+            st.stopped = true
+            if id == D_EV_STOP_NOW { st.stopped_now = true }
+        }
+        it.rt.objects[o.to_u64()].ev = .Some(st)
+        return .Undefined
+    }
+    let target = it.listener_target(mut host, this_val)?
+    if id == D_ADD_LISTENER || id == D_REMOVE_LISTENER {
+        let kind = it.to_string(mut host, Interp.arg(args, 0))?
+        let cb = Interp.arg(args, 1)
+        let opts = Interp.arg(args, 2)
+        let capture = false
+        let once = false
+        let passive = false
+        if opts is .Bool(b) { capture = b }
+        if opts is .Obj(oo) {
+            if it.rt.find_prop(oo, "capture") is .Some(_) { capture = to_boolean(it.rt, it.get_property(mut host, opts, "capture")?) }
+            if id == D_ADD_LISTENER {
+                if it.rt.find_prop(oo, "once") is .Some(_) { once = to_boolean(it.rt, it.get_property(mut host, opts, "once")?) }
+                if it.rt.find_prop(oo, "passive") is .Some(_) { passive = to_boolean(it.rt, it.get_property(mut host, opts, "passive")?) }
+            }
+        }
+        if id == D_ADD_LISTENER {
+            if !(cb is .Obj(_)) { return .Undefined }
+            let dup = false
+            for l in it.rt.dom.listeners {
+                if !l.removed && !l.inline && node_eq(l.node, target) && l.kind == kind && l.capture == capture && it.strict_equals(mut host, l.cb, cb) {
+                    dup = true
+                }
+            }
+            if dup { return .Undefined }
+            it.rt.dom.listeners.push(Listener { node: target, kind: kind.clone(), cb, capture, once, passive })
+            let r = try { host.listener_added(target, kind, sangre_js.binding.ListenerOpts { capture, once, passive })? }
+            if r is .Err(e) { fail it.host_fail(mut host, e) }
+        } else {
+            let found = false
+            for i in 0..it.rt.dom.listeners.len() {
+                let same = false
+                let l_removed = it.rt.dom.listeners[i].removed
+                let l_inline = it.rt.dom.listeners[i].inline
+                let l_node = it.rt.dom.listeners[i].node
+                let l_kind = it.rt.dom.listeners[i].kind.clone()
+                let l_capture = it.rt.dom.listeners[i].capture
+                let l_cb = it.rt.dom.listeners[i].cb
+                if !l_removed && !l_inline && node_eq(l_node, target) && l_kind == kind && l_capture == capture {
+                    same = it.strict_equals(mut host, l_cb, cb)
+                }
+                if same {
+                    it.rt.dom.listeners[i].removed = true
+                    found = true
+                    break
+                }
+            }
+            if found {
+                let r = try { host.listener_removed(target, kind, sangre_js.binding.ListenerOpts { capture })? }
+                if r is .Err(e) { fail it.host_fail(mut host, e) }
+            }
+        }
+        return .Undefined
+    }
+    if id == D_DISPATCH {
+        let ev = Interp.arg(args, 0)
+        if !(ev is .Obj(_)) { fail it.type_error(mut host, "dispatchEvent requires an Event") }
+        let eo = if ev is .Obj(x) { x } else { 0 }
+        if it.rt.objects[eo.to_u64()].class != .EventObj { fail it.type_error(mut host, "dispatchEvent requires an Event") }
+        let st = it.event_state(eo)
+        if st.in_dispatch { fail it.dom_exception(mut host, "InvalidStateError", "the event is already being dispatched") }
+        st.trusted = false
+        it.rt.objects[eo.to_u64()].ev = .Some(st)
+        let errs = it.dispatch_dom_event(mut host, target, eo)?
+        let _ = errs
+        let after = it.event_state(eo)
+        return .Bool(!after.prevented)
+    }
+    .Undefined
+}
+
+/// Event target node for a wrapper, or the document for window.
+pub fn Interp.listener_target<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> sangre_js.binding.NodeId fails { Thrown } {
+    if v is .Obj(o) {
+        if o == it.rt.global { return host.document() }
+        if it.rt.objects[o.to_u64()].class == .Wrapper {
+            return it.this_node(mut host, v)?
+        }
+    }
+    fail it.type_error(mut host, "called on an object that is not an EventTarget")
+}
+
+pub fn Interp.event_get<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, this_val: Value) -> Value fails { Thrown } {
+    if !(this_val is .Obj(_)) { fail it.type_error(mut host, "called on incompatible receiver") }
+    let o = if this_val is .Obj(x) { x } else { 0 }
+    if it.rt.objects[o.to_u64()].class != .EventObj { fail it.type_error(mut host, "called on incompatible receiver") }
+    let key = it.accessor_name(mut host, fo)
+    let st = it.event_state(o)
+    if key == "type" { return it.rt.intern(st.kind) }
+    if key == "bubbles" { return .Bool(st.bubbles) }
+    if key == "cancelable" { return .Bool(st.cancelable) }
+    if key == "isTrusted" { return .Bool(st.trusted) }
+    if key == "defaultPrevented" { return .Bool(st.prevented) }
+    if key == "eventPhase" { return .Num(st.phase.to_f64()) }
+    if key == "target" || key == "srcElement" {
+        if st.target is .Some(t) { return it.wrap_node(mut host, t) }
+        return .Null
+    }
+    if key == "currentTarget" {
+        if st.current is .Some(t) {
+            if node_eq(t, host.document()) {
+                if it.rt.own(it.rt.global, "window") is .Some(_) { return .Obj(it.rt.global) }
+            }
+            return it.wrap_node(mut host, t)
+        }
+        return .Null
+    }
+    if key == "clientX" || key == "pageX" { return .Num(st.x) }
+    if key == "clientY" || key == "pageY" { return .Num(st.y) }
+    if key == "button" { return .Num(st.button.to_f64()) }
+    if key == "key" { return it.rt.intern(st.key) }
+    if key == "code" { return it.rt.intern(st.code) }
+    if key == "ctrlKey" { return .Bool(st.ctrl) }
+    if key == "shiftKey" { return .Bool(st.shift) }
+    if key == "altKey" { return .Bool(st.alt) }
+    if key == "metaKey" { return .Bool(st.meta) }
+    if key == "data" { return it.rt.intern(st.data) }
+    .Undefined
+}
+
+/// Path from the target up to the root, target first.
+pub fn Interp.event_path<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: sangre_js.binding.NodeId) -> Vec<sangre_js.binding.NodeId> fails { Thrown } {
+    let path: Vec<sangre_js.binding.NodeId> = [target]
+    let cur = it.host_parent(mut host, target)?
+    while cur is .Some(p) {
+        path.push(p)
+        cur = it.host_parent(mut host, p)?
+    }
+    path
+}
+
+/// Dispatches event object eo at target: capture, target, bubble.
+/// Listener exceptions are returned and do not stop dispatch.
+pub fn Interp.dispatch_dom_event<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: sangre_js.binding.NodeId, eo: u32) -> Vec<Thrown> fails { Thrown } {
+    let errors: Vec<Thrown> = []
+    let path = it.event_path(mut host, target)?
+    let st = it.event_state(eo)
+    st.target = .Some(target)
+    st.in_dispatch = true
+    it.rt.objects[eo.to_u64()].ev = .Some(st)
+    let i = path.len()
+    while i > 1 {
+        i = i - 1
+        if it.event_state(eo).stopped { break }
+        it.invoke_listeners(mut host, path[i], eo, 1, true, mut errors)?
+    }
+    if !it.event_state(eo).stopped {
+        it.invoke_listeners(mut host, target, eo, 2, true, mut errors)?
+        if !it.event_state(eo).stopped_now {
+            it.invoke_listeners(mut host, target, eo, 2, false, mut errors)?
+        }
+    }
+    if it.event_state(eo).bubbles {
+        for j in 1..path.len() {
+            if it.event_state(eo).stopped { break }
+            it.invoke_listeners(mut host, path[j], eo, 3, false, mut errors)?
+        }
+    }
+    let end = it.event_state(eo)
+    end.in_dispatch = false
+    end.current = .None
+    end.phase = 0
+    it.rt.objects[eo.to_u64()].ev = .Some(end)
+    errors
+}
+
+pub fn Interp.invoke_listeners<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, node: sangre_js.binding.NodeId, eo: u32, phase: u8, capture: bool, mut errors: Vec<Thrown>) -> () fails { Thrown } {
+    let kind = it.event_state(eo).kind.clone()
+    let idx: Vec<u64> = []
+    for i in 0..it.rt.dom.listeners.len() {
+        let l = it.rt.dom.listeners[i]
+        if !l.removed && !l.inline && node_eq(l.node, node) && l.kind == kind && l.capture == capture {
+            idx.push(i)
+        }
+    }
+    for i in idx {
+        if it.event_state(eo).stopped_now { break }
+        let l_removed = it.rt.dom.listeners[i].removed
+        let l_once = it.rt.dom.listeners[i].once
+        let l_cb = it.rt.dom.listeners[i].cb
+        if l_removed { continue }
+        if l_once {
+            it.rt.dom.listeners[i].removed = true
+        }
+        it.set_event_current(eo, node, phase)
+        let recv = it.wrap_node(mut host, node)
+        if node_eq(node, host.document()) { recv = .Obj(it.rt.global) }
+        let r = try { it.call_value(mut host, l_cb, recv, [.Obj(eo)])? }
+        if r is .Err(t) { errors.push(t) }
+    }
+    if !capture && !it.event_state(eo).stopped_now {
+        let attr_name = "on"
+        attr_name.push(kind)
+        let src = it.host_attr(mut host, node, attr_name)?
+        if src is .Some(code) {
+            it.set_event_current(eo, node, phase)
+            let r = try { it.run_inline_handler(mut host, node, code, eo)? }
+            if r is .Err(t) { errors.push(t) }
+        }
+    }
+}
+
+pub fn Interp.set_event_current(mut it: Interp, eo: u32, node: sangre_js.binding.NodeId, phase: u8) {
+    let st = it.event_state(eo)
+    st.current = .Some(node)
+    st.phase = phase
+    it.rt.objects[eo.to_u64()].ev = .Some(st)
+}
+
+/// Compiles and runs an on* attribute handler with event bound.
+pub fn Interp.run_inline_handler<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, node: sangre_js.binding.NodeId, code: str, eo: u32) -> Value fails { Thrown } {
+    let src = "(function(event) {\n"
+    src.push(code)
+    src.push("\n})")
+    let prog = match try { parse(src)? } {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = e
+            return .Undefined
+        },
+    }
+    it.rt.progs.push(prog)
+    let saved = it.src
+    it.src = (it.rt.progs.len() - 1).to_u32()
+    let stmts = match it.node(mut host, it.rt.progs[it.src.to_u64()].root) {
+        .Program(s) => s,
+        _ => [],
+    }
+    let f = Value.Undefined
+    if stmts.len() > 0 {
+        if it.node(mut host, stmts[0]) is .ExprStmt(e) {
+            f = it.eval_expr(mut host, e, it.rt.global_env)?
+        }
+    }
+    let recv = it.wrap_node(mut host, node)
+    let r = try { it.call_value(mut host, f, recv, [.Obj(eo)])? }
+    it.src = saved
+    match r {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
+}

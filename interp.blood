@@ -181,6 +181,9 @@ pub fn Interp.box_primitive<H: sangre_js.binding.Host>(mut it: Interp, mut host:
 /// Get property `key` of value `base`.
 pub fn Interp.get_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, key: str) -> Value fails { Thrown } {
     let obj = if base is .Obj(o) { o } else { it.box_primitive(mut host, base)? }
+    if it.rt.dom.enabled && it.rt.objects[obj.to_u64()].class == .StyleDecl {
+        if it.style_lookup(mut host, obj, key)? is .Some(v) { return v }
+    }
     // String exotic: indices and length.
     if it.rt.objects[obj.to_u64()].boxed {
         if it.rt.objects[obj.to_u64()].primitive is .Some(.Str(sid)) {
@@ -213,6 +216,9 @@ pub fn Interp.get_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
 
 /// Set property `key` of object `obj`.
 pub fn Interp.set_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, key: str, value: Value) -> () fails { Thrown } {
+    if base is .Obj(so) {
+        if it.rt.dom.enabled && it.style_store(mut host, so, key, value)? { return }
+    }
     if base is .Obj(o) {
         // setter in chain?
         if it.rt.find_prop(o, key) is .Some((_, p)) {

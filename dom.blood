@@ -1,0 +1,80 @@
+namespace sangre_js
+
+/// One event listener held by the engine.
+pub struct Listener {
+    pub node: sangre_js.binding.NodeId,
+    pub kind: str,
+    pub cb: Value,
+    pub capture: bool = false,
+    pub once: bool = false,
+    pub passive: bool = false,
+    pub removed: bool = false,
+    /// Compiled on* attribute handler.
+    pub inline: bool = false,
+}
+
+/// A function the host may call later, named by a CallbackId.
+@derive(Copy)
+pub struct CallbackSlot {
+    pub func: Value = .Undefined,
+    pub generation: u32 = 0,
+    pub live: bool = false,
+    /// Timer or request that owns this callback, for bookkeeping.
+    pub owner: u64 = 0,
+}
+
+@derive(Copy)
+pub struct TimerRec {
+    pub id: sangre_js.binding.TimerId,
+    pub cb: sangre_js.binding.CallbackId,
+    pub repeat: bool = false,
+    pub interval: bool = false,
+    pub cleared: bool = false,
+}
+
+pub struct FetchRec {
+    pub id: sangre_js.binding.RequestId,
+    pub promise: u32,
+}
+
+@derive(Copy)
+pub struct Reaction {
+    pub on_ok: Value = .Undefined,
+    pub on_err: Value = .Undefined,
+    pub child: u32 = 0,
+}
+
+pub enum Job {
+    Call { f: Value, args: Vec<Value> }
+    React { promise: u32 }
+}
+
+/// Engine-side DOM state for one realm.
+pub struct Dom {
+    pub enabled: bool = false,
+    pub wrappers: Vec<(sangre_js.binding.NodeId, u32)> = [],
+    pub listeners: Vec<Listener> = [],
+    pub callbacks: Vec<CallbackSlot> = [],
+    pub timers: Vec<TimerRec> = [],
+    pub fetches: Vec<FetchRec> = [],
+    pub tasks: Vec<sangre_js.binding.Task> = [],
+    pub jobs: Vec<Job> = [],
+    pub limits: sangre_js.binding.Limits = sangre_js.binding.Limits {},
+    pub url: str = "",
+    // prototypes
+    pub event_target_proto: u32 = 0,
+    pub node_proto: u32 = 0,
+    pub element_proto: u32 = 0,
+    pub document_proto: u32 = 0,
+    pub text_proto: u32 = 0,
+    pub style_proto: u32 = 0,
+    pub class_list_proto: u32 = 0,
+    pub event_proto: u32 = 0,
+    pub promise_proto: u32 = 0,
+    pub response_proto: u32 = 0,
+    pub node_list_proto: u32 = 0,
+}
+
+pub fn node_eq(a: sangre_js.binding.NodeId, b: sangre_js.binding.NodeId) -> bool {
+    a.index == b.index && a.generation == b.generation
+}

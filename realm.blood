@@ -1,0 +1,232 @@
+namespace sangre_js
+
+/// One realm: one page's JavaScript state.
+pub struct Realm {
+    pub it: Interp = Interp.new(),
+}
+
+pub fn Realm.create_realm<H: sangre_js.binding.Host>(mut host: H, cfg: sangre_js.binding.RealmConfig) -> Realm {
+    let it = Interp.new()
+    it.rt.dom.limits = cfg.limits
+    it.rt.dom.url = cfg.url.clone()
+    it.rt.step_limit = cfg.limits.steps_per_task
+    it.rt.max_depth = cfg.limits.max_call_depth
+    it.install_dom(mut host)
+    Realm { it }
+}
+
+pub fn Interp.exception_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, t: Thrown) -> sangre_js.binding.Exception {
+    let v = t.value
+    let name = "Error"
+    let message = ""
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .Error {
+            let n = try { it.get_property(mut host, v, "name")? }
+            if n is .Ok(nv) {
+                let s = try { it.to_string(mut host, nv)? }
+                if s is .Ok(x) { name = x }
+            }
+            let m = try { it.get_property(mut host, v, "message")? }
+            if m is .Ok(mv) {
+                let s = try { it.to_string(mut host, mv)? }
+                if s is .Ok(x) { message = x }
+            }
+            return sangre_js.binding.Exception { name, message }
+        }
+    }
+    let d = it.describe(mut host, v)
+    if v is .Str(sid) { d = it.rt.s(sid) }
+    sangre_js.binding.Exception { name: "uncaught", message: d }
+}
+
+pub fn Interp.out_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> sangre_js.binding.Out {
+    if v is .Undefined { return .Undefined }
+    if v is .Null { return .Null }
+    if v is .Bool(b) { return .Bool { v: b } }
+    if v is .Num(n) { return .Number { v: n } }
+    if v is .Str(s) { return .Str { v: it.rt.s(s) } }
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .Wrapper {
+            if it.rt.objects[o.to_u64()].node is .Some(n) { return .Node { v: n } }
+        }
+        return .Other { summary: it.describe(mut host, v) }
+    }
+    .Undefined
+}
+
+pub fn Realm.eval<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, source: str, origin: str) -> sangre_js.binding.Completion {
+    let _ = origin
+    r.it.rt.steps = 0
+    let res = try { r.it.eval_script(mut host, source)? }
+    match res {
+        .Ok(v) => sangre_js.binding.Completion.Value { v: r.it.out_of(mut host, v) },
+        .Err(t) => {
+            if t.message_text == "step limit" || r.it.rt.steps > r.it.rt.step_limit {
+                return sangre_js.binding.Completion.Aborted { why: "step limit" }
+            }
+            sangre_js.binding.Completion.Thrown { e: r.it.exception_of(mut host, t) }
+        },
+    }
+}
+
+pub fn Realm.run_microtasks<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> Vec<sangre_js.binding.Exception> {
+    let out: Vec<sangre_js.binding.Exception> = []
+    for t in r.it.drain_jobs(mut host) { out.push(r.it.exception_of(mut host, t)) }
+    out
+}
+
+pub fn Realm.queue_task(mut r: Realm, t: sangre_js.binding.Task) fails { sangre_js.binding.HostError } {
+    if r.it.rt.dom.tasks.len() >= r.it.rt.dom.limits.max_queued_tasks {
+        fail sangre_js.binding.HostError.Limit { what: "task queue is full" }
+    }
+    r.it.rt.dom.tasks.push(t.clone_task())
+}
+
+pub fn Realm.run_task<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> sangre_js.binding.TaskRun {
+    if r.it.rt.dom.tasks.len() == 0 {
+        return sangre_js.binding.TaskRun { ran: false, queued: 0 }
+    }
+    let t = r.it.take_task()
+    let errors: Vec<sangre_js.binding.Exception> = []
+    r.it.rt.steps = 0
+    match t {
+        .Script { source, origin } => {
+            let c = r.eval(mut host, source, origin)
+            if c is .Thrown(e) { errors.push(e) }
+        },
+        .Timer { id, cb } => {
+            let f = r.it.callback_fn(cb)
+            let repeat = false
+            for i in 0..r.it.rt.dom.timers.len() {
+                if r.it.rt.dom.timers[i].id.v == id.v {
+                    repeat = r.it.rt.dom.timers[i].repeat && !r.it.rt.dom.timers[i].cleared
+                    if r.it.rt.dom.timers[i].cleared { f = .Undefined }
+                }
+            }
+            if f is .Obj(_) {
+                let res = try { r.it.call_value(mut host, f, .Obj(r.it.rt.global), [])? }
+                if res is .Err(e) { errors.push(r.it.exception_of(mut host, e)) }
+            }
+            let _ = repeat
+        },
+        .Frame { id, cb, time_ms } => {
+            let _ = id
+            let f = r.it.callback_fn(cb)
+            if f is .Obj(_) {
+                let res = try { r.it.call_value(mut host, f, .Obj(r.it.rt.global), [.Num(time_ms)])? }
+                if res is .Err(e) { errors.push(r.it.exception_of(mut host, e)) }
+            }
+        },
+        .FetchDone { id, result } => {
+            let p: Option<u32> = .None
+            for fr in r.it.rt.dom.fetches {
+                if fr.id.v == id.v { p = .Some(fr.promise) }
+            }
+            if p is .Some(pp) {
+                match result {
+                    .Done { response } => {
+                        let resp = r.it.make_response(mut host, response)
+                        r.it.settle(mut host, pp, 1, resp)
+                    },
+                    .Failed { why } => {
+                        let e = r.it.dom_exception(mut host, "NetworkError", why)
+                        r.it.settle(mut host, pp, 2, e.value)
+                    },
+                }
+            }
+        },
+        .Event { target, event } => {
+            let eo = r.it.new_event(mut host, event)
+            let res = try { r.it.dispatch_dom_event(mut host, target, eo)? }
+            if res is .Ok(errs) {
+                for e in errs { errors.push(r.it.exception_of(mut host, e)) }
+            }
+        },
+    }
+    for t2 in r.it.drain_jobs(mut host) { errors.push(r.it.exception_of(mut host, t2)) }
+    sangre_js.binding.TaskRun { ran: true, errors, queued: r.it.rt.dom.tasks.len() }
+}
+
+pub fn Interp.take_task(mut it: Interp) -> sangre_js.binding.Task {
+    let t = it.rt.dom.tasks[0].clone_task()
+    let rest: Vec<sangre_js.binding.Task> = []
+    for i in 1..it.rt.dom.tasks.len() { rest.push(it.rt.dom.tasks[i].clone_task()) }
+    it.rt.dom.tasks = rest
+    t
+}
+
+pub fn sangre_js.binding.Task.clone_task(t: sangre_js.binding.Task) -> sangre_js.binding.Task {
+    match t {
+        .Script { source, origin } => sangre_js.binding.Task.Script { source: source.clone(), origin: origin.clone() },
+        .Timer { id, cb } => sangre_js.binding.Task.Timer { id, cb },
+        .Frame { id, cb, time_ms } => sangre_js.binding.Task.Frame { id, cb, time_ms },
+        .FetchDone { id, result } => {
+            match result {
+                .Done { response } => sangre_js.binding.Task.FetchDone { id, result: sangre_js.binding.FetchResult.Done { response: sangre_js.binding.Response { url: response.url.clone(), status: response.status, headers: response.headers.clone(), body: response.body.clone(), redirected: response.redirected } } },
+                .Failed { why } => sangre_js.binding.Task.FetchDone { id, result: sangre_js.binding.FetchResult.Failed { why: why.clone() } },
+            }
+        },
+        .Event { target, event } => sangre_js.binding.Task.Event { target, event: sangre_js.binding.Event { kind: event.kind.clone(), bubbles: event.bubbles, cancelable: event.cancelable, trusted: event.trusted, x: event.x, y: event.y, button: event.button, key: event.key.clone(), code: event.code.clone(), ctrl: event.ctrl, shift: event.shift, alt: event.alt, meta: event.meta, data: event.data.clone() } },
+    }
+}
+
+pub fn Realm.dispatch_event<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, target: sangre_js.binding.NodeId, event: sangre_js.binding.Event) -> sangre_js.binding.Dispatched {
+    let eo = r.it.new_event(mut host, event)
+    let errors: Vec<sangre_js.binding.Exception> = []
+    let res = try { r.it.dispatch_dom_event(mut host, target, eo)? }
+    if res is .Ok(errs) {
+        for e in errs { errors.push(r.it.exception_of(mut host, e)) }
+    }
+    if res is .Err(e) { errors.push(r.it.exception_of(mut host, e)) }
+    sangre_js.binding.Dispatched { default_prevented: r.it.event_state(eo).prevented, errors }
+}
+
+pub fn Realm.nodes_destroyed(mut r: Realm, nodes: [sangre_js.binding.NodeId]) {
+    let keep: Vec<(sangre_js.binding.NodeId, u32)> = []
+    for (id, obj) in r.it.rt.dom.wrappers {
+        let dead = false
+        for n in nodes { if node_eq(id, n) { dead = true } }
+        if !dead { keep.push((id, obj)) }
+    }
+    r.it.rt.dom.wrappers = keep
+    for i in 0..r.it.rt.dom.listeners.len() {
+        for n in nodes {
+            if node_eq(r.it.rt.dom.listeners[i].node, n) { r.it.rt.dom.listeners[i].removed = true }
+        }
+    }
+}
+
+pub fn Realm.release_callback(mut r: Realm, cb: sangre_js.binding.CallbackId) {
+    if cb.index.to_u64() < r.it.rt.dom.callbacks.len() {
+        let s = r.it.rt.dom.callbacks[cb.index.to_u64()]
+        if s.generation == cb.generation {
+            r.it.rt.dom.callbacks[cb.index.to_u64()] = CallbackSlot { func: .Undefined, generation: s.generation + 1, live: false }
+        }
+    }
+}
+
+pub fn Realm.set_limits(mut r: Realm, limits: sangre_js.binding.Limits) {
+    r.it.rt.dom.limits = limits
+    r.it.rt.step_limit = limits.steps_per_task
+    r.it.rt.max_depth = limits.max_call_depth
+}
+
+pub fn Realm.heap_stats(r: Realm) -> sangre_js.binding.HeapStats {
+    sangre_js.binding.HeapStats {
+        used_bytes: 0,
+        limit_bytes: r.it.rt.dom.limits.heap_bytes,
+        objects: r.it.rt.objects.len(),
+        wrappers: r.it.rt.dom.wrappers.len(),
+        collections: 0,
+    }
+}
+
+/// No collector yet: frees nothing and releases no wrappers.
+pub fn Realm.collect<H: sangre_js.binding.Host>(mut r: Realm, host: H) -> sangre_js.binding.Collected {
+    let _ = r
+    let _ = host
+    sangre_js.binding.Collected { freed_bytes: 0 }
+}
+
+/// Console output collected by the realm, for tests and the CLI.
+pub fn Realm.output(r: Realm) -> Vec<str> { r.it.rt.output.clone() }

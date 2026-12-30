@@ -27,7 +27,7 @@ pub struct Property {
 }
 
 @derive(Copy, Eq)
-pub enum ObjClass { Ordinary, Array, Function, Arguments, Error }
+pub enum ObjClass { Ordinary, Array, Function, Arguments, Error, Wrapper, StyleDecl, ClassList, EventObj, Promise, Response }
 
 /// A user function or a native built-in.
 pub enum Callable {
@@ -62,6 +62,38 @@ pub struct Obj {
     pub boxed: bool = false,
     /// Bound function data: target, bound this, bound args.
     pub bound: Option<(Value, Value, Vec<Value>)> = .None,
+    /// Node wrapped by this object, for DOM wrappers, style and classList objects.
+    pub node: Option<sangre_js.binding.NodeId> = .None,
+    /// Promise state: 0 pending, 1 fulfilled, 2 rejected.
+    pub pstate: u8 = 0,
+    pub presult: Value = .Undefined,
+    pub reactions: Vec<Reaction> = [],
+    /// Event state.
+    pub ev: Option<EventState> = .None,
+}
+
+pub struct EventState {
+    pub kind: str = "",
+    pub bubbles: bool = true,
+    pub cancelable: bool = true,
+    pub trusted: bool = false,
+    pub target: Option<sangre_js.binding.NodeId> = .None,
+    pub current: Option<sangre_js.binding.NodeId> = .None,
+    pub phase: u8 = 0,
+    pub stopped: bool = false,
+    pub stopped_now: bool = false,
+    pub prevented: bool = false,
+    pub in_dispatch: bool = false,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub button: i64 = 0,
+    pub key: str = "",
+    pub code: str = "",
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+    pub alt: bool = false,
+    pub meta: bool = false,
+    pub data: str = "",
 }
 
 @derive(Copy)

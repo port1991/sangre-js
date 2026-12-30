@@ -1,0 +1,327 @@
+namespace sangre_js
+
+pub fn Interp.host_children<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId) -> Vec<sangre_js.binding.NodeId> fails { Thrown } {
+    match try { host.children(n)? } {
+        .Ok(v) => v,
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+}
+
+pub fn Interp.host_parent<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { Thrown } {
+    match try { host.parent(n)? } {
+        .Ok(v) => v,
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+}
+
+pub fn Interp.host_attr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId, name: str) -> Option<str> fails { Thrown } {
+    match try { host.attr(n, name)? } {
+        .Ok(v) => v,
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+}
+
+pub fn Interp.host_tag<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId) -> str fails { Thrown } {
+    match try { host.tag_name(n)? } {
+        .Ok(v) => v,
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+}
+
+/// Side object for element.style or element.classList, one per wrapper property.
+pub fn Interp.side_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, owner: u32, key: str, n: sangre_js.binding.NodeId, style: bool) -> Value {
+    if it.rt.own(owner, key) is .Some(p) { return p.value }
+    let proto = if style { it.rt.dom.style_proto } else { it.rt.dom.class_list_proto }
+    let o = it.rt.new_object(.Some(proto))
+    it.rt.objects[o.to_u64()].class = if style { ObjClass.StyleDecl } else { ObjClass.ClassList }
+    it.rt.objects[o.to_u64()].node = .Some(n)
+    it.rt.define(owner, key, Property { value: .Obj(o), enumerable: false })
+    .Obj(o)
+}
+
+pub fn Interp.dom_get<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, this_val: Value) -> Value fails { Thrown } {
+    let key = it.accessor_name(mut host, fo)
+    let n = it.this_node(mut host, this_val)?
+    if key == "parentNode" {
+        let p = it.host_parent(mut host, n)?
+        return it.wrap_opt(mut host, p)
+    }
+    if key == "parentElement" {
+        let p = it.host_parent(mut host, n)?
+        if p is .Some(pp) {
+            let pk = it.kind_of(mut host, pp)?
+            if pk == .Element { return it.wrap_node(mut host, pp) }
+        }
+        return .Null
+    }
+    if key == "childNodes" {
+        let kids = it.host_children(mut host, n)?
+        return it.node_list(mut host, kids)
+    }
+    if key == "children" {
+        let out: Vec<sangre_js.binding.NodeId> = []
+        for c in it.host_children(mut host, n)? {
+            if it.kind_of(mut host, c)? == .Element { out.push(c) }
+        }
+        return it.node_list(mut host, out)
+    }
+    if key == "firstChild" || key == "lastChild" {
+        let kids = it.host_children(mut host, n)?
+        if kids.len() == 0 { return .Null }
+        if key == "firstChild" { return it.wrap_node(mut host, kids[0]) }
+        return it.wrap_node(mut host, kids[kids.len() - 1])
+    }
+    if key == "nextSibling" {
+        let s = match try { host.next_sibling(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.wrap_opt(mut host, s)
+    }
+    if key == "previousSibling" {
+        let s = match try { host.prev_sibling(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.wrap_opt(mut host, s)
+    }
+    if key == "textContent" {
+        let t = match try { host.text_content(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.rt.intern(t)
+    }
+    if key == "nodeType" {
+        let k = it.kind_of(mut host, n)?
+        if k == .Element { return .Num(1.0) }
+        if k == .Text { return .Num(3.0) }
+        if k == .Comment { return .Num(8.0) }
+        if k == .Document { return .Num(9.0) }
+        return .Num(11.0)
+    }
+    if key == "nodeName" || key == "tagName" {
+        let k = it.kind_of(mut host, n)?
+        if k == .Element { return it.rt.intern(upper(it.host_tag(mut host, n)?)) }
+        if k == .Text { return it.rt.intern("#text") }
+        if k == .Comment { return it.rt.intern("#comment") }
+        if k == .Document { return it.rt.intern("#document") }
+        return it.rt.intern("#document-fragment")
+    }
+    if key == "id" || key == "className" {
+        let a = if key == "id" { "id" } else { "class" }
+        if it.host_attr(mut host, n, a)? is .Some(s) { return it.rt.intern(s) }
+        return it.rt.intern("")
+    }
+    if key == "classList" {
+        if this_val is .Obj(o) { return it.side_object(mut host, o, "classList", n, false) }
+        return .Undefined
+    }
+    if key == "style" {
+        if this_val is .Obj(o) { return it.side_object(mut host, o, "style", n, true) }
+        return .Undefined
+    }
+    if key == "innerHTML" || key == "outerHTML" {
+        let s = match try { host.serialize(n, key == "outerHTML")? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.rt.intern(s)
+    }
+    if key == "value" {
+        let s = match try { host.form_value(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.rt.intern(s)
+    }
+    if key == "checked" {
+        let s = match try { host.checked(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Bool(s)
+    }
+    if key == "offsetWidth" || key == "offsetHeight" || key == "offsetLeft" || key == "offsetTop" || key == "clientWidth" || key == "clientHeight" || key == "scrollWidth" || key == "scrollHeight" {
+        let m = match try { host.metrics(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        if key == "offsetWidth" { return .Num(m.offset_width) }
+        if key == "offsetHeight" { return .Num(m.offset_height) }
+        if key == "offsetLeft" { return .Num(m.offset_left) }
+        if key == "offsetTop" { return .Num(m.offset_top) }
+        if key == "clientWidth" { return .Num(m.client_width) }
+        if key == "clientHeight" { return .Num(m.client_height) }
+        if key == "scrollWidth" { return .Num(m.scroll_width) }
+        return .Num(m.scroll_height)
+    }
+    .Undefined
+}
+
+pub fn Interp.dom_set<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, this_val: Value, v: Value) -> () fails { Thrown } {
+    let key = it.accessor_name(mut host, fo)
+    let n = it.this_node(mut host, this_val)?
+    if key == "textContent" {
+        let s = if v is .Null { "" } else { it.to_string(mut host, v)? }
+        match try { host.set_text_content(n, s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return
+    }
+    if key == "innerHTML" {
+        let s = it.to_string(mut host, v)?
+        match try { host.set_inner_html(n, s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return
+    }
+    if key == "id" || key == "className" {
+        let s = it.to_string(mut host, v)?
+        let a = if key == "id" { "id" } else { "class" }
+        match try { host.set_attr(n, a, s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return
+    }
+    if key == "value" {
+        let s = it.to_string(mut host, v)?
+        match try { host.set_form_value(n, s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return
+    }
+    if key == "checked" {
+        let b = to_boolean(it.rt, v)
+        match try { host.set_checked(n, b)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return
+    }
+    if key == "classList" {
+        let s = it.to_string(mut host, v)?
+        match try { host.set_attr(n, "class", s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+    }
+}
+
+/// element.style.prop reads and writes, and element.style.cssText.
+pub fn Interp.style_access<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    let n = it.this_node(mut host, this_val)?
+    let prop = it.accessor_name(mut host, fo)
+    if id == D_STYLE_GET {
+        if prop == "cssText" {
+            if it.host_attr(mut host, n, "style")? is .Some(s) { return it.rt.intern(s) }
+            return it.rt.intern("")
+        }
+        let s = match try { host.inline_style(n, css_name(prop))? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.rt.intern(s)
+    }
+    let v = Interp.arg(args, 0)
+    let s = if v is .Undefined || v is .Null { "" } else { it.to_string(mut host, v)? }
+    if prop == "cssText" {
+        match try { host.set_attr(n, "style", s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Undefined
+    }
+    match try { host.set_inline_style(n, css_name(prop), s)? } {
+        .Ok(_) => {},
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+    .Undefined
+}
+
+/// Style properties are dynamic: intercept reads and writes on style objects.
+pub fn Interp.style_lookup<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, key: str) -> Option<Value> fails { Thrown } {
+    if it.rt.objects[o.to_u64()].class != .StyleDecl { return .None }
+    if it.rt.has_own(o, key) { return .None }
+    if it.rt.find_prop(it.rt.dom.style_proto, key) is .Some(_) { return .None }
+    if array_index(key) is .Some(_) { return .None }
+    if it.rt.objects[o.to_u64()].node is .Some(n) {
+        if !host.is_alive(n) { fail it.dom_exception(mut host, "InvalidStateError", "the node has been destroyed") }
+        let s = match try { host.inline_style(n, css_name(key))? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Some(it.rt.intern(s))
+    }
+    .None
+}
+
+pub fn Interp.style_store<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, key: str, v: Value) -> bool fails { Thrown } {
+    if it.rt.objects[o.to_u64()].class != .StyleDecl { return false }
+    if it.rt.objects[o.to_u64()].node is .Some(n) {
+        if !host.is_alive(n) { fail it.dom_exception(mut host, "InvalidStateError", "the node has been destroyed") }
+        let s = if v is .Undefined || v is .Null { "" } else { it.to_string(mut host, v)? }
+        if key == "cssText" {
+            match try { host.set_attr(n, "style", s)? } {
+                .Ok(_) => {},
+                .Err(e) => fail it.host_fail(mut host, e),
+            }
+            return true
+        }
+        match try { host.set_inline_style(n, css_name(key), s)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return true
+    }
+    false
+}
+
+pub fn Interp.class_list_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    let n = it.this_node(mut host, this_val)?
+    let mut_classes = ""
+    if it.host_attr(mut host, n, "class")? is .Some(s) { mut_classes = s }
+    let classes = class_names(mut_classes)
+    if id == D_CL_ADD || id == D_CL_REMOVE {
+        let list = classes
+        for a in args {
+            let name = it.to_string(mut host, a)?
+            if name == "" { fail it.dom_exception(mut host, "SyntaxError", "the token cannot be empty") }
+            let has = list.contains(name)
+            if id == D_CL_ADD && !has { list.push(name.clone()) }
+            if id == D_CL_REMOVE && has {
+                let next: Vec<str> = []
+                for c in list { if c != name { next.push(c.clone()) } }
+                list = next
+            }
+        }
+        match try { host.set_attr(n, "class", join_classes(list))? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Undefined
+    }
+    let name = it.to_string(mut host, Interp.arg(args, 0))?
+    let has = classes.contains(name)
+    if id == D_CL_CONTAINS { return .Bool(has) }
+    // toggle
+    let list = classes
+    let force = Interp.arg(args, 1)
+    let on = !has
+    if !(force is .Undefined) { on = to_boolean(it.rt, force) }
+    if on && !has { list.push(name.clone()) }
+    if !on && has {
+        let next: Vec<str> = []
+        for c in list { if c != name { next.push(c.clone()) } }
+        list = next
+    }
+    match try { host.set_attr(n, "class", join_classes(list))? } {
+        .Ok(_) => {},
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+    .Bool(on)
+}

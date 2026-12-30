@@ -1,0 +1,242 @@
+namespace sangre_js
+
+// DOM native ids start at 200.
+priv const D_GET_BY_ID: u32 = 200
+priv const D_QUERY: u32 = 201
+priv const D_QUERY_ALL: u32 = 202
+priv const D_CREATE_ELEMENT: u32 = 203
+priv const D_CREATE_TEXT: u32 = 204
+priv const D_DOC_GET: u32 = 205
+priv const D_APPEND: u32 = 210
+priv const D_INSERT_BEFORE: u32 = 211
+priv const D_REMOVE_CHILD: u32 = 212
+priv const D_REMOVE: u32 = 213
+priv const D_ADD_LISTENER: u32 = 214
+priv const D_REMOVE_LISTENER: u32 = 215
+priv const D_DISPATCH: u32 = 216
+priv const D_MATCHES: u32 = 217
+priv const D_CLOSEST: u32 = 218
+priv const D_GET_ATTR: u32 = 219
+priv const D_SET_ATTR: u32 = 220
+priv const D_REMOVE_ATTR: u32 = 221
+priv const D_HAS_ATTR: u32 = 222
+priv const D_GET_RECT: u32 = 223
+priv const D_CONTAINS: u32 = 224
+priv const D_CLONE: u32 = 225
+priv const D_NODE_GET: u32 = 230
+priv const D_NODE_SET: u32 = 231
+priv const D_STYLE_GET: u32 = 232
+priv const D_STYLE_SET: u32 = 233
+priv const D_CL_ADD: u32 = 234
+priv const D_CL_REMOVE: u32 = 235
+priv const D_CL_TOGGLE: u32 = 236
+priv const D_CL_CONTAINS: u32 = 237
+priv const D_EV_PREVENT: u32 = 240
+priv const D_EV_STOP: u32 = 241
+priv const D_EV_STOP_NOW: u32 = 242
+priv const D_EVENT_CTOR: u32 = 243
+priv const D_EV_GET: u32 = 244
+priv const D_SET_TIMEOUT: u32 = 250
+priv const D_SET_INTERVAL: u32 = 251
+priv const D_CLEAR_TIMER: u32 = 252
+priv const D_RAF: u32 = 253
+priv const D_QUEUE_MICRO: u32 = 254
+priv const D_FETCH: u32 = 255
+priv const D_PROMISE_CTOR: u32 = 260
+priv const D_PROMISE_THEN: u32 = 261
+priv const D_PROMISE_CATCH: u32 = 262
+priv const D_PROMISE_FINALLY: u32 = 263
+priv const D_PROMISE_RESOLVE: u32 = 264
+priv const D_PROMISE_REJECT: u32 = 265
+priv const D_RESOLVER: u32 = 266
+priv const D_REJECTER: u32 = 267
+priv const D_RESP_TEXT: u32 = 270
+priv const D_RESP_JSON: u32 = 271
+priv const D_RESP_GET: u32 = 272
+
+/// Turns a host error into a JavaScript exception.
+pub fn Interp.host_fail<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, e: sangre_js.binding.HostError) -> Thrown {
+    match e {
+        .Stale { node } => {
+            let _ = node
+            it.dom_exception(mut host, "InvalidStateError", "the node has been destroyed")
+        },
+        .NotFound { what } => it.dom_exception(mut host, "NotFoundError", what),
+        .Hierarchy { why } => it.dom_exception(mut host, "HierarchyRequestError", why),
+        .InvalidSelector { selector } => it.dom_exception(mut host, "SyntaxError", selector),
+        .InvalidName { name } => it.dom_exception(mut host, "InvalidCharacterError", name),
+        .Refused { why } => it.dom_exception(mut host, "NotAllowedError", why),
+        .Limit { what } => it.dom_exception(mut host, "QuotaExceededError", what),
+    }
+}
+
+pub fn Interp.dom_exception<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, name: str, message: str) -> Thrown {
+    let o = it.rt.new_object(.Some(it.rt.error_protos[0]))
+    it.rt.objects[o.to_u64()].class = .Error
+    let m = it.rt.intern(message)
+    let n = it.rt.intern(name)
+    it.rt.define(o, "message", Property { value: m, enumerable: false })
+    it.rt.define(o, "name", Property { value: n, enumerable: false })
+    Thrown { value: .Obj(o) }
+}
+
+pub fn Interp.accessor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: u32, name: str, getter: u32, setter: u32) {
+    let g = it.rt.native(name, getter, 0, false)
+    let s = if setter == 0 { Value.Undefined } else { Value.Obj(it.rt.native(name, setter, 1, false)) }
+    it.rt.define(target, name, Property { kind: .Accessor, getter: .Obj(g), setter: s, enumerable: true })
+}
+
+/// Installs window, document and the DOM prototypes.
+pub fn Interp.install_dom<H: sangre_js.binding.Host>(mut it: Interp, mut host: H) {
+    it.rt.dom.enabled = true
+    let et = it.rt.new_object(.Some(it.rt.object_proto))
+    let np = it.rt.new_object(.Some(et))
+    let ep = it.rt.new_object(.Some(np))
+    let dp = it.rt.new_object(.Some(np))
+    let tp = it.rt.new_object(.Some(np))
+    it.rt.dom.event_target_proto = et
+    it.rt.dom.node_proto = np
+    it.rt.dom.element_proto = ep
+    it.rt.dom.document_proto = dp
+    it.rt.dom.text_proto = tp
+    it.rt.dom.style_proto = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.dom.class_list_proto = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.dom.event_proto = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.dom.node_list_proto = it.rt.new_object(.Some(it.rt.array_proto))
+
+    let _ = it.rt.method(et, "addEventListener", D_ADD_LISTENER, 2)
+    let _ = it.rt.method(et, "removeEventListener", D_REMOVE_LISTENER, 2)
+    let _ = it.rt.method(et, "dispatchEvent", D_DISPATCH, 1)
+
+    let _ = it.rt.method(np, "appendChild", D_APPEND, 1)
+    let _ = it.rt.method(np, "insertBefore", D_INSERT_BEFORE, 2)
+    let _ = it.rt.method(np, "removeChild", D_REMOVE_CHILD, 1)
+    let _ = it.rt.method(np, "remove", D_REMOVE, 0)
+    let _ = it.rt.method(np, "contains", D_CONTAINS, 1)
+    let _ = it.rt.method(np, "cloneNode", D_CLONE, 1)
+    for k in ["parentNode", "parentElement", "childNodes", "firstChild", "lastChild", "nextSibling", "previousSibling", "textContent", "nodeType", "nodeName"] {
+        it.accessor(mut host, np, k, D_NODE_GET, D_NODE_SET)
+    }
+
+    let _ = it.rt.method(ep, "getAttribute", D_GET_ATTR, 1)
+    let _ = it.rt.method(ep, "setAttribute", D_SET_ATTR, 2)
+    let _ = it.rt.method(ep, "removeAttribute", D_REMOVE_ATTR, 1)
+    let _ = it.rt.method(ep, "hasAttribute", D_HAS_ATTR, 1)
+    let _ = it.rt.method(ep, "matches", D_MATCHES, 1)
+    let _ = it.rt.method(ep, "closest", D_CLOSEST, 1)
+    let _ = it.rt.method(ep, "getBoundingClientRect", D_GET_RECT, 0)
+    let _ = it.rt.method(ep, "querySelector", D_QUERY, 1)
+    let _ = it.rt.method(ep, "querySelectorAll", D_QUERY_ALL, 1)
+    for k in ["children", "tagName", "id", "className", "classList", "style", "innerHTML", "outerHTML", "value", "checked", "offsetWidth", "offsetHeight", "offsetLeft", "offsetTop", "clientWidth", "clientHeight", "scrollWidth", "scrollHeight"] {
+        it.accessor(mut host, ep, k, D_NODE_GET, D_NODE_SET)
+    }
+
+    let _ = it.rt.method(dp, "getElementById", D_GET_BY_ID, 1)
+    let _ = it.rt.method(dp, "querySelector", D_QUERY, 1)
+    let _ = it.rt.method(dp, "querySelectorAll", D_QUERY_ALL, 1)
+    let _ = it.rt.method(dp, "createElement", D_CREATE_ELEMENT, 1)
+    let _ = it.rt.method(dp, "createTextNode", D_CREATE_TEXT, 1)
+    it.accessor(mut host, dp, "body", D_DOC_GET, 0)
+    it.accessor(mut host, dp, "documentElement", D_DOC_GET, 0)
+    it.accessor(mut host, dp, "head", D_DOC_GET, 0)
+
+    let sp = it.rt.dom.style_proto
+    let _ = sp
+    let cl = it.rt.dom.class_list_proto
+    let _ = it.rt.method(cl, "add", D_CL_ADD, 1)
+    let _ = it.rt.method(cl, "remove", D_CL_REMOVE, 1)
+    let _ = it.rt.method(cl, "toggle", D_CL_TOGGLE, 1)
+    let _ = it.rt.method(cl, "contains", D_CL_CONTAINS, 1)
+
+    let evp = it.rt.dom.event_proto
+    let _ = it.rt.method(evp, "preventDefault", D_EV_PREVENT, 0)
+    let _ = it.rt.method(evp, "stopPropagation", D_EV_STOP, 0)
+    let _ = it.rt.method(evp, "stopImmediatePropagation", D_EV_STOP_NOW, 0)
+    for k in ["type", "bubbles", "cancelable", "isTrusted", "defaultPrevented", "eventPhase", "target", "srcElement", "currentTarget", "clientX", "clientY", "pageX", "pageY", "button", "key", "code", "ctrlKey", "shiftKey", "altKey", "metaKey", "data"] {
+        it.accessor(mut host, evp, k, D_EV_GET, 0)
+    }
+    let evc = it.rt.native("Event", D_EVENT_CTOR, 1, true)
+    it.rt.define(evc, "prototype", Property { value: .Obj(evp), writable: false, enumerable: false, configurable: false })
+    it.rt.define(evp, "constructor", Property { value: .Obj(evc), enumerable: false })
+    it.rt.global_var("Event", .Obj(evc))
+
+    // timers, microtasks, fetch
+    let g = it.rt.global
+    let _ = it.rt.method(g, "setTimeout", D_SET_TIMEOUT, 2)
+    let _ = it.rt.method(g, "setInterval", D_SET_INTERVAL, 2)
+    let _ = it.rt.method(g, "clearTimeout", D_CLEAR_TIMER, 1)
+    let _ = it.rt.method(g, "clearInterval", D_CLEAR_TIMER, 1)
+    let _ = it.rt.method(g, "requestAnimationFrame", D_RAF, 1)
+    let _ = it.rt.method(g, "queueMicrotask", D_QUEUE_MICRO, 1)
+    let _ = it.rt.method(g, "fetch", D_FETCH, 1)
+
+    let pp = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.dom.promise_proto = pp
+    let _ = it.rt.method(pp, "then", D_PROMISE_THEN, 2)
+    let _ = it.rt.method(pp, "catch", D_PROMISE_CATCH, 1)
+    let _ = it.rt.method(pp, "finally", D_PROMISE_FINALLY, 1)
+    let pc = it.rt.native("Promise", D_PROMISE_CTOR, 1, true)
+    it.rt.define(pc, "prototype", Property { value: .Obj(pp), writable: false, enumerable: false, configurable: false })
+    it.rt.define(pp, "constructor", Property { value: .Obj(pc), enumerable: false })
+    let _ = it.rt.method(pc, "resolve", D_PROMISE_RESOLVE, 1)
+    let _ = it.rt.method(pc, "reject", D_PROMISE_REJECT, 1)
+    it.rt.global_var("Promise", .Obj(pc))
+
+    let rp = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.dom.response_proto = rp
+    let _ = it.rt.method(rp, "text", D_RESP_TEXT, 0)
+    let _ = it.rt.method(rp, "json", D_RESP_JSON, 0)
+    for k in ["status", "ok", "url", "statusText", "redirected"] {
+        it.accessor(mut host, rp, k, D_RESP_GET, 0)
+    }
+
+    // window and document
+    it.rt.define(g, "window", Property { value: .Obj(g), enumerable: false })
+    it.rt.objects[g.to_u64()].proto = .Some(et)
+    let doc = host.document()
+    let dw = it.wrap_node(mut host, doc)
+    it.rt.define(g, "document", Property { value: dw, enumerable: false })
+}
+
+/// Returns the wrapper for a node, creating it on first use.
+pub fn Interp.wrap_node<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId) -> Value {
+    for (id, obj) in it.rt.dom.wrappers {
+        if node_eq(id, n) { return .Obj(obj) }
+    }
+    let k = try { host.kind(n)? }
+    let proto = it.rt.dom.node_proto
+    if k is .Ok(kind) {
+        if kind == .Document { proto = it.rt.dom.document_proto }
+        else if kind == .Element { proto = it.rt.dom.element_proto }
+        else if kind == .Text { proto = it.rt.dom.text_proto }
+    }
+    let o = it.rt.new_object(.Some(proto))
+    it.rt.objects[o.to_u64()].class = .Wrapper
+    it.rt.objects[o.to_u64()].node = .Some(n)
+    it.rt.dom.wrappers.push((n, o))
+    .Obj(o)
+}
+
+pub fn Interp.wrap_opt<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: Option<sangre_js.binding.NodeId>) -> Value {
+    if n is .Some(id) { return it.wrap_node(mut host, id) }
+    .Null
+}
+
+/// Node id of a wrapper, or a TypeError.
+pub fn Interp.this_node<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> sangre_js.binding.NodeId fails { Thrown } {
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].node is .Some(n) {
+            if it.rt.objects[o.to_u64()].class == .Wrapper || it.rt.objects[o.to_u64()].class == .StyleDecl || it.rt.objects[o.to_u64()].class == .ClassList {
+                if !host.is_alive(n) {
+                    fail it.dom_exception(mut host, "InvalidStateError", "the node has been destroyed")
+                }
+                return n
+            }
+        }
+    }
+    fail it.type_error(mut host, "called on an object that is not a DOM node")
+}
+
+pub fn Interp.arg_node<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> sangre_js.binding.NodeId fails { Thrown } {
+    it.this_node(mut host, v)?
+}

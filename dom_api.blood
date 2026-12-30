@@ -1,0 +1,323 @@
+namespace sangre_js
+
+fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u = c.to_u64()
+        if u >= 65 && u <= 90 {
+            out.push_char(as_char((u + 32).to_u32()))
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+fn upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u = c.to_u64()
+        if u >= 97 && u <= 122 {
+            out.push_char(as_char((u - 32).to_u32()))
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Splits a class attribute into class names.
+fn class_names(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{c}' {
+            if cur != "" { out.push(cur.clone()); cur = "" }
+        } else {
+            cur.push_char(c)
+        }
+    }
+    if cur != "" { out.push(cur) }
+    out
+}
+
+fn join_classes(xs: Vec<str>) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(" ") }
+        out.push(xs[i])
+    }
+    out
+}
+
+/// camelCase style property to CSS name: backgroundColor -> background-color.
+fn css_name(p: str) -> str {
+    if p.starts_with("--") { return p.clone() }
+    let out = ""
+    for c in p.chars() {
+        let u = c.to_u64()
+        if u >= 65 && u <= 90 {
+            out.push("-")
+            out.push_char(as_char((u + 32).to_u32()))
+        } else {
+            out.push_char(c)
+        }
+    }
+    if out == "css-float" { return "float" }
+    out
+}
+
+pub fn Interp.node_list<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, nodes: Vec<sangre_js.binding.NodeId>) -> Value {
+    let a = it.new_array(mut host)
+    let i: u64 = 0
+    for n in nodes {
+        let w = it.wrap_node(mut host, n)
+        it.rt.put_own(a, Interp.idx_key(i), w)
+        i = i + 1
+    }
+    it.set_array_length(mut host, a, i)
+    .Obj(a)
+}
+
+pub fn Interp.kind_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId) -> sangre_js.binding.NodeKind fails { Thrown } {
+    match try { host.kind(n)? } {
+        .Ok(k) => k,
+        .Err(e) => fail it.host_fail(mut host, e),
+    }
+}
+
+/// DOM methods and accessors.
+pub fn Interp.dom_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    let a1 = Interp.arg(args, 1)
+
+    // ---------------------------------------------------------- document
+    if id == D_GET_BY_ID {
+        let key = it.to_string(mut host, a0)?
+        if host.by_id(key) is .Some(n) { return it.wrap_node(mut host, n) }
+        return .Null
+    }
+    if id == D_QUERY || id == D_QUERY_ALL {
+        let root = it.this_node(mut host, this_val)?
+        let sel = it.to_string(mut host, a0)?
+        let found = match try { host.query(root, sel, id == D_QUERY)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        if id == D_QUERY {
+            if found.len() > 0 { return it.wrap_node(mut host, found[0]) }
+            return .Null
+        }
+        return it.node_list(mut host, found)
+    }
+    if id == D_CREATE_ELEMENT {
+        let tag = lower(it.to_string(mut host, a0)?)
+        let n = match try { host.create_element(tag)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.wrap_node(mut host, n)
+    }
+    if id == D_CREATE_TEXT {
+        let t = it.to_string(mut host, a0)?
+        let n = match try { host.create_text(t)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.wrap_node(mut host, n)
+    }
+    if id == D_DOC_GET {
+        let doc = it.this_node(mut host, this_val)?
+        let kids = match try { host.children(doc)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        let want = it.accessor_name(mut host, fo)
+        let mut_root: Option<sangre_js.binding.NodeId> = .None
+        for c in kids {
+            if it.kind_of(mut host, c)? == .Element {
+                mut_root = .Some(c)
+                break
+            }
+        }
+        if want == "documentElement" { return it.wrap_opt(mut host, mut_root) }
+        if mut_root is .Some(root) {
+            let rk = match try { host.children(root)? } {
+                .Ok(v) => v,
+                .Err(e) => fail it.host_fail(mut host, e),
+            }
+            for c in rk {
+                if it.kind_of(mut host, c)? == .Element {
+                    let t = match try { host.tag_name(c)? } {
+                        .Ok(v) => lower(v),
+                        .Err(e) => fail it.host_fail(mut host, e),
+                    }
+                    if t == want { return it.wrap_node(mut host, c) }
+                }
+            }
+        }
+        return .Null
+    }
+
+    // ---------------------------------------------------------- tree mutation
+    if id == D_APPEND || id == D_INSERT_BEFORE {
+        let parent = it.this_node(mut host, this_val)?
+        let child = it.arg_node(mut host, a0)?
+        let before: Option<sangre_js.binding.NodeId> = .None
+        if id == D_INSERT_BEFORE && !(a1 is .Undefined || a1 is .Null) {
+            before = .Some(it.arg_node(mut host, a1)?)
+        }
+        match try { host.insert(parent, child, before)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return a0
+    }
+    if id == D_REMOVE_CHILD {
+        let parent = it.this_node(mut host, this_val)?
+        let child = it.arg_node(mut host, a0)?
+        match try { host.remove(parent, child)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return a0
+    }
+    if id == D_REMOVE {
+        let n = it.this_node(mut host, this_val)?
+        let p = match try { host.parent(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        if p is .Some(parent) {
+            match try { host.remove(parent, n)? } {
+                .Ok(_) => {},
+                .Err(e) => fail it.host_fail(mut host, e),
+            }
+        }
+        return .Undefined
+    }
+    if id == D_CONTAINS {
+        let n = it.this_node(mut host, this_val)?
+        if a0 is .Null || a0 is .Undefined { return .Bool(false) }
+        let other = it.arg_node(mut host, a0)?
+        let cur: Option<sangre_js.binding.NodeId> = .Some(other)
+        while cur is .Some(c) {
+            if node_eq(c, n) { return .Bool(true) }
+            cur = match try { host.parent(c)? } {
+                .Ok(v) => v,
+                .Err(e) => fail it.host_fail(mut host, e),
+            }
+        }
+        return .Bool(false)
+    }
+    if id == D_CLONE {
+        let n = it.this_node(mut host, this_val)?
+        let deep = to_boolean(it.rt, a0)
+        let c = match try { host.clone_node(n, deep)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return it.wrap_node(mut host, c)
+    }
+
+    // ---------------------------------------------------------- attributes
+    if id == D_GET_ATTR {
+        let n = it.this_node(mut host, this_val)?
+        let name = lower(it.to_string(mut host, a0)?)
+        let v = match try { host.attr(n, name)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        if v is .Some(s) { return it.rt.intern(s) }
+        return .Null
+    }
+    if id == D_SET_ATTR {
+        let n = it.this_node(mut host, this_val)?
+        let name = lower(it.to_string(mut host, a0)?)
+        let v = it.to_string(mut host, a1)?
+        match try { host.set_attr(n, name, v)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Undefined
+    }
+    if id == D_REMOVE_ATTR {
+        let n = it.this_node(mut host, this_val)?
+        let name = lower(it.to_string(mut host, a0)?)
+        match try { host.remove_attr(n, name)? } {
+            .Ok(_) => {},
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Undefined
+    }
+    if id == D_HAS_ATTR {
+        let n = it.this_node(mut host, this_val)?
+        let name = lower(it.to_string(mut host, a0)?)
+        let v = match try { host.attr(n, name)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        return .Bool(v is .Some(_))
+    }
+    if id == D_MATCHES || id == D_CLOSEST {
+        let n = it.this_node(mut host, this_val)?
+        let sel = it.to_string(mut host, a0)?
+        let cur: Option<sangre_js.binding.NodeId> = .Some(n)
+        while cur is .Some(c) {
+            if it.kind_of(mut host, c)? == .Element {
+                let m = match try { host.matches(c, sel)? } {
+                    .Ok(v) => v,
+                    .Err(e) => fail it.host_fail(mut host, e),
+                }
+                if m {
+                    if id == D_MATCHES { return .Bool(true) }
+                    return it.wrap_node(mut host, c)
+                }
+            }
+            if id == D_MATCHES { return .Bool(false) }
+            cur = match try { host.parent(c)? } {
+                .Ok(v) => v,
+                .Err(e) => fail it.host_fail(mut host, e),
+            }
+        }
+        if id == D_MATCHES { return .Bool(false) }
+        return .Null
+    }
+    if id == D_GET_RECT {
+        let n = it.this_node(mut host, this_val)?
+        let m = match try { host.metrics(n)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        let o = it.rt.new_object(.Some(it.rt.object_proto))
+        it.rt.put_own(o, "x", .Num(m.rect.x))
+        it.rt.put_own(o, "y", .Num(m.rect.y))
+        it.rt.put_own(o, "width", .Num(m.rect.w))
+        it.rt.put_own(o, "height", .Num(m.rect.h))
+        it.rt.put_own(o, "left", .Num(m.rect.x))
+        it.rt.put_own(o, "top", .Num(m.rect.y))
+        it.rt.put_own(o, "right", .Num(m.rect.x + m.rect.w))
+        it.rt.put_own(o, "bottom", .Num(m.rect.y + m.rect.h))
+        return .Obj(o)
+    }
+    if id == D_NODE_GET { return it.dom_get(mut host, fo, this_val)? }
+    if id == D_NODE_SET {
+        it.dom_set(mut host, fo, this_val, a0)?
+        return .Undefined
+    }
+    if id == D_STYLE_GET || id == D_STYLE_SET { return it.style_access(mut host, id, fo, this_val, args)? }
+    if id >= D_CL_ADD && id <= D_CL_CONTAINS { return it.class_list_native(mut host, id, this_val, args)? }
+    if (id >= D_ADD_LISTENER && id <= D_DISPATCH) || (id >= D_EV_PREVENT && id <= D_EV_GET) { return it.event_native(mut host, id, fo, this_val, args)? }
+    if id >= D_SET_TIMEOUT && id <= D_RESP_GET { return it.async_native(mut host, id, fo, this_val, args)? }
+    fail it.type_error(mut host, "unknown DOM function")
+}
+
+/// Name of the accessor a getter or setter native belongs to.
+pub fn Interp.accessor_name<H: sangre_js.binding.Host>(it: Interp, mut host: H, fo: u32) -> str {
+    if it.rt.objects[fo.to_u64()].callable.clone() is .Some(.Native { id, name }) {
+        let _ = id
+        return name
+    }
+    ""
+}
+

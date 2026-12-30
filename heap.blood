@@ -22,6 +22,7 @@ pub struct Rt {
     pub number_proto: u32 = 0,
     pub boolean_proto: u32 = 0,
     pub error_protos: Vec<u32> = [],
+    pub dom: Dom = Dom {},
 }
 
 // ------------------------------------------------------------ strings

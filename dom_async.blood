@@ -1,0 +1,351 @@
+namespace sangre_js
+
+pub fn Interp.new_promise(mut it: Interp) -> u32 {
+    let o = it.rt.new_object(.Some(it.rt.dom.promise_proto))
+    it.rt.objects[o.to_u64()].class = .Promise
+    o
+}
+
+pub fn Value.obj_id(v: Value) -> u32 {
+    if v is .Obj(o) { return o }
+    0
+}
+
+/// Settles a pending promise. A promise fulfilled with another promise adopts its state.
+pub fn Interp.settle<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32, state: u8, value: Value) {
+    let _ = host
+    if it.rt.objects[p.to_u64()].pstate != 0 { return }
+    if state == 1 && value is .Obj(v) {
+        if it.rt.objects[v.to_u64()].class == .Promise {
+            if v == p {
+                it.rt.objects[p.to_u64()].pstate = 2
+                let e = it.rt.make_error(1, "chaining cycle detected for promise")
+                it.rt.objects[p.to_u64()].presult = e
+                it.rt.dom.jobs.push(.React { promise: p })
+                return
+            }
+            // forward: when v settles, settle p the same way
+            it.rt.objects[v.to_u64()].reactions.push(Reaction { child: p })
+            if it.rt.objects[v.to_u64()].pstate != 0 {
+                it.rt.dom.jobs.push(.React { promise: v })
+            }
+            // mark p as resolved-but-waiting by leaving it pending; it cannot be resolved again
+            it.rt.objects[p.to_u64()].pstate = 3
+            return
+        }
+    }
+    it.rt.objects[p.to_u64()].pstate = state
+    it.rt.objects[p.to_u64()].presult = value
+    it.rt.dom.jobs.push(.React { promise: p })
+}
+
+pub fn Interp.run_reactions<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, p: u32) -> Vec<Thrown> {
+    let errors: Vec<Thrown> = []
+    let state = it.rt.objects[p.to_u64()].pstate
+    if state == 0 || state == 3 { return errors }
+    let value = it.rt.objects[p.to_u64()].presult
+    let rs = it.rt.objects[p.to_u64()].reactions.clone()
+    it.rt.objects[p.to_u64()].reactions = []
+    for r in rs {
+        let handler = if state == 1 { r.on_ok } else { r.on_err }
+        if r.child != 0 && !(handler is .Obj(_)) {
+            let c = r.child
+            if it.rt.objects[c.to_u64()].pstate == 3 { it.rt.objects[c.to_u64()].pstate = 0 }
+            it.settle(mut host, c, state, value)
+            continue
+        }
+        if handler is .Obj(_) {
+            let res = try { it.call_value(mut host, handler, .Undefined, [value])? }
+            if r.child != 0 {
+                let c = r.child
+                if it.rt.objects[c.to_u64()].pstate == 3 { it.rt.objects[c.to_u64()].pstate = 0 }
+                match res {
+                    .Ok(v) => it.settle(mut host, c, 1, v),
+                    .Err(t) => it.settle(mut host, c, 2, t.value),
+                }
+            }
+        } else if r.child == 0 {
+            // unhandled rejection: ignored
+        }
+    }
+    errors
+}
+
+pub fn Job.clone_job(j: Job) -> Job {
+    match j {
+        .Call { f, args } => {
+            let a: Vec<Value> = []
+            for x in args { a.push(x) }
+            Job.Call { f, args: a }
+        },
+        .React { promise } => Job.React { promise },
+    }
+}
+
+pub fn Interp.drain_jobs<H: sangre_js.binding.Host>(mut it: Interp, mut host: H) -> Vec<Thrown> {
+    let errors: Vec<Thrown> = []
+    let guard: u64 = 0
+    while it.rt.dom.jobs.len() > 0 && guard < 1000000 {
+        guard = guard + 1
+        let job = it.rt.dom.jobs[0].clone_job()
+        let rest: Vec<Job> = []
+        for i in 1..it.rt.dom.jobs.len() { rest.push(it.rt.dom.jobs[i].clone_job()) }
+        it.rt.dom.jobs = rest
+        match job {
+            .Call { f, args } => {
+                let r = try { it.call_value(mut host, f, .Undefined, args)? }
+                if r is .Err(t) { errors.push(t.clone()) }
+            },
+            .React { promise } => {
+                for t in it.run_reactions(mut host, promise) { errors.push(t.clone()) }
+            },
+        }
+    }
+    errors
+}
+
+/// Registers a callback and returns its id.
+pub fn Interp.add_callback(mut it: Interp, f: Value) -> sangre_js.binding.CallbackId {
+    for i in 0..it.rt.dom.callbacks.len() {
+        if !it.rt.dom.callbacks[i].live {
+            let g = it.rt.dom.callbacks[i].generation
+            it.rt.dom.callbacks[i] = CallbackSlot { func: f, generation: g, live: true }
+            return sangre_js.binding.CallbackId { index: i.to_u32(), generation: g }
+        }
+    }
+    it.rt.dom.callbacks.push(CallbackSlot { func: f, generation: 0, live: true })
+    sangre_js.binding.CallbackId { index: (it.rt.dom.callbacks.len() - 1).to_u32(), generation: 0 }
+}
+
+pub fn Interp.callback_fn(it: Interp, cb: sangre_js.binding.CallbackId) -> Value {
+    if cb.index.to_u64() < it.rt.dom.callbacks.len() {
+        let s = it.rt.dom.callbacks[cb.index.to_u64()]
+        if s.live && s.generation == cb.generation { return s.func }
+    }
+    .Undefined
+}
+
+pub fn Interp.async_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    let a1 = Interp.arg(args, 1)
+    if id == D_SET_TIMEOUT || id == D_SET_INTERVAL {
+        if !(a0 is .Obj(_)) { fail it.type_error(mut host, "callback must be a function") }
+        let delay = 0.0
+        if !(a1 is .Undefined) { delay = it.to_number(mut host, a1)? }
+        if std.f64.is_nan(delay) || delay < 0.0 { delay = 0.0 }
+        let cb = it.add_callback(a0)
+        let t = match try { host.set_timer(cb, delay.to_u64(), id == D_SET_INTERVAL)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        it.rt.dom.timers.push(TimerRec { id: t, cb, repeat: id == D_SET_INTERVAL, interval: id == D_SET_INTERVAL })
+        return .Num(t.v.to_f64())
+    }
+    if id == D_CLEAR_TIMER {
+        let n = it.to_number(mut host, a0)?
+        if std.f64.is_nan(n) || n < 0.0 { return .Undefined }
+        let tid = sangre_js.binding.TimerId { v: n.to_u64() }
+        for i in 0..it.rt.dom.timers.len() {
+            if it.rt.dom.timers[i].id.v == tid.v && !it.rt.dom.timers[i].cleared {
+                it.rt.dom.timers[i].cleared = true
+                host.clear_timer(tid)
+            }
+        }
+        return .Undefined
+    }
+    if id == D_RAF {
+        if !(a0 is .Obj(_)) { fail it.type_error(mut host, "callback must be a function") }
+        let cb = it.add_callback(a0)
+        let t = match try { host.request_frame(cb)? } {
+            .Ok(v) => v,
+            .Err(e) => fail it.host_fail(mut host, e),
+        }
+        it.rt.dom.timers.push(TimerRec { id: t, cb })
+        return .Num(t.v.to_f64())
+    }
+    if id == D_QUEUE_MICRO {
+        if !(a0 is .Obj(_)) { fail it.type_error(mut host, "queueMicrotask requires a function") }
+        it.rt.dom.jobs.push(.Call { f: a0, args: [] })
+        return .Undefined
+    }
+    if id == D_FETCH {
+        let req = sangre_js.binding.Request { url: "" }
+        if a0 is .Obj(o) {
+            if it.rt.objects[o.to_u64()].class == .Ordinary && it.rt.find_prop(o, "url") is .Some(_) {
+                let u = it.get_property(mut host, a0, "url")?
+                req.url = it.to_string(mut host, u)?
+            } else {
+                req.url = it.to_string(mut host, a0)?
+            }
+        } else {
+            req.url = it.to_string(mut host, a0)?
+        }
+        if a1 is .Obj(io) {
+            if it.rt.find_prop(io, "method") is .Some(_) { let m = it.get_property(mut host, a1, "method")?
+                req.method = upper(it.to_string(mut host, m)?) }
+            if it.rt.find_prop(io, "body") is .Some(_) {
+                let b = it.get_property(mut host, a1, "body")?
+                if !(b is .Undefined || b is .Null) {
+                    let s = it.to_string(mut host, b)?
+                    req.body = utf8_bytes(s)
+                }
+            }
+        }
+        let p = it.new_promise()
+        let rid = match try { host.fetch(req)? } {
+            .Ok(v) => v,
+            .Err(e) => {
+                let why = it.dom_exception(mut host, "NetworkError", "fetch failed")
+                it.settle(mut host, p, 2, why.value)
+                return .Obj(p)
+            },
+        }
+        it.rt.dom.fetches.push(FetchRec { id: rid, promise: p })
+        return .Obj(p)
+    }
+    if id == D_PROMISE_CTOR {
+        if !construct_flag(fo) { fail it.type_error(mut host, "Promise constructor cannot be invoked without 'new'") }
+        let p = it.new_promise()
+        let res = it.rt.native("resolve", D_RESOLVER, 1, false)
+        let rej = it.rt.native("reject", D_REJECTER, 1, false)
+        it.rt.objects[res.to_u64()].bound = .Some((.Obj(p), .Undefined, []))
+        it.rt.objects[rej.to_u64()].bound = .Some((.Obj(p), .Undefined, []))
+        let ex = Interp.arg(args, 0)
+        let r = try { it.call_value(mut host, ex, .Undefined, [.Obj(res), .Obj(rej)])? }
+        if r is .Err(t) { it.settle(mut host, p, 2, t.value) }
+        return .Obj(p)
+    }
+    if id == D_RESOLVER || id == D_REJECTER {
+        if it.rt.objects[fo.to_u64()].bound is .Some((target, bt, ba)) {
+            let _ = bt
+            let _ = ba
+            if target is .Obj(p) {
+                if it.rt.objects[p.to_u64()].pstate == 3 { return .Undefined }
+                it.settle(mut host, p, if id == D_RESOLVER { 1 } else { 2 }, a0)
+            }
+        }
+        return .Undefined
+    }
+    if id == D_PROMISE_RESOLVE || id == D_PROMISE_REJECT {
+        let p = it.new_promise()
+        it.settle(mut host, p, if id == D_PROMISE_RESOLVE { 1 } else { 2 }, a0)
+        return .Obj(p)
+    }
+    if id == D_PROMISE_THEN || id == D_PROMISE_CATCH || id == D_PROMISE_FINALLY {
+        if !(this_val is .Obj(_)) { fail it.type_error(mut host, "called on a non-promise") }
+        let p = if this_val is .Obj(x) { x } else { 0 }
+        if it.rt.objects[p.to_u64()].class != .Promise { fail it.type_error(mut host, "called on a non-promise") }
+        let child = it.new_promise()
+        let on_ok = a0
+        let on_err = a1
+        if id == D_PROMISE_CATCH { on_err = a0; on_ok = .Undefined }
+        if id == D_PROMISE_FINALLY {
+            on_ok = a0
+            on_err = a0
+        }
+        it.rt.objects[p.to_u64()].reactions.push(Reaction { on_ok, on_err, child })
+        if it.rt.objects[p.to_u64()].pstate != 0 && it.rt.objects[p.to_u64()].pstate != 3 {
+            it.rt.dom.jobs.push(.React { promise: p })
+        }
+        return .Obj(child)
+    }
+    if id == D_RESP_TEXT || id == D_RESP_JSON || id == D_RESP_GET {
+        return it.response_native(mut host, id, fo, this_val)?
+    }
+    .Undefined
+}
+
+priv fn construct_flag(fo: u32) -> bool {
+    let _ = fo
+    true
+}
+
+/// UTF-8 bytes of a string.
+pub fn utf8_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c.to_u64()
+        if c < 0x80 {
+            out.push(c.to_u8())
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        } else if c < 0x10000 {
+            out.push((0xE0 | (c >> 12)).to_u8())
+            out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            out.push((0xF0 | (c >> 18)).to_u8())
+            out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        }
+        i = i + d.len
+    }
+    out
+}
+
+pub fn utf8_decode(b: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i].to_u64()
+        let n: u64 = 1
+        if c >= 0xF0 { c = ((c & 7) << 18); n = 4 }
+        else if c >= 0xE0 { c = (c & 15) << 12; n = 3 }
+        else if c >= 0xC0 { c = (c & 31) << 6; n = 2 }
+        let k: u64 = 1
+        while k < n {
+            if i + k < b.len() { c = c | ((b[i + k].to_u64() & 0x3F) << (6 * (n - 1 - k))) }
+            k = k + 1
+        }
+        out.push_char(as_char(c.to_u32()))
+        i = i + n
+    }
+    out
+}
+
+pub fn Interp.make_response<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, r: sangre_js.binding.Response) -> Value {
+    let _ = host
+    let o = it.rt.new_object(.Some(it.rt.dom.response_proto))
+    it.rt.objects[o.to_u64()].class = .Response
+    let body = utf8_decode(r.body.clone())
+    it.rt.define(o, "__body", Property { value: it.rt.intern(body), enumerable: false })
+    it.rt.define(o, "__status", Property { value: .Num(r.status.to_f64()), enumerable: false })
+    it.rt.define(o, "__url", Property { value: it.rt.intern(r.url), enumerable: false })
+    it.rt.define(o, "__redirected", Property { value: .Bool(r.redirected), enumerable: false })
+    .Obj(o)
+}
+
+pub fn Interp.response_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value) -> Value fails { Thrown } {
+    if !(this_val is .Obj(_)) { fail it.type_error(mut host, "called on a non-Response") }
+    let o = if this_val is .Obj(x) { x } else { 0 }
+    if it.rt.objects[o.to_u64()].class != .Response { fail it.type_error(mut host, "called on a non-Response") }
+    if id == D_RESP_GET {
+        let key = it.accessor_name(mut host, fo)
+        if key == "status" { return it.get_property(mut host, this_val, "__status")? }
+        if key == "ok" {
+            let sv = it.get_property(mut host, this_val, "__status")?
+            let s = it.to_number(mut host, sv)?
+            return .Bool(s >= 200.0 && s < 300.0)
+        }
+        if key == "url" { return it.get_property(mut host, this_val, "__url")? }
+        if key == "redirected" { return it.get_property(mut host, this_val, "__redirected")? }
+        return it.rt.intern("")
+    }
+    let bv = it.get_property(mut host, this_val, "__body")?
+    let body = it.to_string(mut host, bv)?
+    let p = it.new_promise()
+    if id == D_RESP_TEXT {
+        it.settle(mut host, p, 1, it.rt.intern(body))
+    } else {
+        let parsed = try { it.json_native(mut host, N_JSON_PARSE, [it.rt.intern(body)])? }
+        match parsed {
+            .Ok(v) => it.settle(mut host, p, 1, v),
+            .Err(t) => it.settle(mut host, p, 2, t.value),
+        }
+    }
+    .Obj(p)
+}
