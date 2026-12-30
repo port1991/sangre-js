@@ -83,7 +83,7 @@ pub fn Interp.eval_var_decl<H: sangre_js.binding.Host>(mut it: Interp, mut host:
             continue
         }
         if d.init is .Some(init) {
-            let v = it.eval_expr(mut host, init, env)?
+            let v = it.eval_named(mut host, init, env, d.name)?
             if kind == .Var {
                 it.set_ident(mut host, env, d.name, v)?
             } else {

@@ -48,6 +48,16 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
     }
 }
 
+/// Evaluates an expression, inferring `name` for anonymous function expressions.
+pub fn Interp.eval_named<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, env: u32, name: str) -> Value fails { Thrown } {
+    if it.node(mut host, id) is .FunctionExpr(f) {
+        it.tick(mut host)?
+        let inferred = if f.name.is_empty() { name } else { "" }
+        return it.make_function(mut host, id, env, inferred)
+    }
+    it.eval_expr(mut host, id, env)?
+}
+
 pub fn Interp.eval_template<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, quasis: Vec<str>, exprs: Vec<u32>, env: u32) -> Value fails { Thrown } {
     let out = ""
     for i in 0..quasis.len() {
@@ -113,16 +123,19 @@ pub fn Interp.eval_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
         }
         let key = p.key.clone()
         if p.kind == .Get || p.kind == .Set {
-            let f = it.make_function(mut host, p.value, env, "")
+            let fname = if p.kind == .Get { "get " } else { "set " }
+            fname.push(key)
+            let f = it.make_function(mut host, p.value, env, fname)
             let existing = it.rt.own(o, key)
             let getter = if p.kind == .Get { f } else { if existing is .Some(e) { e.getter } else { Value.Undefined } }
             let setter = if p.kind == .Set { f } else { if existing is .Some(e) { e.setter } else { Value.Undefined } }
             it.rt.define(o, key, Property { kind: .Accessor, getter, setter })
             continue
         }
-        let v = it.eval_expr(mut host, p.value, env)?
+        let is_proto = !p.computed && p.key == "__proto__" && p.kind == .Init && !p.shorthand
+        let v = if is_proto { it.eval_expr(mut host, p.value, env)? } else { it.eval_named(mut host, p.value, env, key)? }
         // __proto__: literal sets prototype
-        if !p.computed && p.key == "__proto__" && p.kind == .Init && !p.shorthand {
+        if is_proto {
             if v is .Obj(pp) { it.rt.objects[o.to_u64()].proto = .Some(pp) }
             else if v is .Null { it.rt.objects[o.to_u64()].proto = .None }
             continue

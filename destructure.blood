@@ -62,10 +62,19 @@ priv fn Interp.pattern_values<H: sangre_js.binding.Host>(mut it: Interp, mut hos
     it.iterate(mut host, v)?
 }
 
-/// Applies a default initializer when the value is undefined.
-priv fn Interp.default_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, default: Option<u32>, env: u32) -> Value fails { Thrown } {
+/// Applies a default initializer when the value is undefined, inferring a
+/// function name when the target is a plain identifier.
+priv fn Interp.default_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, default: Option<u32>, target: u32, env: u32) -> Value fails { Thrown } {
     if v is .Undefined {
-        if default is .Some(d) { return it.eval_expr(mut host, d, env)? }
+        if default is .Some(d) {
+            let name = match it.node(mut host, target) {
+                .PatIdent(n) => n,
+                .Ident(n) => n,
+                _ => "",
+            }
+            if !name.is_empty() { return it.eval_named(mut host, d, env, name)? }
+            return it.eval_expr(mut host, d, env)?
+        }
     }
     v
 }
@@ -98,7 +107,7 @@ priv fn Interp.bind_array_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut
                 it.put_ref(mut host, rf, dv)?
                 continue
             }
-            let w = it.default_value(mut host, v, el.default, env)?
+            let w = it.default_value(mut host, v, el.default, el.target, env)?
             it.bind_pattern(mut host, el.target, w, env, kind)?
         } else {
             i = i + 1
@@ -139,7 +148,7 @@ priv fn Interp.bind_object_pattern<H: sangre_js.binding.Host>(mut it: Interp, mu
             it.put_ref(mut host, rf, dv)?
             continue
         }
-        let w = it.default_value(mut host, v, e.default, env)?
+        let w = it.default_value(mut host, v, e.default, e.target, env)?
         it.bind_pattern(mut host, e.target, w, env, kind)?
     }
 }
@@ -192,7 +201,7 @@ pub fn Interp.bind_params<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
             continue
         }
         let v = if i < args.len() { args[i] } else { Value.Undefined }
-        let w = it.default_value(mut host, v, prm.default, env)?
+        let w = it.default_value(mut host, v, prm.default, prm.pattern, env)?
         it.bind_fresh(mut host, prm.pattern, w, env)?
     }
 }

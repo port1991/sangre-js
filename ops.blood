@@ -292,28 +292,28 @@ pub fn Interp.eval_assign<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
         return v
     }
     let rf = it.eval_ref(mut host, target, env)?
+    let id_name = match it.node(mut host, target) { .Ident(n) => n, _ => "" }
     if op == "=" {
-        let v = it.eval_expr(mut host, value, env)?
-        // named evaluation for anonymous functions
+        let v = if id_name.is_empty() { it.eval_expr(mut host, value, env)? } else { it.eval_named(mut host, value, env, id_name)? }
         it.put_ref(mut host, rf, v)?
         return v
     }
     let cur = it.get_ref(mut host, rf)?
     if op == "&&=" {
         if !to_boolean(it.rt, cur) { return cur }
-        let v = it.eval_expr(mut host, value, env)?
+        let v = if id_name.is_empty() { it.eval_expr(mut host, value, env)? } else { it.eval_named(mut host, value, env, id_name)? }
         it.put_ref(mut host, rf, v)?
         return v
     }
     if op == "||=" {
         if to_boolean(it.rt, cur) { return cur }
-        let v = it.eval_expr(mut host, value, env)?
+        let v = if id_name.is_empty() { it.eval_expr(mut host, value, env)? } else { it.eval_named(mut host, value, env, id_name)? }
         it.put_ref(mut host, rf, v)?
         return v
     }
     if op == "??=" {
         if !(cur is .Undefined || cur is .Null) { return cur }
-        let v = it.eval_expr(mut host, value, env)?
+        let v = if id_name.is_empty() { it.eval_expr(mut host, value, env)? } else { it.eval_named(mut host, value, env, id_name)? }
         it.put_ref(mut host, rf, v)?
         return v
     }

@@ -46,3 +46,18 @@ test "this and new" {
 }
 
 
+
+test "function name inference" {
+    assert run_out("const a = function() {}; const b = () => {}; const c = function named() {}; console.log(a.name, b.name, c.name)") == "a b named
+"
+    assert run_out("let x; x = function() {}; let y; y = () => {}; console.log(x.name, y.name)") == "x y
+"
+    assert run_out("let [p = function() {}, q = () => {}] = []; console.log(p.name, q.name)") == "p q
+"
+    assert run_out("let { r = () => {}, s: t = function() {} } = {}; console.log(r.name, t.name)") == "r t
+"
+    assert run_out("function f(u = () => {}, v = function() {}) { return u.name + ' ' + v.name } console.log(f())") == "u v
+"
+    assert run_out("const o = { m() {}, f: function() {}, a: () => {}, get g() {}, set g(v) {} }; const d = Object.getOwnPropertyDescriptor(o, 'g'); console.log(o.m.name, o.f.name, o.a.name, d.get.name, d.set.name)") == "m f a get g set g
+"
+}
