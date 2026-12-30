@@ -92,6 +92,27 @@ pub struct Rt {
     /// Per-class instance field/brand initializers (1-based index stored on constructor Obj).
     pub class_inits: Vec<ClassInitData> = [],
     pub dom: Dom = Dom {},
+    // GC prototype state (flag-gated; off by default until reviewed)
+    pub gc_enabled: bool = false,
+    pub gc_stress: bool = false,
+    pub gc_threshold: u64 = 4194304,
+    pub gc_collections: u64 = 0,
+    pub free_objects: Vec<u32> = [],
+    pub free_envs: Vec<u32> = [],
+    pub free_strings: Vec<u32> = [],
+    pub free_symbols: Vec<u32> = [],
+    pub free_gens: Vec<u32> = [],
+    pub free_afsi: Vec<u32> = [],
+    pub free_ag_cbs: Vec<u32> = [],
+    pub free_regexp_iters: Vec<u32> = [],
+    pub obj_free: Vec<bool> = [],
+    pub env_free: Vec<bool> = [],
+    pub str_free: Vec<bool> = [],
+    pub sym_free: Vec<bool> = [],
+    pub gen_free: Vec<bool> = [],
+    pub afsi_free: Vec<bool> = [],
+    pub ag_cb_free: Vec<bool> = [],
+    pub re_iter_free: Vec<bool> = [],
 }
 
 // ------------------------------------------------------------ strings
@@ -108,9 +129,22 @@ pub fn Rt.set_heap_limit(mut rt: Rt, bytes: u64) {
     rt.heap_limit_bytes = bytes
 }
 
+pub fn Rt.live_object_count(rt: Rt) -> u64 {
+    if rt.objects.len() >= rt.free_objects.len() { rt.objects.len() - rt.free_objects.len() } else { 0 }
+}
+
 pub fn Rt.intern(mut rt: Rt, s: str) -> Value {
     rt.account_alloc(32 + s.len())
+    let n = rt.free_strings.len()
+    if n > 0 {
+        let id = rt.free_strings[n - 1]
+        rt.free_strings.truncate(n - 1)
+        rt.strings[id.to_u64()] = s.clone()
+        if id.to_u64() < rt.str_free.len() { rt.str_free[id.to_u64()] = false }
+        return .Str(id)
+    }
     rt.strings.push(s.clone())
+    rt.str_free.push(false)
     .Str((rt.strings.len() - 1).to_u32())
 }
 
@@ -160,7 +194,16 @@ pub fn utf16_to_string(units: Vec<u32>) -> str {
 
 pub fn Rt.new_object(mut rt: Rt, proto: Option<u32>) -> u32 {
     rt.account_alloc(512)
+    let n = rt.free_objects.len()
+    if n > 0 {
+        let id = rt.free_objects[n - 1]
+        rt.free_objects.truncate(n - 1)
+        rt.objects[id.to_u64()] = Obj { proto }
+        if id.to_u64() < rt.obj_free.len() { rt.obj_free[id.to_u64()] = false }
+        return id
+    }
     rt.objects.push(Obj { proto })
+    rt.obj_free.push(false)
     (rt.objects.len() - 1).to_u32()
 }
 
@@ -268,7 +311,16 @@ pub fn Rt.enumerable_keys(rt: Rt, id: u32) -> Vec<str> {
 
 pub fn Rt.new_env(mut rt: Rt, parent: Option<u32>, var_scope: bool) -> u32 {
     rt.account_alloc(256)
+    let n = rt.free_envs.len()
+    if n > 0 {
+        let id = rt.free_envs[n - 1]
+        rt.free_envs.truncate(n - 1)
+        rt.envs[id.to_u64()] = Env { parent, var_scope }
+        if id.to_u64() < rt.env_free.len() { rt.env_free[id.to_u64()] = false }
+        return id
+    }
     rt.envs.push(Env { parent, var_scope })
+    rt.env_free.push(false)
     (rt.envs.len() - 1).to_u32()
 }
 

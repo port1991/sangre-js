@@ -1,0 +1,460 @@
+namespace sangre_js
+
+// Prototype precise non-moving mark-sweep garbage collector over Rt arenas.
+// Design doc: docs/gc.md. Safe to run at any quiescent safepoint (between tasks,
+// after run_microtasks drains, or via Realm.collect).
+
+priv struct GcState {
+    mark_obj: Vec<bool> = [],
+    mark_env: Vec<bool> = [],
+    mark_str: Vec<bool> = [],
+    mark_sym: Vec<bool> = [],
+    mark_gen: Vec<bool> = [],
+    mark_afsi: Vec<bool> = [],
+    mark_ag_cb: Vec<bool> = [],
+    mark_re_iter: Vec<bool> = [],
+    work_obj: Vec<u32> = [],
+    work_env: Vec<u32> = [],
+    live_weaks: Vec<u32> = [],
+}
+
+priv fn GcState.new(rt: Rt) -> GcState {
+    let st = GcState {}
+    for _ in 0..rt.objects.len() { st.mark_obj.push(false) }
+    for _ in 0..rt.envs.len() { st.mark_env.push(false) }
+    for _ in 0..rt.strings.len() { st.mark_str.push(false) }
+    for _ in 0..rt.symbols.len() { st.mark_sym.push(false) }
+    for _ in 0..rt.gens.len() { st.mark_gen.push(false) }
+    for _ in 0..rt.afsi.len() { st.mark_afsi.push(false) }
+    for _ in 0..rt.ag_cbs.len() { st.mark_ag_cb.push(false) }
+    for _ in 0..rt.regexp_iters.len() { st.mark_re_iter.push(false) }
+    st
+}
+
+priv fn GcState.mark_o(mut st: GcState, id: u32) {
+    let idx = id.to_u64()
+    if idx < st.mark_obj.len() && !st.mark_obj[idx] {
+        st.mark_obj[idx] = true
+        st.work_obj.push(id)
+    }
+}
+
+priv fn GcState.mark_e(mut st: GcState, id: u32) {
+    let idx = id.to_u64()
+    if idx < st.mark_env.len() && !st.mark_env[idx] {
+        st.mark_env[idx] = true
+        st.work_env.push(id)
+    }
+}
+
+priv fn GcState.mark_s(mut st: GcState, id: u32) {
+    let idx = id.to_u64()
+    if idx < st.mark_str.len() { st.mark_str[idx] = true }
+}
+
+priv fn GcState.mark_y(mut st: GcState, id: u32) {
+    let idx = id.to_u64()
+    if idx < st.mark_sym.len() { st.mark_sym[idx] = true }
+}
+
+priv fn GcState.mark_val(mut st: GcState, v: Value) {
+    match v {
+        .Obj(o) => st.mark_o(o),
+        .Str(s) => st.mark_s(s),
+        .Sym(y) => st.mark_y(y),
+        _ => {},
+    }
+}
+
+priv fn GcState.mark_prop(mut st: GcState, p: Property) {
+    if p.dead { return }
+    st.mark_val(p.value)
+    st.mark_val(p.getter)
+    st.mark_val(p.setter)
+}
+
+priv fn GcState.mark_reaction(mut st: GcState, r: Reaction) {
+    st.mark_val(r.on_ok)
+    st.mark_val(r.on_err)
+    if r.child != 0 { st.mark_o(r.child) }
+    st.mark_val(r.resolve)
+    st.mark_val(r.reject)
+}
+
+priv fn GcState.mark_pending(mut st: GcState, p: Pending) {
+    match p {
+        .Return(v) | .Throw(v) => st.mark_val(v),
+        _ => {},
+    }
+}
+
+priv fn GcState.mark_gen_state(mut st: GcState, rt: Rt, gid: u32) {
+    let idx = gid.to_u64()
+    if idx >= st.mark_gen.len() || st.mark_gen[idx] { return }
+    st.mark_gen[idx] = true
+    let gs = rt.gens[idx]
+    for v in gs.stack { st.mark_val(v) }
+    for e in gs.envs { st.mark_e(e) }
+    for pd in gs.pending { st.mark_pending(pd) }
+    for it in gs.iters {
+        st.mark_o(it.iter)
+        st.mark_val(it.next_method)
+    }
+    if gs.delegate is .Some(d) {
+        st.mark_o(d.iter)
+        st.mark_val(d.next_method)
+    }
+    if gs.async_promise != 0 { st.mark_o(gs.async_promise) }
+    for req in gs.ag_queue {
+        st.mark_val(req.arg)
+        if req.promise != 0 { st.mark_o(req.promise) }
+    }
+}
+
+priv fn GcState.mark_afsi_state(mut st: GcState, rt: Rt, id: u32) {
+    let idx = id.to_u64()
+    if idx >= st.mark_afsi.len() || st.mark_afsi[idx] { return }
+    st.mark_afsi[idx] = true
+    let a = rt.afsi[idx]
+    st.mark_o(a.sync_iter)
+    st.mark_val(a.next_method)
+}
+
+priv fn GcState.mark_ag_cb_state(mut st: GcState, rt: Rt, id: u32) {
+    let idx = id.to_u64()
+    if idx >= st.mark_ag_cb.len() || st.mark_ag_cb[idx] { return }
+    st.mark_ag_cb[idx] = true
+    let cb = rt.ag_cbs[idx]
+    if cb.kind == 9 {
+        st.mark_o(cb.gid)
+    } else {
+        st.mark_gen_state(rt, cb.gid)
+    }
+    if cb.promise != 0 { st.mark_o(cb.promise) }
+    st.mark_pending(cb.comp)
+}
+
+priv fn GcState.trace_obj(mut st: GcState, rt: Rt, id: u32) {
+    let o = rt.objects[id.to_u64()]
+    if o.proto is .Some(p) { st.mark_o(p) }
+    for (_, pr) in o.props { st.mark_prop(pr) }
+    for (sid, pr) in o.sym_props {
+        if !pr.dead {
+            st.mark_y(sid)
+            st.mark_prop(pr)
+        }
+    }
+    if o.callable is .Some(.User(u)) {
+        st.mark_e(u.env)
+        st.mark_val(u.lexical_this)
+        if u.home_obj is .Some(h) { st.mark_o(h) }
+    }
+    if o.primitive is .Some(pv) { st.mark_val(pv) }
+    if o.bound is .Some((target, this_v, args)) {
+        st.mark_val(target)
+        st.mark_val(this_v)
+        for a in args { st.mark_val(a) }
+    }
+    st.mark_val(o.presult)
+    for r in o.reactions { st.mark_reaction(r) }
+    if o.gen_id is .Some(gid) { st.mark_gen_state(rt, gid) }
+    if o.afsi_id is .Some(aid) { st.mark_afsi_state(rt, aid) }
+    if o.ag_cb_id is .Some(cid) { st.mark_ag_cb_state(rt, cid) }
+    for (_, pv) in o.priv_slots { st.mark_val(pv) }
+    if o.class_init_id > 0 {
+        let ci = rt.class_inits[(o.class_init_id - 1).to_u64()]
+        st.mark_e(ci.class_scope)
+        st.mark_o(ci.proto)
+        for fi in ci.inst_fields {
+            if fi.key is .Sym(sid) { st.mark_y(sid) }
+        }
+    }
+    st.mark_val(o.iter_target)
+    if o.class == .RegExpIter && o.iter_pos < rt.regexp_iters.len() {
+        let ridx = o.iter_pos
+        if ridx < st.mark_re_iter.len() && !st.mark_re_iter[ridx] {
+            st.mark_re_iter[ridx] = true
+            st.mark_val(rt.regexp_iters[ridx].matcher)
+        }
+    }
+    if o.coll_kind == 1 || o.coll_kind == 2 {
+        for e in o.coll_entries {
+            if !e.deleted {
+                st.mark_val(e.key)
+                st.mark_val(e.value)
+            }
+        }
+    } else if o.coll_kind == 3 || o.coll_kind == 4 {
+        st.live_weaks.push(id)
+    }
+}
+
+priv fn GcState.trace_env(mut st: GcState, rt: Rt, id: u32) {
+    let e = rt.envs[id.to_u64()]
+    if e.parent is .Some(p) { st.mark_e(p) }
+    for (_, b) in e.vars.entries() { st.mark_val(b.value) }
+    if e.this_val is .Some(t) { st.mark_val(t) }
+    st.mark_val(e.new_target)
+    if e.home_obj is .Some(h) { st.mark_o(h) }
+    if e.active_fn is .Some(af) { st.mark_o(af) }
+    for (_, pe) in e.priv_names {
+        st.mark_val(pe.value)
+        st.mark_val(pe.getter)
+        st.mark_val(pe.setter)
+    }
+}
+
+priv fn GcState.drain(mut st: GcState, rt: Rt) {
+    loop {
+        if st.work_obj.len() > 0 {
+            let n = st.work_obj.len()
+            let id = st.work_obj[n - 1]
+            st.work_obj.truncate(n - 1)
+            st.trace_obj(rt, id)
+            continue
+        }
+        if st.work_env.len() > 0 {
+            let n = st.work_env.len()
+            let id = st.work_env[n - 1]
+            st.work_env.truncate(n - 1)
+            st.trace_env(rt, id)
+            continue
+        }
+        break
+    }
+}
+
+priv fn GcState.key_marked(st: GcState, v: Value) -> bool {
+    match v {
+        .Obj(o) => o.to_u64() < st.mark_obj.len() && st.mark_obj[o.to_u64()],
+        .Sym(y) => y.to_u64() < st.mark_sym.len() && st.mark_sym[y.to_u64()],
+        _ => false,
+    }
+}
+
+priv fn GcState.val_marked(st: GcState, v: Value) -> bool {
+    match v {
+        .Obj(o) => o.to_u64() < st.mark_obj.len() && st.mark_obj[o.to_u64()],
+        .Str(s) => s.to_u64() < st.mark_str.len() && st.mark_str[s.to_u64()],
+        .Sym(y) => y.to_u64() < st.mark_sym.len() && st.mark_sym[y.to_u64()],
+        _ => true,
+    }
+}
+
+/// Runs a full precise mark-sweep collection at a quiescent safepoint.
+pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_js.binding.Collected {
+    let st = GcState.new(rt)
+
+    // 1. Root global, global_env, and all realm intrinsics.
+    st.mark_o(rt.global)
+    st.mark_e(rt.global_env)
+    let intrinsic_objs: Vec<u32> = [
+        rt.object_proto, rt.function_proto, rt.array_proto, rt.string_proto,
+        rt.number_proto, rt.boolean_proto, rt.symbol_proto, rt.iter_proto,
+        rt.array_iter_proto, rt.string_iter_proto, rt.array_values_fn, rt.array_iter_next_fn,
+        rt.map_proto, rt.set_proto, rt.weakmap_proto, rt.weakset_proto,
+        rt.map_iter_proto, rt.set_iter_proto, rt.map_iter_next_fn,
+        rt.promise_proto, rt.promise_ctor, rt.aggregate_error_proto,
+        rt.async_iter_proto, rt.async_gen_proto, rt.async_gen_fn_proto, rt.async_gen_fn_ctor,
+        rt.async_from_sync_proto, rt.gen_proto, rt.gen_fn_proto, rt.gen_fn_ctor,
+        rt.async_fn_proto, rt.async_fn_ctor, rt.regexp_proto, rt.regexp_ctor, rt.regexp_iter_proto,
+    ]
+    for io in intrinsic_objs { st.mark_o(io) }
+    for ep in rt.error_protos { st.mark_o(ep) }
+    if rt.dom.enabled {
+        let dom_protos: Vec<u32> = [
+            rt.dom.event_target_proto, rt.dom.node_proto, rt.dom.element_proto,
+            rt.dom.document_proto, rt.dom.text_proto, rt.dom.style_proto,
+            rt.dom.class_list_proto, rt.dom.event_proto, rt.dom.promise_proto,
+            rt.dom.response_proto, rt.dom.node_list_proto,
+        ]
+        for dp in dom_protos { st.mark_o(dp) }
+    }
+
+    // 2. Root well-known symbols and Symbol.for registry.
+    let wk_syms: Vec<u32> = [
+        rt.sym_iterator, rt.sym_async_iterator, rt.sym_has_instance, rt.sym_to_primitive,
+        rt.sym_to_string_tag, rt.sym_species, rt.sym_is_concat_spreadable, rt.sym_unscopables,
+        rt.sym_match, rt.sym_match_all, rt.sym_replace, rt.sym_search, rt.sym_split,
+    ]
+    for ys in wk_syms { st.mark_y(ys) }
+    for (_, ys) in rt.sym_registry.entries() { st.mark_y(ys) }
+
+    // 3. Root constructing_new_target and pending microtask jobs.
+    st.mark_val(rt.constructing_new_target)
+    for job in rt.jobs {
+        match job {
+            .Call { f, args } => {
+                st.mark_val(f)
+                for a in args { st.mark_val(a) }
+            },
+            .React { promise, reaction } => {
+                st.mark_o(promise)
+                st.mark_reaction(reaction)
+            },
+        }
+    }
+
+    // 4. Root DOM binding rules:
+    //    - Active listener callbacks and their target node wrappers.
+    //    - Connected node wrappers.
+    //    - Pending timer/frame callbacks and pending fetch promises.
+    for l in rt.dom.listeners {
+        if !l.removed {
+            st.mark_val(l.cb)
+            for (nid, obj) in rt.dom.wrappers {
+                if node_eq(nid, l.node) { st.mark_o(obj) }
+            }
+        }
+    }
+    for (nid, obj) in rt.dom.wrappers {
+        if host.is_alive(nid) {
+            let conn = try { host.is_connected(nid)? }
+            if conn is .Ok(true) { st.mark_o(obj) }
+        }
+    }
+    for slot in rt.dom.callbacks {
+        if slot.live { st.mark_val(slot.func) }
+    }
+    for f in rt.dom.fetches {
+        st.mark_o(f.promise)
+    }
+
+    // 5. Drain primary mark worklist.
+    st.drain(rt)
+
+    // 6. Ephemeron fixed-point loop for WeakMap / WeakSet.
+    loop {
+        let progress = false
+        for wid in st.live_weaks {
+            let w = rt.objects[wid.to_u64()]
+            if w.coll_kind == 3 {
+                for e in w.coll_entries {
+                    if !e.deleted && st.key_marked(e.key) && !st.val_marked(e.value) {
+                        st.mark_val(e.value)
+                        progress = true
+                    }
+                }
+            }
+        }
+        if !progress { break }
+        st.drain(rt)
+    }
+
+    // 7. Purge dead keys from live WeakMaps / WeakSets before reusing slot IDs!
+    for wid in st.live_weaks {
+        let widx = wid.to_u64()
+        let len = rt.objects[widx].coll_entries.len()
+        for ei in 0..len {
+            if !rt.objects[widx].coll_entries[ei].deleted {
+                let k = rt.objects[widx].coll_entries[ei].key
+                if !st.key_marked(k) {
+                    rt.objects[widx].coll_entries[ei].deleted = true
+                    rt.objects[widx].coll_entries[ei].key = .Undefined
+                    rt.objects[widx].coll_entries[ei].value = .Undefined
+                    if rt.objects[widx].coll_size > 0 {
+                        rt.objects[widx].coll_size = rt.objects[widx].coll_size - 1
+                    }
+                    match k {
+                        .Obj(ko) => { let _ = rt.objects[widx].coll_objs.remove(ko) },
+                        .Sym(ks) => { let _ = rt.objects[widx].coll_syms.remove(ks) },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Sweep detached DOM wrappers and populate Collected.released.
+    let released: Vec<sangre_js.binding.NodeId> = []
+    let kept_wrappers: Vec<(sangre_js.binding.NodeId, u32)> = []
+    for (nid, obj) in rt.dom.wrappers {
+        if obj.to_u64() < st.mark_obj.len() && st.mark_obj[obj.to_u64()] {
+            kept_wrappers.push((nid, obj))
+        } else {
+            released.push(nid)
+        }
+    }
+    rt.dom.wrappers = move kept_wrappers
+
+    // Compact removed listeners.
+    let kept_listeners: Vec<Listener> = []
+    for l in rt.dom.listeners {
+        if !l.removed { kept_listeners.push(l.clone()) }
+    }
+    rt.dom.listeners = move kept_listeners
+
+    // 9. Sweep arenas onto free lists and compute reclaimed bytes.
+    let freed_bytes: u64 = 0
+    while rt.obj_free.len() < rt.objects.len() { rt.obj_free.push(false) }
+    for i in 0..rt.objects.len() {
+        if !st.mark_obj[i] && !rt.obj_free[i] {
+            let prop_bytes = (rt.objects[i].props.len() + rt.objects[i].sym_props.len()) * 64
+            freed_bytes = freed_bytes + 512 + prop_bytes
+            rt.objects[i] = Obj {}
+            rt.obj_free[i] = true
+            rt.free_objects.push(i.to_u32())
+        }
+    }
+    while rt.env_free.len() < rt.envs.len() { rt.env_free.push(false) }
+    for i in 0..rt.envs.len() {
+        if !st.mark_env[i] && !rt.env_free[i] {
+            freed_bytes = freed_bytes + 256
+            rt.envs[i] = Env {}
+            rt.env_free[i] = true
+            rt.free_envs.push(i.to_u32())
+        }
+    }
+    while rt.str_free.len() < rt.strings.len() { rt.str_free.push(false) }
+    for i in 0..rt.strings.len() {
+        if !st.mark_str[i] && !rt.str_free[i] {
+            freed_bytes = freed_bytes + 32 + rt.strings[i].len()
+            rt.strings[i] = ""
+            rt.str_free[i] = true
+            rt.free_strings.push(i.to_u32())
+        }
+    }
+    while rt.sym_free.len() < rt.symbols.len() { rt.sym_free.push(false) }
+    for i in 0..rt.symbols.len() {
+        if !st.mark_sym[i] && !rt.sym_free[i] {
+            freed_bytes = freed_bytes + 48
+            rt.symbols[i] = SymbolData {}
+            rt.sym_free[i] = true
+            rt.free_symbols.push(i.to_u32())
+        }
+    }
+    while rt.gen_free.len() < rt.gens.len() { rt.gen_free.push(false) }
+    for i in 0..rt.gens.len() {
+        if !st.mark_gen[i] && !rt.gen_free[i] {
+            freed_bytes = freed_bytes + 512
+            rt.gens[i] = GenState {}
+            rt.gen_free[i] = true
+            rt.free_gens.push(i.to_u32())
+        }
+    }
+
+    if freed_bytes >= rt.heap_bytes { rt.heap_bytes = 0 } else { rt.heap_bytes = rt.heap_bytes - freed_bytes }
+    rt.gc_collections = rt.gc_collections + 1
+    let next_thresh = if rt.heap_bytes * 2 > 4194304 { rt.heap_bytes * 2 } else { 4194304 }
+    rt.gc_threshold = next_thresh
+
+    // 10. In stress mode, verify no live object references a freed object/env/string/symbol.
+    if rt.gc_stress {
+        for i in 0..rt.objects.len() {
+            if st.mark_obj[i] {
+                if rt.objects[i].proto is .Some(p) {
+                    assert st.mark_obj[p.to_u64()]
+                }
+                for (_, pr) in rt.objects[i].props {
+                    if !pr.dead {
+                        assert st.val_marked(pr.value)
+                        assert st.val_marked(pr.getter)
+                        assert st.val_marked(pr.setter)
+                    }
+                }
+            }
+        }
+    }
+
+    sangre_js.binding.Collected { freed_bytes, released: move released }
+}

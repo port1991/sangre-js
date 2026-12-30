@@ -12,7 +12,17 @@ pub const N_FN_HASINSTANCE: u32 = 157
 
 /// Creates a new unique symbol on the runtime heap.
 pub fn Rt.new_symbol(mut rt: Rt, desc: Option<str>) -> u32 {
+    rt.account_alloc(48)
+    let n = rt.free_symbols.len()
+    if n > 0 {
+        let id = rt.free_symbols[n - 1]
+        rt.free_symbols.truncate(n - 1)
+        rt.symbols[id.to_u64()] = SymbolData { desc: desc.clone() }
+        if id.to_u64() < rt.sym_free.len() { rt.sym_free[id.to_u64()] = false }
+        return id
+    }
     rt.symbols.push(SymbolData { desc: desc.clone() })
+    rt.sym_free.push(false)
     (rt.symbols.len() - 1).to_u32()
 }
 

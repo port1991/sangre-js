@@ -60,24 +60,27 @@ pub fn Realm.eval<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, source: 
     let _ = origin
     r.begin()
     let res = try { r.it.eval_script(mut host, source)? }
-    match res {
+    let out = match res {
         .Ok(v) => sangre_js.binding.Completion.Value { v: r.it.out_of(mut host, v) },
         .Err(t) => {
             if r.it.rt.aborted {
-                return sangre_js.binding.Completion.Aborted { why: "step limit" }
+                sangre_js.binding.Completion.Aborted { why: "step limit" }
+            } else if t.message_text == "script exceeded the step limit" {
+                sangre_js.binding.Completion.Aborted { why: "step limit" }
+            } else {
+                sangre_js.binding.Completion.Thrown { e: r.it.exception_of(mut host, t) }
             }
-            if t.message_text == "script exceeded the step limit" {
-                return sangre_js.binding.Completion.Aborted { why: "step limit" }
-            }
-            sangre_js.binding.Completion.Thrown { e: r.it.exception_of(mut host, t) }
         },
     }
+    r.maybe_gc(host)
+    out
 }
 
 pub fn Realm.run_microtasks<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> Vec<sangre_js.binding.Exception> {
     r.begin()
     let out: Vec<sangre_js.binding.Exception> = []
     for t in r.it.drain_jobs(mut host) { out.push(r.it.exception_of(mut host, t)) }
+    r.maybe_gc(host)
     out
 }
 
@@ -153,7 +156,9 @@ pub fn Realm.run_task<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> s
         },
     }
     for t2 in r.it.drain_jobs(mut host) { errors.push(r.it.exception_of(mut host, t2)) }
-    sangre_js.binding.TaskRun { ran: true, errors, queued: r.it.rt.dom.tasks.len(), aborted: stopped || r.it.rt.aborted }
+    let was_aborted = stopped || r.it.rt.aborted
+    r.maybe_gc(host)
+    sangre_js.binding.TaskRun { ran: true, errors, queued: r.it.rt.dom.tasks.len(), aborted: was_aborted }
 }
 
 pub fn Interp.take_task(mut it: Interp) -> sangre_js.binding.Task {
@@ -188,7 +193,10 @@ pub fn Realm.dispatch_event<H: sangre_js.binding.Host>(mut r: Realm, mut host: H
         for e in errs { errors.push(r.it.exception_of(mut host, e)) }
     }
     if res is .Err(e) { errors.push(r.it.exception_of(mut host, e)) }
-    sangre_js.binding.Dispatched { default_prevented: r.it.event_state(eo).prevented, errors, aborted: r.it.rt.aborted }
+    let dp = r.it.event_state(eo).prevented
+    let ab = r.it.rt.aborted
+    r.maybe_gc(host)
+    sangre_js.binding.Dispatched { default_prevented: dp, errors, aborted: ab }
 }
 
 pub fn Realm.nodes_destroyed(mut r: Realm, nodes: [sangre_js.binding.NodeId]) {
@@ -226,17 +234,27 @@ pub fn Realm.heap_stats(r: Realm) -> sangre_js.binding.HeapStats {
     sangre_js.binding.HeapStats {
         used_bytes: r.it.rt.heap_bytes,
         limit_bytes: r.it.rt.dom.limits.heap_bytes,
-        objects: r.it.rt.objects.len(),
+        objects: r.it.rt.live_object_count(),
         wrappers: r.it.rt.dom.wrappers.len(),
-        collections: 0,
+        collections: r.it.rt.gc_collections,
     }
 }
 
-/// No collector yet: frees nothing and releases no wrappers.
+/// Runs a full precise mark-sweep collection and returns reclaimed bytes and released detached wrappers.
 pub fn Realm.collect<H: sangre_js.binding.Host>(mut r: Realm, host: H) -> sangre_js.binding.Collected {
-    let _ = r
-    let _ = host
-    sangre_js.binding.Collected { freed_bytes: 0 }
+    r.it.rt.collect_gc(host)
+}
+
+/// Configures prototype GC mode: 0 = off, 1 = auto at safepoints, 2 = stress (collect + verify at every safepoint).
+pub fn Realm.set_gc_mode(mut r: Realm, mode: u8) {
+    r.it.rt.gc_enabled = mode >= 1
+    r.it.rt.gc_stress = mode >= 2
+}
+
+priv fn Realm.maybe_gc<H: sangre_js.binding.Host>(mut r: Realm, host: H) {
+    if r.it.rt.gc_stress || (r.it.rt.gc_enabled && r.it.rt.heap_bytes >= r.it.rt.gc_threshold) {
+        let _ = r.it.rt.collect_gc(host)
+    }
 }
 
 /// Console output collected by the realm, for tests and the CLI.

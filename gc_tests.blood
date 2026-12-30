@@ -1,0 +1,128 @@
+namespace sangre_js
+
+fn gc_realm() -> (Realm, FakeHost) {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "t" })
+    (move r, move h)
+}
+
+test "gc reclaims unreachable objects, cycles, strings, and reuses slots" {
+    let (r, h) = gc_realm()
+    let _ = r.eval(mut h, "
+        function churn() {
+            for (let i = 0; i < 500; i++) {
+                let a = { n: i, s: 'str_' + i };
+                let b = { back: a };
+                a.next = b;
+            }
+        }
+        globalThis.survivor = { keep: 'alive' };
+        churn();
+    ", "t")
+    let before = r.heap_stats()
+    let col = r.collect(h)
+    let after = r.heap_stats()
+    assert col.freed_bytes > 0
+    assert after.objects < before.objects
+    assert after.collections == 1
+    // Second churn should reuse freed slots instead of growing the objects arena.
+    let arena_before = r.it.rt.objects.len()
+    let _ = r.eval(mut h, "churn();", "t")
+    let arena_after = r.it.rt.objects.len()
+    assert arena_after <= arena_before + 10
+    let c = r.eval(mut h, "console.log(globalThis.survivor.keep);", "t")
+    assert c is .Value(_)
+    assert r.output() == ["alive"]
+}
+
+test "gc WeakMap and WeakSet ephemeron semantics and chained keys" {
+    let (r, h) = gc_realm()
+    let _ = r.eval(mut h, "
+        globalThis.wm = new WeakMap();
+        globalThis.ws = new WeakSet();
+        globalThis.liveKey = { k: 1 };
+        let midKey = { k: 2 };
+        let leafVal = { v: 'chained' };
+        wm.set(liveKey, midKey);
+        wm.set(midKey, leafVal);
+        ws.add(liveKey);
+        // Dead entries (both object and unregistered symbol keys)
+        for (let i = 0; i < 100; i++) {
+            let dk = { dead: i };
+            wm.set(dk, { payload: 'big_' + i });
+            ws.add(dk);
+            wm.set(Symbol('dead_' + i), { symPayload: i });
+        }
+        globalThis.regSym = Symbol.for('immortal');
+        wm.set(Symbol('live_sym'), { ok: true });
+    ", "t")
+    let col = r.collect(h)
+    assert col.freed_bytes > 0
+    // Chained ephemeron liveKey -> midKey -> leafVal must stay alive, and dead WeakMap entries purged!
+    let c = r.eval(mut h, "
+        console.log(wm.get(wm.get(liveKey)).v, ws.has(liveKey), Symbol.for('immortal') === regSym);
+    ", "t")
+    assert c is .Value(_)
+    assert r.output() == ["chained true true"]
+}
+
+test "gc DOM binding rules: connected, listened, detached wrappers and pending timers" {
+    let (r, h) = gc_realm()
+    let b = h.body_index()
+    let connected = h.add_element(b, "div", "conn", "")
+    let _ = connected
+    let _ = r.eval(mut h, "
+        // 1. Connected node wrapper: drop JS ref, must stay rooted.
+        document.getElementById('conn').expando = 'still-here';
+        (function() {
+            // 2. Detached node WITH listener: drop JS ref, must stay rooted.
+            let listened = document.createElement('span');
+            listened.expando = 'listened';
+            listened.addEventListener('click', function() {});
+        })();
+        (function() {
+            // 3. Detached node WITHOUT listener: drop JS ref, must be collected & reported in released.
+            let detached = document.createElement('p');
+            detached.expando = 'gone';
+        })();
+        // 4. Pending timer callback: must stay rooted.
+        setTimeout(function() { console.log('timer-fired'); }, 10);
+    ", "t")
+    let col = r.collect(h)
+    // Exactly 1 detached wrapper (the <p>) should be released!
+    assert col.released.len() == 1
+    // Connected node's expando must survive!
+    let c1 = r.eval(mut h, "console.log(document.getElementById('conn').expando);", "t")
+    assert c1 is .Value(_)
+    // Pending timer must still fire!
+    assert h.timers.len() == 1
+    let tm = h.timers[0]
+    r.queue_task(sangre_js.binding.Task.Timer { id: sangre_js.binding.TimerId { v: tm.id }, cb: tm.cb })?
+    let run = r.run_task(mut h)
+    assert run.ran
+    assert !run.aborted
+    assert r.output() == ["still-here", "timer-fired"]
+}
+
+test "gc stress mode passes post-sweep integrity checks across eval, microtasks, and events" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    let b = h.body_index()
+    let btn = h.add_element(b, "button", "go", "")
+    let _ = r.eval(mut h, "
+        globalThis.hits = 0;
+        document.getElementById('go').addEventListener('click', () => {
+            globalThis.hits++;
+            Promise.resolve(globalThis.hits).then(v => { globalThis.last = v; });
+        });
+    ", "t")
+    for _ in 0..5 {
+        let d = r.dispatch_event(mut h, h.id_of(btn), sangre_js.binding.Event { kind: "click" })
+        assert !d.aborted
+        let errs = r.run_microtasks(mut h)
+        assert errs.len() == 0
+    }
+    let _ = r.eval(mut h, "console.log(globalThis.hits, globalThis.last);", "t")
+    assert r.output() == ["5 5"]
+    assert r.heap_stats().collections >= 10
+}
