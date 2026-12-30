@@ -17,9 +17,9 @@ Stage 1 in progress. What exists and is tested today:
 
 Test results with Blood 0.0.26:
 
-- `blood test`: 71 passed, 0 failed. This includes the parse corpus (39 of 39), the execution corpus (33 of 33), 17 DOM tests and the DOM corpus (6 of 6).
+- `blood test`: 76 passed, 0 failed. This includes the parse corpus (39 of 39), the execution corpus (33 of 33), 17 DOM tests and the DOM corpus (6 of 6).
 - `corpus/run/`: 33 of 33 scripts match their expected output. Expected output was generated with Node.js.
-- test262 subset in `test262/`: 10953 of 11909 passed (956 failed), run with `python3 tools/test262.py`. The original core subset passes 8207 of 9097 (890 failed), run with `python3 tools/test262.py --manifest=test262/manifest-core.txt`. The widened subset adds every runnable test whose `features` metadata is limited to destructuring-binding, destructuring-assignment, default-parameters, rest-parameters, class, computed-property-names, new.target and super. See [test262/README.md](test262/README.md) for how the subset was chosen and for attribution.
+- test262 subset in `test262/`: 11679 of 12881 passed (1202 failed), run with `python3 tools/test262.py`. The original core subset passes 8239 of 9097 (858 failed), run with `python3 tools/test262.py --manifest=test262/manifest-core.txt`. The widened subset adds every runnable test whose `features` metadata is limited to destructuring-binding, destructuring-assignment, default-parameters, rest-parameters, class, computed-property-names, new.target, super, Symbol, Symbol.prototype.description, Symbol.iterator, Symbol.toPrimitive, Symbol.hasInstance and Symbol.toStringTag. See [test262/README.md](test262/README.md) for how the subset was chosen and for attribution.
 
 - **DOM binding layer (engine side)**: the shared types and the `Host` trait in `sangre_js.binding`, and the `Realm` Engine API (`create_realm`, `eval`, `run_microtasks`, `queue_task`, `run_task`, `dispatch_event`, `nodes_destroyed`, `release_callback`, `set_limits`, `heap_stats`, `collect` as a stub). JS-visible bindings: `window`, `document` (getElementById, querySelector, querySelectorAll, createElement, createTextNode, body, documentElement, head), node and element wrappers with one wrapper per node (tree navigation and mutation, textContent, innerHTML, attributes, id, className, classList, style properties, value, checked, tagName, matches, closest, offsetWidth and getBoundingClientRect), events (addEventListener and removeEventListener with capture, once and passive, bubbling, stopPropagation, preventDefault, script dispatchEvent, inline `on*` handlers), timers, requestAnimationFrame, queueMicrotask, fetch with a minimal `Response`, and a minimal `Promise`. Stale nodes throw `InvalidStateError`.
 - DOM tests use a fake in-memory `Host` (`fake_host.blood`, `fake_host_impl.blood`).
@@ -37,7 +37,7 @@ Not done in the DOM layer:
 Not done yet:
 
 - Class fields and private names, regular expressions, tagged templates, optional chaining, modules, generators and `async`. A minimal `Promise` exists in DOM realms only.
-- `eval`, `Date`, `RegExp`, `Symbol`, `Map`, `Set`, `Proxy`, `Array.from`, and some methods such as `String.prototype.match` and locale methods.
+- `eval`, `Date`, `RegExp`, `Map`, `Set`, `Proxy`, and some methods such as `String.prototype.match` and locale methods.
 - Some early errors are not enforced, for example function declarations in some statement positions, and some sloppy-mode failed assignments are silent.
 - No garbage collector yet; objects live until the realm is dropped.
 - Lone surrogate escapes are stored as U+FFFD, because strings are kept as UTF-8.
