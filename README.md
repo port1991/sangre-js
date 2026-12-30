@@ -12,7 +12,7 @@ Stage 1 in progress. What exists and is tested today:
 - **Parser** that builds an AST: `var`/`let`/`const`, function declarations and expressions, arrow functions, `return`, `if`/`else`, `for`, `for-in`, `for-of`, `while`, `do-while`, `switch`, `break`/`continue` (including labels), labeled statements, `throw`, `try`/`catch`/`finally`, blocks, and expressions with JavaScript precedence and associativity, including assignment, logical and nullish operators, `in`, `instanceof`, `typeof`, `delete`, `new`, member access and calls. Object literals support methods, getters, setters, shorthand and spread; array literals support holes and spread. Syntax errors report a message with line and column.
 - **Tree-walking interpreter**: values with arena-backed objects and prototypes, property attributes, lexical environments for `var`, `let` and `const` (including the temporal dead zone and hoisting), closures, `this`, `new`, `arguments`, getters and setters, all control flow the parser accepts, labeled `break`/`continue`, exceptions, and sloppy-mode rules for `this` and undeclared assignment. Coercion, `==`/`===`, `typeof` and number-to-string follow ECMAScript for the common cases. A call-depth limit turns runaway recursion into a catchable `RangeError`, and a step limit stops runaway loops.
 - **Built-ins**: `Object` (keys, values, entries, assign, create, defineProperty, defineProperties, getOwnPropertyDescriptor, getOwnPropertyDescriptors, freeze, seal, preventExtensions, isFrozen, isSealed, isExtensible, getPrototypeOf, setPrototypeOf, is), `Function` (call, apply, bind), `Array` (push, pop, shift, unshift, slice, splice, indexOf, lastIndexOf, includes, join, map, filter, reduce, reduceRight, forEach, some, every, find, findIndex, sort, concat, reverse, isArray), `String` (the common methods, charCodeAt, charAt, fromCharCode, split, trim), `Number` (isNaN, isFinite, isInteger, parseInt, parseFloat, toFixed, toString with radix, numeric constants), `Math`, `JSON.parse` and `JSON.stringify` (replacer, reviver, indent), `Boolean`, the `Error` types (Error, TypeError, RangeError, SyntaxError, ReferenceError), `console.log`, and `globalThis`.
-- **Command-line runner**: `blood build sangre_js.main`, then `./sangre_js file.js` prints `console.log` output. An uncaught error goes to stderr and exits with 1.
+- **Command-line runner**: `blood build cli`, then `./sangre_js_cli file.js` prints `console.log` output. An uncaught error goes to stderr and exits with 1.
 - **Design doc**: [docs/DESIGN.md](docs/DESIGN.md) covers value representation, garbage collection, interpreter style, and the DOM binding interface agreed with Sangre.
 
 Test results with Blood 0.0.26:
@@ -59,7 +59,7 @@ The parse corpus in `corpus/parse/` is run by `blood test` and can also be run w
 tools/corpus.sh
 ```
 
-Build the runner with `blood build sangre_js.main`. Run the execution corpus through `blood test`, and the test262 subset with `python3 tools/test262.py` (add `-v` to list failures).
+Build the runner with `blood build cli`. Run the execution corpus through `blood test`, and the test262 subset with `python3 tools/test262.py` (add `-v` to list failures).
 
 Each parse corpus file starts with `# ok <expected S-expression>` or `# error <text that the error must contain>`.
 
@@ -71,7 +71,9 @@ Each parse corpus file starts with `# ok <expected S-expression>` or `# error <t
 - `print.blood`: S-expression printer used by tests
 - `value.blood`, `heap.blood`, `interp.blood`, `expr.blood`, `ops.blood`, `stmt.blood`, `convert.blood`, `number.blood`: interpreter
 - `builtins.blood`, `native.blood`, `*_builtins.blood`, `json.blood`, `bigint.blood`: built-ins
-- `run.blood`, `main.blood`: script runner and command-line interface
+- `run.blood`: script runner
+- `cli/`: command-line runner, a separate workspace package so the library needs no host access
+- `workspace.blood`: groups the library and `cli/`
 - `*_tests.blood`: unit tests and the corpus runners
 - `corpus/run/`: execution tests, each with a `.expected` file
 - `corpus/parse/`: hand-written parse tests
@@ -87,3 +89,28 @@ Each parse corpus file starts with `# ok <expected S-expression>` or `# error <t
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Depending on sangre-js from Sangre
+
+The repository root is the `sangre_js` library package. The command-line runner
+lives in `cli/` (`sangre_js_cli`), so the library has no `main` and needs no
+`Env`, `Fs` or `Stdio` access. Depend on the root and drop the caps:
+
+```blood
+Dep { name: "sangre_js", source: .Git { url: "https://github.com/port1991/sangre-js.git", rev: "<commit>" } }
+```
+
+Before this change the dependency needed `caps: [.Env, .Fs, .Stdio]`, because
+`blood check` checks the library's `main`.
+
+## Step limits and wrappers
+
+Every engine entry (`eval`, `run_task`, `dispatch_event`, `run_microtasks`)
+starts with a fresh step budget, so the host does not reset the counter. When
+an entry goes over `steps_per_task`, the stop cannot be caught by JS `try`,
+`catch` or `finally`. `eval` returns `Completion.Aborted { why: "step limit" }`,
+`run_task` sets `TaskRun.aborted`, `dispatch_event` sets `Dispatched.aborted`,
+and after `run_microtasks` the host reads `Realm.aborted()`.
+
+`Realm.wrapper_nodes()` returns the `NodeId`s the realm holds wrappers for, one
+per node, in the same shape as `Collected.released`.

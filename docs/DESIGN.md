@@ -194,3 +194,15 @@ Additions from our side, now agreed and included in [docs/dom-binding-interface.
 - The promise implementation is minimal: `then`, `catch`, `finally`,
   `Promise.resolve`, `Promise.reject`, and the executor form. Jobs run when
   `run_microtasks` or `run_task` drains the microtask queue.
+
+## Step limits, CLI package and wrapper list
+
+- Each engine entry resets the step counter and the stop flag. A step-limit
+  stop sets a flag, and every later step in that entry raises the stop error
+  again, so JS `catch` and `finally` cannot resume the script. The entry then
+  reports the stop: `Completion.Aborted` from `eval`, `TaskRun.aborted`,
+  `Dispatched.aborted`, or `Realm.aborted()` after `run_microtasks`.
+- The CLI moved to the `cli/` workspace member. The root library package has no
+  `main`, so a dependent package can grant it no host capabilities.
+- `Realm.wrapper_nodes()` lists the nodes with wrappers, so Sangre does not read
+  `realm.it.rt.dom.wrappers`.
