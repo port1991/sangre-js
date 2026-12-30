@@ -1,0 +1,304 @@
+namespace sangre_js.binding
+
+/// Opaque, stable handle to a Sangre node.
+@derive(Copy, Eq, Hash)
+pub struct NodeId {
+    pub index: u32
+    pub generation: u32
+}
+
+/// Opaque handle to a JavaScript function held by the engine.
+@derive(Copy, Eq, Hash)
+pub struct CallbackId {
+    pub index: u32
+    pub generation: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TimerId { pub v: u64 }
+
+@derive(Copy, Eq, Hash)
+pub struct RequestId { pub v: u64 }
+
+pub enum HostError {
+    Stale { node: NodeId }
+    NotFound { what: str }
+    Hierarchy { why: str }
+    InvalidSelector { selector: str }
+    InvalidName { name: str }
+    Refused { why: str }
+    Limit { what: str }
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind { Document, Element, Text, Comment, Fragment }
+
+@derive(Copy)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+@derive(Copy)
+pub struct Metrics {
+    pub rect: Rect
+    pub offset_width: f64
+    pub offset_height: f64
+    pub offset_left: f64
+    pub offset_top: f64
+    pub client_width: f64
+    pub client_height: f64
+    pub scroll_width: f64
+    pub scroll_height: f64
+}
+
+@derive(Copy, Eq)
+pub enum Dirty { None, Paint, Layout, Style }
+
+@derive(Copy)
+pub struct ListenerOpts {
+    pub capture: bool = false
+    pub once: bool = false
+    pub passive: bool = false
+}
+
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub credentials: Credentials = .SameOrigin
+}
+
+@derive(Copy, Eq)
+pub enum Credentials { Omit, SameOrigin, Include }
+
+pub struct Response {
+    pub url: str
+    pub status: u16
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub redirected: bool = false
+}
+
+pub enum FetchResult {
+    Done { response: Response }
+    Failed { why: str }
+}
+
+@derive(Copy, Eq)
+pub enum Level { Log, Info, Warn, Error, Debug }
+
+/// What Sangre exposes to the engine. Every call is synchronous and never
+/// re-enters JavaScript.
+pub trait Host {
+    fn document(h: Self) -> NodeId
+    fn is_alive(h: Self, n: NodeId) -> bool
+    fn is_connected(h: Self, n: NodeId) -> bool fails { HostError }
+    fn kind(h: Self, n: NodeId) -> NodeKind fails { HostError }
+    fn tag_name(h: Self, n: NodeId) -> str fails { HostError }
+    fn parent(h: Self, n: NodeId) -> Option<NodeId> fails { HostError }
+    fn children(h: Self, n: NodeId) -> Vec<NodeId> fails { HostError }
+    fn next_sibling(h: Self, n: NodeId) -> Option<NodeId> fails { HostError }
+    fn prev_sibling(h: Self, n: NodeId) -> Option<NodeId> fails { HostError }
+    fn text_content(h: Self, n: NodeId) -> str fails { HostError }
+    fn by_id(h: Self, id: str) -> Option<NodeId>
+    fn query(h: Self, root: NodeId, selector: str, first_only: bool) -> Vec<NodeId> fails { HostError }
+    fn matches(h: Self, n: NodeId, selector: str) -> bool fails { HostError }
+    fn serialize(h: Self, n: NodeId, outer: bool) -> str fails { HostError }
+
+    fn create_element(mut h: Self, tag: str) -> NodeId fails { HostError }
+    fn create_text(mut h: Self, text: str) -> NodeId fails { HostError }
+    fn create_fragment(mut h: Self) -> NodeId fails { HostError }
+    fn clone_node(mut h: Self, n: NodeId, deep: bool) -> NodeId fails { HostError }
+    fn insert(mut h: Self, parent: NodeId, child: NodeId, before: Option<NodeId>) fails { HostError }
+    fn remove(mut h: Self, parent: NodeId, child: NodeId) fails { HostError }
+    fn set_text_content(mut h: Self, n: NodeId, text: str) fails { HostError }
+    fn set_inner_html(mut h: Self, n: NodeId, html: str) fails { HostError }
+
+    fn attr(h: Self, n: NodeId, name: str) -> Option<str> fails { HostError }
+    fn attrs(h: Self, n: NodeId) -> Vec<(str, str)> fails { HostError }
+    fn set_attr(mut h: Self, n: NodeId, name: str, value: str) fails { HostError }
+    fn remove_attr(mut h: Self, n: NodeId, name: str) fails { HostError }
+    fn form_value(h: Self, n: NodeId) -> str fails { HostError }
+    fn set_form_value(mut h: Self, n: NodeId, value: str) fails { HostError }
+    fn checked(h: Self, n: NodeId) -> bool fails { HostError }
+    fn set_checked(mut h: Self, n: NodeId, on: bool) fails { HostError }
+
+    fn inline_style(h: Self, n: NodeId, prop: str) -> str fails { HostError }
+    fn set_inline_style(mut h: Self, n: NodeId, prop: str, value: str) fails { HostError }
+    fn computed_style(mut h: Self, n: NodeId, prop: str) -> str fails { HostError }
+    fn metrics(mut h: Self, n: NodeId) -> Metrics fails { HostError }
+    fn mark_dirty(mut h: Self, n: NodeId, level: Dirty) fails { HostError }
+    fn viewport(h: Self) -> Rect
+    fn scroll_to(mut h: Self, x: f64, y: f64)
+
+    fn listener_added(mut h: Self, n: NodeId, kind: str, opts: ListenerOpts) fails { HostError }
+    fn listener_removed(mut h: Self, n: NodeId, kind: str, opts: ListenerOpts) fails { HostError }
+
+    fn set_timer(mut h: Self, cb: CallbackId, delay_ms: u64, repeat: bool) -> TimerId fails { HostError }
+    fn clear_timer(mut h: Self, t: TimerId)
+    fn request_frame(mut h: Self, cb: CallbackId) -> TimerId fails { HostError }
+    fn fetch(mut h: Self, move req: Request) -> RequestId fails { HostError }
+    fn abort(mut h: Self, r: RequestId)
+    fn now_ms(h: Self) -> f64
+
+    fn location(h: Self) -> str
+    fn navigate(mut h: Self, url: str, replace: bool) fails { HostError }
+    fn cookie(h: Self) -> str
+    fn set_cookie(mut h: Self, value: str)
+    fn storage_get(h: Self, session: bool, key: str) -> Option<str>
+    fn storage_set(mut h: Self, session: bool, key: str, value: Option<str>) fails { HostError }
+    fn console(mut h: Self, level: Level, text: str)
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub heap_bytes: u64 = 67108864
+    pub steps_per_task: u64 = 50000000
+    pub max_call_depth: u64 = 512
+    pub max_queued_tasks: u64 = 10000
+}
+
+pub struct RealmConfig {
+    pub url: str
+    pub limits: Limits = Limits {}
+}
+
+/// A value copied out of the realm. It holds no heap handle.
+pub enum Out {
+    Undefined
+    Null
+    Bool { v: bool }
+    Number { v: f64 }
+    Str { v: str }
+    Node { v: NodeId }
+    Other { summary: str }
+}
+
+pub struct Exception {
+    pub name: str
+    pub message: str
+    pub stack: str = ""
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+pub enum Completion {
+    Value { v: Out }
+    Thrown { e: Exception }
+    /// The step or memory limit stopped execution.
+    Aborted { why: str }
+}
+
+pub enum Task {
+    Script { source: str, origin: str }
+    Timer { id: TimerId, cb: CallbackId }
+    Frame { id: TimerId, cb: CallbackId, time_ms: f64 }
+    FetchDone { id: RequestId, result: FetchResult }
+    Event { target: NodeId, event: Event }
+}
+
+pub struct Event {
+    pub kind: str
+    pub bubbles: bool = true
+    pub cancelable: bool = true
+    pub trusted: bool = true
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub button: i64 = 0
+    pub key: str = ""
+    pub code: str = ""
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    pub data: str = ""
+}
+
+pub struct Dispatched {
+    pub default_prevented: bool = false
+    pub errors: Vec<Exception> = []
+}
+
+pub struct TaskRun {
+    pub ran: bool
+    pub errors: Vec<Exception> = []
+    pub queued: u64 = 0
+}
+
+@derive(Copy)
+pub struct HeapStats {
+    pub used_bytes: u64
+    pub limit_bytes: u64
+    pub objects: u64
+    pub wrappers: u64
+    pub collections: u64
+}
+
+pub struct Collected {
+    pub freed_bytes: u64
+    /// Detached nodes whose wrappers were collected, one entry per node.
+    pub released: Vec<NodeId> = []
+}
+
+namespace sangre_js
+
+/// A host with no page, used by the command-line runner and plain script tests.
+/// Every node operation fails with NotFound.
+@derive(Copy)
+pub struct NoHost {}
+
+priv fn no_page() -> sangre_js.binding.HostError { sangre_js.binding.HostError.NotFound { what: "no page is attached" } }
+
+impl sangre_js.binding.Host for NoHost {
+    fn document(h: NoHost) -> sangre_js.binding.NodeId { sangre_js.binding.NodeId { index: 0, generation: 0 } }
+    fn is_alive(h: NoHost, n: sangre_js.binding.NodeId) -> bool { false }
+    fn is_connected(h: NoHost, n: sangre_js.binding.NodeId) -> bool fails { sangre_js.binding.HostError } { fail no_page() }
+    fn kind(h: NoHost, n: sangre_js.binding.NodeId) -> sangre_js.binding.NodeKind fails { sangre_js.binding.HostError } { fail no_page() }
+    fn tag_name(h: NoHost, n: sangre_js.binding.NodeId) -> str fails { sangre_js.binding.HostError } { fail no_page() }
+    fn parent(h: NoHost, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn children(h: NoHost, n: sangre_js.binding.NodeId) -> Vec<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn next_sibling(h: NoHost, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn prev_sibling(h: NoHost, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn text_content(h: NoHost, n: sangre_js.binding.NodeId) -> str fails { sangre_js.binding.HostError } { fail no_page() }
+    fn by_id(h: NoHost, id: str) -> Option<sangre_js.binding.NodeId> { .None }
+    fn query(h: NoHost, root: sangre_js.binding.NodeId, selector: str, first_only: bool) -> Vec<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn matches(h: NoHost, n: sangre_js.binding.NodeId, selector: str) -> bool fails { sangre_js.binding.HostError } { fail no_page() }
+    fn serialize(h: NoHost, n: sangre_js.binding.NodeId, outer: bool) -> str fails { sangre_js.binding.HostError } { fail no_page() }
+    fn create_element(mut h: NoHost, tag: str) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn create_text(mut h: NoHost, text: str) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn create_fragment(mut h: NoHost) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn clone_node(mut h: NoHost, n: sangre_js.binding.NodeId, deep: bool) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn insert(mut h: NoHost, parent: sangre_js.binding.NodeId, child: sangre_js.binding.NodeId, before: Option<sangre_js.binding.NodeId>) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn remove(mut h: NoHost, parent: sangre_js.binding.NodeId, child: sangre_js.binding.NodeId) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_text_content(mut h: NoHost, n: sangre_js.binding.NodeId, text: str) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_inner_html(mut h: NoHost, n: sangre_js.binding.NodeId, html: str) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn attr(h: NoHost, n: sangre_js.binding.NodeId, name: str) -> Option<str> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn attrs(h: NoHost, n: sangre_js.binding.NodeId) -> Vec<(str, str)> fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_attr(mut h: NoHost, n: sangre_js.binding.NodeId, name: str, value: str) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn remove_attr(mut h: NoHost, n: sangre_js.binding.NodeId, name: str) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn form_value(h: NoHost, n: sangre_js.binding.NodeId) -> str fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_form_value(mut h: NoHost, n: sangre_js.binding.NodeId, value: str) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn checked(h: NoHost, n: sangre_js.binding.NodeId) -> bool fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_checked(mut h: NoHost, n: sangre_js.binding.NodeId, on: bool) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn inline_style(h: NoHost, n: sangre_js.binding.NodeId, prop: str) -> str fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_inline_style(mut h: NoHost, n: sangre_js.binding.NodeId, prop: str, value: str) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn computed_style(mut h: NoHost, n: sangre_js.binding.NodeId, prop: str) -> str fails { sangre_js.binding.HostError } { fail no_page() }
+    fn metrics(mut h: NoHost, n: sangre_js.binding.NodeId) -> sangre_js.binding.Metrics fails { sangre_js.binding.HostError } { fail no_page() }
+    fn mark_dirty(mut h: NoHost, n: sangre_js.binding.NodeId, level: sangre_js.binding.Dirty) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn viewport(h: NoHost) -> sangre_js.binding.Rect { sangre_js.binding.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    fn scroll_to(mut h: NoHost, x: f64, y: f64) { }
+    fn listener_added(mut h: NoHost, n: sangre_js.binding.NodeId, kind: str, opts: sangre_js.binding.ListenerOpts) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn listener_removed(mut h: NoHost, n: sangre_js.binding.NodeId, kind: str, opts: sangre_js.binding.ListenerOpts) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn set_timer(mut h: NoHost, cb: sangre_js.binding.CallbackId, delay_ms: u64, repeat: bool) -> sangre_js.binding.TimerId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn clear_timer(mut h: NoHost, t: sangre_js.binding.TimerId) { }
+    fn request_frame(mut h: NoHost, cb: sangre_js.binding.CallbackId) -> sangre_js.binding.TimerId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn fetch(mut h: NoHost, move req: sangre_js.binding.Request) -> sangre_js.binding.RequestId fails { sangre_js.binding.HostError } { fail no_page() }
+    fn abort(mut h: NoHost, r: sangre_js.binding.RequestId) { }
+    fn now_ms(h: NoHost) -> f64 { 0.0 }
+    fn location(h: NoHost) -> str { "" }
+    fn navigate(mut h: NoHost, url: str, replace: bool) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn cookie(h: NoHost) -> str { "" }
+    fn set_cookie(mut h: NoHost, value: str) { }
+    fn storage_get(h: NoHost, session: bool, key: str) -> Option<str> { .None }
+    fn storage_set(mut h: NoHost, session: bool, key: str, value: Option<str>) fails { sangre_js.binding.HostError } { fail no_page() }
+    fn console(mut h: NoHost, level: sangre_js.binding.Level, text: str) { }
+}

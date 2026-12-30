@@ -1,9 +1,9 @@
 namespace sangre_js
 
 /// Length of an array-like receiver.
-pub fn Interp.like_length(mut it: Interp, v: Value) -> u64 fails { Thrown } {
-    let l = it.get_property(v, "length")?
-    it.to_length(l)?
+pub fn Interp.like_length<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u64 fails { Thrown } {
+    let l = it.get_property(mut host, v, "length")?
+    it.to_length(mut host, l)?
 }
 
 pub fn Interp.idx_key(i: u64) -> str {
@@ -12,7 +12,7 @@ pub fn Interp.idx_key(i: u64) -> str {
     k
 }
 
-pub fn Interp.has_index(mut it: Interp, v: Value, i: u64) -> bool fails { Thrown } {
+pub fn Interp.has_index<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, i: u64) -> bool fails { Thrown } {
     let k = Interp.idx_key(i)
     if v is .Obj(o) {
         let cur = Option.Some(o)
@@ -22,12 +22,12 @@ pub fn Interp.has_index(mut it: Interp, v: Value, i: u64) -> bool fails { Thrown
         }
         return false
     }
-    let _ = it.get_property(v, k)?
+    let _ = it.get_property(mut host, v, k)?
     true
 }
 
-pub fn Interp.set_like_length(mut it: Interp, v: Value, n: u64) -> () fails { Thrown } {
-    it.set_property(v, "length", .Num(n.to_f64()))?
+pub fn Interp.set_like_length<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, n: u64) -> () fails { Thrown } {
+    it.set_property(mut host, v, "length", .Num(n.to_f64()))?
 }
 
 pub fn rel_index(n: f64, len: u64) -> u64 {
@@ -41,18 +41,18 @@ pub fn rel_index(n: f64, len: u64) -> u64 {
     n.to_u64()
 }
 
-pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+pub fn Interp.array_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     if id == N_ARRAY {
-        let arr = it.new_array()
+        let arr = it.new_array(mut host)
         if args.len() == 1 && args[0] is .Num(n) {
             let u = to_uint32(n)
-            if u.to_f64() != n { fail it.throw_error(2, "invalid array length") }
-            it.set_array_length(arr, u.to_u64())
+            if u.to_f64() != n { fail it.throw_error(mut host, 2, "invalid array length") }
+            it.set_array_length(mut host, arr, u.to_u64())
         } else {
             for i in 0..args.len() {
                 it.rt.put_own(arr, Interp.idx_key(i), args[i])
             }
-            it.set_array_length(arr, args.len())
+            it.set_array_length(mut host, arr, args.len())
         }
         return .Obj(arr)
     }
@@ -62,53 +62,53 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
         return .Bool(false)
     }
     let _ = construct
-    let t = it.check_receiver(this_val)?
-    let len = it.like_length(t)?
+    let t = it.check_receiver(mut host, this_val)?
+    let len = it.like_length(mut host, t)?
     let a0 = Interp.arg(args, 0)
 
     if id == N_PUSH {
         if t is .Obj(o) {
             if !it.rt.objects[o.to_u64()].extensible && !args.is_empty() {
-                fail it.type_error("cannot add property, object is not extensible")
+                fail it.type_error(mut host, "cannot add property, object is not extensible")
             }
         }
         let n = len
         for a in args {
-            it.set_property(t, Interp.idx_key(n), a)?
+            it.set_property(mut host, t, Interp.idx_key(n), a)?
             n = n + 1
         }
-        it.set_like_length(t, n)?
+        it.set_like_length(mut host, t, n)?
         return .Num(n.to_f64())
     }
     if id == N_POP {
         if len == 0 {
-            it.set_like_length(t, 0)?
+            it.set_like_length(mut host, t, 0)?
             return .Undefined
         }
         let k = Interp.idx_key(len - 1)
-        let v = it.get_property(t, k)?
+        let v = it.get_property(mut host, t, k)?
         if t is .Obj(o) { let _ = it.rt.delete_own(o, k) }
-        it.set_like_length(t, len - 1)?
+        it.set_like_length(mut host, t, len - 1)?
         return v
     }
     if id == N_SHIFT {
         if len == 0 {
-            it.set_like_length(t, 0)?
+            it.set_like_length(mut host, t, 0)?
             return .Undefined
         }
-        let first = it.get_property(t, "0")?
+        let first = it.get_property(mut host, t, "0")?
         for i in 1..len {
             let from = Interp.idx_key(i)
             let to = Interp.idx_key(i - 1)
-            if it.has_index(t, i)? {
-                let v = it.get_property(t, from)?
-                it.set_property(t, to, v)?
+            if it.has_index(mut host, t, i)? {
+                let v = it.get_property(mut host, t, from)?
+                it.set_property(mut host, t, to, v)?
             } else if t is .Obj(o) {
                 let _ = it.rt.delete_own(o, to)
             }
         }
         if t is .Obj(o) { let _ = it.rt.delete_own(o, Interp.idx_key(len - 1)) }
-        it.set_like_length(t, len - 1)?
+        it.set_like_length(mut host, t, len - 1)?
         return first
     }
     if id == N_UNSHIFT {
@@ -118,9 +118,9 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             while i > 0 {
                 let from = Interp.idx_key(i - 1)
                 let to = Interp.idx_key(i + count - 1)
-                if it.has_index(t, i - 1)? {
-                    let v = it.get_property(t, from)?
-                    it.set_property(t, to, v)?
+                if it.has_index(mut host, t, i - 1)? {
+                    let v = it.get_property(mut host, t, from)?
+                    it.set_property(mut host, t, to, v)?
                 } else if t is .Obj(o) {
                     let _ = it.rt.delete_own(o, to)
                 }
@@ -128,55 +128,55 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             }
         }
         for j in 0..count {
-            it.set_property(t, Interp.idx_key(j), args[j])?
+            it.set_property(mut host, t, Interp.idx_key(j), args[j])?
         }
-        it.set_like_length(t, len + count)?
+        it.set_like_length(mut host, t, len + count)?
         return .Num((len + count).to_f64())
     }
     if id == N_SLICE {
-        let start = rel_index(it.to_integer(a0)?, len)
+        let start = rel_index(it.to_integer(mut host, a0)?, len)
         let a1 = Interp.arg(args, 1)
-        let end = if a1 is .Undefined { len } else { rel_index(it.to_integer(a1)?, len) }
-        let arr = it.new_array()
+        let end = if a1 is .Undefined { len } else { rel_index(it.to_integer(mut host, a1)?, len) }
+        let arr = it.new_array(mut host)
         let n: u64 = 0
         let i = start
         while i < end {
-            if it.has_index(t, i)? {
-                let v = it.get_property(t, Interp.idx_key(i))?
+            if it.has_index(mut host, t, i)? {
+                let v = it.get_property(mut host, t, Interp.idx_key(i))?
                 it.rt.put_own(arr, Interp.idx_key(n), v)
             }
             n = n + 1
             i = i + 1
         }
-        it.set_array_length(arr, n)
+        it.set_array_length(mut host, arr, n)
         return .Obj(arr)
     }
     if id == N_SPLICE {
-        let arr = it.new_array()
+        let arr = it.new_array(mut host)
         if args.is_empty() {
             return .Obj(arr)
         }
-        let start = rel_index(it.to_integer(a0)?, len)
+        let start = rel_index(it.to_integer(mut host, a0)?, len)
         let insert = if args.len() > 2 { args.len() - 2 } else { 0 }
         let del = if args.is_empty() { 0 } else if args.len() == 1 { len - start } else {
-            let d = it.to_integer(args[1])?
+            let d = it.to_integer(mut host, args[1])?
             if d < 0.0 { 0 } else if d > (len - start).to_f64() { len - start } else { d.to_u64() }
         }
         for i in 0..del {
-            if it.has_index(t, start + i)? {
-                let v = it.get_property(t, Interp.idx_key(start + i))?
+            if it.has_index(mut host, t, start + i)? {
+                let v = it.get_property(mut host, t, Interp.idx_key(start + i))?
                 it.rt.put_own(arr, Interp.idx_key(i), v)
             }
         }
-        it.set_array_length(arr, del)
+        it.set_array_length(mut host, arr, del)
         if insert < del {
             let i = start
             while i < len - del {
                 let from = i + del
                 let to = i + insert
-                if it.has_index(t, from)? {
-                    let v = it.get_property(t, Interp.idx_key(from))?
-                    it.set_property(t, Interp.idx_key(to), v)?
+                if it.has_index(mut host, t, from)? {
+                    let v = it.get_property(mut host, t, Interp.idx_key(from))?
+                    it.set_property(mut host, t, Interp.idx_key(to), v)?
                 } else if t is .Obj(o) {
                     let _ = it.rt.delete_own(o, Interp.idx_key(to))
                 }
@@ -192,9 +192,9 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             while i > start {
                 let from = i + del - 1
                 let to = i + insert - 1
-                if it.has_index(t, from)? {
-                    let v = it.get_property(t, Interp.idx_key(from))?
-                    it.set_property(t, Interp.idx_key(to), v)?
+                if it.has_index(mut host, t, from)? {
+                    let v = it.get_property(mut host, t, Interp.idx_key(from))?
+                    it.set_property(mut host, t, Interp.idx_key(to), v)?
                 } else if t is .Obj(o) {
                     let _ = it.rt.delete_own(o, Interp.idx_key(to))
                 }
@@ -202,21 +202,22 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             }
         }
         for j in 0..insert {
-            it.set_property(t, Interp.idx_key(start + j), args[j + 2])?
+            it.set_property(mut host, t, Interp.idx_key(start + j), args[j + 2])?
         }
-        it.set_like_length(t, len - del + insert)?
+        it.set_like_length(mut host, t, len - del + insert)?
         return .Obj(arr)
     }
     if id == N_INDEXOF || id == N_INCLUDES {
-        let from = if args.len() > 1 { it.to_integer(args[1])? } else { 0.0 }
+        let from = if args.len() > 1 { it.to_integer(mut host, args[1])? } else { 0.0 }
         let start = if from < 0.0 {
             let s = len.to_f64() + from
             if s < 0.0 { 0 } else { s.to_u64() }
         } else if from >= len.to_f64() { len } else { from.to_u64() }
         for i in start..len {
-            if id == N_INDEXOF && !it.has_index(t, i)? { continue }
-            let v = it.get_property(t, Interp.idx_key(i))?
-            let same = if id == N_INCLUDES { it.same_value_zero(v, a0) } else { it.strict_equals(v, a0) }
+            if id == N_INDEXOF && !it.has_index(mut host, t, i)? { continue }
+            let v = it.get_property(mut host, t, Interp.idx_key(i))?
+            let same = false
+            if id == N_INCLUDES { same = it.same_value_zero(mut host, v, a0) } else { same = it.strict_equals(mut host, v, a0) }
             if same { return if id == N_INCLUDES { .Bool(true) } else { .Num(i.to_f64()) } }
         }
         return if id == N_INCLUDES { .Bool(false) } else { .Num(-1.0) }
@@ -224,30 +225,30 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
     if id == N_LASTINDEXOF {
         let i = len
         while i > 0 {
-            if it.has_index(t, i - 1)? {
-                let v = it.get_property(t, Interp.idx_key(i - 1))?
-                if it.strict_equals(v, a0) { return .Num((i - 1).to_f64()) }
+            if it.has_index(mut host, t, i - 1)? {
+                let v = it.get_property(mut host, t, Interp.idx_key(i - 1))?
+                if it.strict_equals(mut host, v, a0) { return .Num((i - 1).to_f64()) }
             }
             i = i - 1
         }
         return .Num(-1.0)
     }
     if id == N_JOIN || id == N_ARR_TOSTRING {
-        let sep = if id == N_JOIN && !(a0 is .Undefined) { it.to_string(a0)? } else { "," }
-        return it.rt.intern(it.join_like(t, len, sep)?)
+        let sep = if id == N_JOIN && !(a0 is .Undefined) { it.to_string(mut host, a0)? } else { "," }
+        return it.rt.intern(it.join_like(mut host, t, len, sep)?)
     }
     if id == N_FOREACH || id == N_MAP || id == N_FILTER || id == N_SOME || id == N_EVERY || id == N_FIND || id == N_FINDINDEX {
         if !it.rt.is_callable(a0) {
-            fail it.type_error("callback is not a function")
+            fail it.type_error(mut host, "callback is not a function")
         }
         let this_arg = Interp.arg(args, 1)
-        let result = if id == N_MAP || id == N_FILTER { Value.Obj(it.new_array()) } else { Value.Undefined }
+        let result = if id == N_MAP || id == N_FILTER { Value.Obj(it.new_array(mut host)) } else { Value.Undefined }
         let count: u64 = 0
         for i in 0..len {
-            it.tick()?
-            if (id == N_MAP || id == N_FILTER || id == N_SOME || id == N_EVERY || id == N_FOREACH) && !it.has_index(t, i)? { continue }
-            let v = it.get_property(t, Interp.idx_key(i))?
-            let r = it.call_value(a0, this_arg, [v, .Num(i.to_f64()), t])?
+            it.tick(mut host)?
+            if (id == N_MAP || id == N_FILTER || id == N_SOME || id == N_EVERY || id == N_FOREACH) && !it.has_index(mut host, t, i)? { continue }
+            let v = it.get_property(mut host, t, Interp.idx_key(i))?
+            let r = it.call_value(mut host, a0, this_arg, [v, .Num(i.to_f64()), t])?
             if id == N_MAP {
                 if result is .Obj(ro) {
                     it.rt.put_own(ro, Interp.idx_key(i), r)
@@ -270,11 +271,11 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             }
         }
         if id == N_MAP {
-            if result is .Obj(ro) { it.set_array_length(ro, len) }
+            if result is .Obj(ro) { it.set_array_length(mut host, ro, len) }
             return result
         }
         if id == N_FILTER {
-            if result is .Obj(ro) { it.set_array_length(ro, count) }
+            if result is .Obj(ro) { it.set_array_length(mut host, ro, count) }
             return result
         }
         if id == N_SOME { return .Bool(false) }
@@ -284,7 +285,7 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
     }
     if id == N_REDUCE || id == N_REDUCERIGHT {
         if !it.rt.is_callable(a0) {
-            fail it.type_error("callback is not a function")
+            fail it.type_error(mut host, "callback is not a function")
         }
         let acc = Interp.arg(args, 1)
         let has_acc = args.len() > 1
@@ -293,31 +294,31 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
         while k > 0 {
             let i = if id == N_REDUCE { len - k } else { k - 1 }
             k = k - 1
-            if !it.has_index(t, i)? { continue }
-            let v = it.get_property(t, Interp.idx_key(i))?
+            if !it.has_index(mut host, t, i)? { continue }
+            let v = it.get_property(mut host, t, Interp.idx_key(i))?
             if !started {
                 acc = v
                 started = true
                 continue
             }
-            acc = it.call_value(a0, .Undefined, [acc, v, .Num(i.to_f64()), t])?
+            acc = it.call_value(mut host, a0, .Undefined, [acc, v, .Num(i.to_f64()), t])?
         }
         if !started {
-            fail it.type_error("reduce of empty array with no initial value")
+            fail it.type_error(mut host, "reduce of empty array with no initial value")
         }
         return acc
     }
     if id == N_SORT {
         let cmp = a0
         if !(cmp is .Undefined) && !it.rt.is_callable(cmp) {
-            fail it.type_error("the comparison function must be either a function or undefined")
+            fail it.type_error(mut host, "the comparison function must be either a function or undefined")
         }
         // collect present elements; undefined values sort to the end; holes dropped to end? holes go to end and stay holes.
         let vals: Vec<Value> = []
         let holes: u64 = 0
         for i in 0..len {
-            if it.has_index(t, i)? {
-                vals.push(it.get_property(t, Interp.idx_key(i))?)
+            if it.has_index(mut host, t, i)? {
+                vals.push(it.get_property(mut host, t, Interp.idx_key(i))?)
             } else {
                 holes = holes + 1
             }
@@ -327,7 +328,7 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
         while i < vals.len() {
             let j = i
             while j > 0 {
-                let c = it.sort_compare(vals[j - 1], vals[j], cmp)?
+                let c = it.sort_compare(mut host, vals[j - 1], vals[j], cmp)?
                 if c > 0.0 {
                     let tmp = vals[j - 1]
                     vals[j - 1] = vals[j]
@@ -338,7 +339,7 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             i = i + 1
         }
         for i in 0..vals.len() {
-            it.set_property(t, Interp.idx_key(i), vals[i])?
+            it.set_property(mut host, t, Interp.idx_key(i), vals[i])?
         }
         for i in vals.len()..len {
             if t is .Obj(o) { let _ = it.rt.delete_own(o, Interp.idx_key(i)) }
@@ -347,7 +348,7 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
         return t
     }
     if id == N_CONCAT {
-        let arr = it.new_array()
+        let arr = it.new_array(mut host)
         let n: u64 = 0
         let all: Vec<Value> = [t]
         for a in args { all.push(a) }
@@ -355,10 +356,10 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             let spread = false
             if item is .Obj(o) { spread = it.rt.objects[o.to_u64()].class == .Array }
             if spread {
-                let l = it.like_length(item)?
+                let l = it.like_length(mut host, item)?
                 for i in 0..l {
-                    if it.has_index(item, i)? {
-                        let v = it.get_property(item, Interp.idx_key(i))?
+                    if it.has_index(mut host, item, i)? {
+                        let v = it.get_property(mut host, item, Interp.idx_key(i))?
                         it.rt.put_own(arr, Interp.idx_key(n), v)
                     }
                     n = n + 1
@@ -368,7 +369,7 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
                 n = n + 1
             }
         }
-        it.set_array_length(arr, n)
+        it.set_array_length(mut host, arr, n)
         return .Obj(arr)
     }
     if id == N_REVERSE {
@@ -377,31 +378,31 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
             let upper = len - lower - 1
             let lk = Interp.idx_key(lower)
             let uk = Interp.idx_key(upper)
-            let lv = it.get_property(t, lk)?
-            let uv = it.get_property(t, uk)?
-            let lh = it.has_index(t, lower)?
-            let uh = it.has_index(t, upper)?
+            let lv = it.get_property(mut host, t, lk)?
+            let uv = it.get_property(mut host, t, uk)?
+            let lh = it.has_index(mut host, t, lower)?
+            let uh = it.has_index(mut host, t, upper)?
             if lh && uh {
-                it.set_property(t, lk, uv)?
-                it.set_property(t, uk, lv)?
+                it.set_property(mut host, t, lk, uv)?
+                it.set_property(mut host, t, uk, lv)?
             } else if uh {
                 if t is .Obj(o) { let _ = it.rt.delete_own(o, uk) }
-                it.set_property(t, lk, uv)?
+                it.set_property(mut host, t, lk, uv)?
             } else if lh {
                 if t is .Obj(o) { let _ = it.rt.delete_own(o, lk) }
-                it.set_property(t, uk, lv)?
+                it.set_property(mut host, t, uk, lv)?
             }
             lower = lower + 1
         }
         return t
     }
     if id == N_FILL {
-        let start = rel_index(it.to_integer(Interp.arg(args, 1))?, len)
+        let start = rel_index(it.to_integer(mut host, Interp.arg(args, 1))?, len)
         let a2 = Interp.arg(args, 2)
-        let end = if a2 is .Undefined { len } else { rel_index(it.to_integer(a2)?, len) }
+        let end = if a2 is .Undefined { len } else { rel_index(it.to_integer(mut host, a2)?, len) }
         let i = start
         while i < end {
-            it.set_property(t, Interp.idx_key(i), a0)?
+            it.set_property(mut host, t, Interp.idx_key(i), a0)?
             i = i + 1
         }
         return t
@@ -409,37 +410,37 @@ pub fn Interp.array_native(mut it: Interp, id: u32, this_val: Value, args: Vec<V
     .Undefined
 }
 
-pub fn Interp.same_value_zero(it: Interp, a: Value, b: Value) -> bool {
+pub fn Interp.same_value_zero<H: sangre_js.binding.Host>(it: Interp, mut host: H, a: Value, b: Value) -> bool {
     if a is .Num(x) && b is .Num(y) {
         if std.f64.is_nan(x) && std.f64.is_nan(y) { return true }
         return x == y
     }
-    it.strict_equals(a, b)
+    it.strict_equals(mut host, a, b)
 }
 
-pub fn Interp.join_like(mut it: Interp, t: Value, len: u64, sep: str) -> str fails { Thrown } {
+pub fn Interp.join_like<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, t: Value, len: u64, sep: str) -> str fails { Thrown } {
     let out = ""
     for i in 0..len {
         if i > 0 { out.push(sep) }
-        let v = it.get_property(t, Interp.idx_key(i))?
+        let v = it.get_property(mut host, t, Interp.idx_key(i))?
         if v is .Undefined || v is .Null { continue }
-        out.push(it.to_string(v)?)
+        out.push(it.to_string(mut host, v)?)
     }
     out
 }
 
-pub fn Interp.sort_compare(mut it: Interp, x: Value, y: Value, cmp: Value) -> f64 fails { Thrown } {
+pub fn Interp.sort_compare<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, x: Value, y: Value, cmp: Value) -> f64 fails { Thrown } {
     if x is .Undefined && y is .Undefined { return 0.0 }
     if x is .Undefined { return 1.0 }
     if y is .Undefined { return -1.0 }
     if !(cmp is .Undefined) {
-        let r = it.call_value(cmp, .Undefined, [x, y])?
-        let n = it.to_number(r)?
+        let r = it.call_value(mut host, cmp, .Undefined, [x, y])?
+        let n = it.to_number(mut host, r)?
         if std.f64.is_nan(n) { return 0.0 }
         return n
     }
-    let sx = it.to_string(x)?
-    let sy = it.to_string(y)?
+    let sx = it.to_string(mut host, x)?
+    let sy = it.to_string(mut host, y)?
     if sx < sy { return -1.0 }
     if sx > sy { return 1.0 }
     0.0

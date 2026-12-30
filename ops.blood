@@ -1,6 +1,6 @@
 namespace sangre_js
 
-pub fn Interp.strict_equals(it: Interp, a: Value, b: Value) -> bool {
+pub fn Interp.strict_equals<H: sangre_js.binding.Host>(it: Interp, mut host: H, a: Value, b: Value) -> bool {
     match a {
         .Undefined => b is .Undefined,
         .Null => b is .Null,
@@ -23,48 +23,48 @@ pub fn Interp.strict_equals(it: Interp, a: Value, b: Value) -> bool {
     }
 }
 
-pub fn Interp.loose_equals(mut it: Interp, a: Value, b: Value) -> bool fails { Thrown } {
+pub fn Interp.loose_equals<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, a: Value, b: Value) -> bool fails { Thrown } {
     let ta = it.rt.type_of(a)
     let tb = it.rt.type_of(b)
-    if ta == tb { return it.strict_equals(a, b) }
+    if ta == tb { return it.strict_equals(mut host, a, b) }
     if (a is .Null && b is .Undefined) || (a is .Undefined && b is .Null) { return true }
     if a is .Num(_) && b is .Str(_) {
-        let n = it.to_number(b)?
-        return it.loose_equals(a, .Num(n))?
+        let n = it.to_number(mut host, b)?
+        return it.loose_equals(mut host, a, .Num(n))?
     }
     if a is .Str(_) && b is .Num(_) {
-        let n = it.to_number(a)?
-        return it.loose_equals(.Num(n), b)?
+        let n = it.to_number(mut host, a)?
+        return it.loose_equals(mut host, .Num(n), b)?
     }
     if a is .Bool(_) {
-        let n = it.to_number(a)?
-        return it.loose_equals(.Num(n), b)?
+        let n = it.to_number(mut host, a)?
+        return it.loose_equals(mut host, .Num(n), b)?
     }
     if b is .Bool(_) {
-        let n = it.to_number(b)?
-        return it.loose_equals(a, .Num(n))?
+        let n = it.to_number(mut host, b)?
+        return it.loose_equals(mut host, a, .Num(n))?
     }
     if (a is .Str(_) || a is .Num(_)) && b is .Obj(_) {
-        let p = it.to_primitive(b, false)?
-        return it.loose_equals(a, p)?
+        let p = it.to_primitive(mut host, b, false)?
+        return it.loose_equals(mut host, a, p)?
     }
     if a is .Obj(_) && (b is .Str(_) || b is .Num(_)) {
-        let p = it.to_primitive(a, false)?
-        return it.loose_equals(p, b)?
+        let p = it.to_primitive(mut host, a, false)?
+        return it.loose_equals(mut host, p, b)?
     }
     false
 }
 
 /// Abstract relational comparison: .Some(true/false) or .None for undefined.
-pub fn Interp.less_than(mut it: Interp, a: Value, b: Value, left_first: bool) -> Option<bool> fails { Thrown } {
+pub fn Interp.less_than<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, a: Value, b: Value, left_first: bool) -> Option<bool> fails { Thrown } {
     let px = Value.Undefined
     let py = Value.Undefined
     if left_first {
-        px = it.to_primitive(a, true)?
-        py = it.to_primitive(b, true)?
+        px = it.to_primitive(mut host, a, true)?
+        py = it.to_primitive(mut host, b, true)?
     } else {
-        py = it.to_primitive(b, true)?
-        px = it.to_primitive(a, true)?
+        py = it.to_primitive(mut host, b, true)?
+        px = it.to_primitive(mut host, a, true)?
     }
     if px is .Str(x) && py is .Str(y) {
         // UTF-16 code unit order
@@ -76,24 +76,24 @@ pub fn Interp.less_than(mut it: Interp, a: Value, b: Value, left_first: bool) ->
         }
         return .Some(ux.len() < uy.len())
     }
-    let nx = it.to_number(px)?
-    let ny = it.to_number(py)?
+    let nx = it.to_number(mut host, px)?
+    let ny = it.to_number(mut host, py)?
     if std.f64.is_nan(nx) || std.f64.is_nan(ny) { return .None }
     .Some(nx < ny)
 }
 
-pub fn Interp.add(mut it: Interp, a: Value, b: Value) -> Value fails { Thrown } {
-    let pa = it.to_primitive(a, false)?
-    let pb = it.to_primitive(b, false)?
+pub fn Interp.add<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, a: Value, b: Value) -> Value fails { Thrown } {
+    let pa = it.to_primitive(mut host, a, false)?
+    let pb = it.to_primitive(mut host, b, false)?
     if pa is .Str(_) || pb is .Str(_) {
-        let sa = it.to_string(pa)?
-        let sb = it.to_string(pb)?
+        let sa = it.to_string(mut host, pa)?
+        let sb = it.to_string(mut host, pb)?
         let out = sa
         out.push(sb)
         return it.rt.intern(out)
     }
-    let na = it.to_number(pa)?
-    let nb = it.to_number(pb)?
+    let na = it.to_number(mut host, pa)?
+    let nb = it.to_number(mut host, pb)?
     .Num(na + nb)
 }
 
@@ -106,17 +106,17 @@ pub fn js_mod(a: f64, b: f64) -> f64 {
     r
 }
 
-pub fn Interp.binary_num(mut it: Interp, op: str, a: Value, b: Value) -> Value fails { Thrown } {
+pub fn Interp.binary_num<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, a: Value, b: Value) -> Value fails { Thrown } {
     if op == "**" {
-        let x = it.to_number(a)?
-        let y = it.to_number(b)?
+        let x = it.to_number(mut host, a)?
+        let y = it.to_number(mut host, b)?
         return .Num(js_pow(x, y))
     }
     if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
-        let x = to_int32(it.to_number(a)?)
-        let y = it.to_number(b)?
+        let x = to_int32(it.to_number(mut host, a)?)
+        let y = it.to_number(mut host, b)?
         if op == ">>>" {
-            let ux = to_uint32(it.to_number(a)?)
+            let ux = to_uint32(it.to_number(mut host, a)?)
             let sh = to_uint32(y) % 32
             let r = ux.to_u64() >> sh.to_u64()
             return .Num(r.to_f64())
@@ -137,8 +137,8 @@ pub fn Interp.binary_num(mut it: Interp, op: str, a: Value, b: Value) -> Value f
         if op == "|" { return .Num((ux | uy).to_f64()) }
         return .Num((ux ^ uy).to_f64())
     }
-    let x = it.to_number(a)?
-    let y = it.to_number(b)?
+    let x = it.to_number(mut host, a)?
+    let y = it.to_number(mut host, b)?
     if op == "-" { return .Num(x - y) }
     if op == "*" { return .Num(x * y) }
     if op == "/" { return .Num(x / y) }
@@ -154,42 +154,42 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
     std.f64.pow(x, y)
 }
 
-pub fn Interp.eval_binary(mut it: Interp, op: str, left: u32, right: u32, env: u32) -> Value fails { Thrown } {
+pub fn Interp.eval_binary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, left: u32, right: u32, env: u32) -> Value fails { Thrown } {
     if op == "&&" {
-        let a = it.eval_expr(left, env)?
+        let a = it.eval_expr(mut host, left, env)?
         if !to_boolean(it.rt, a) { return a }
-        return it.eval_expr(right, env)?
+        return it.eval_expr(mut host, right, env)?
     }
     if op == "||" {
-        let a = it.eval_expr(left, env)?
+        let a = it.eval_expr(mut host, left, env)?
         if to_boolean(it.rt, a) { return a }
-        return it.eval_expr(right, env)?
+        return it.eval_expr(mut host, right, env)?
     }
     if op == "??" {
-        let a = it.eval_expr(left, env)?
-        if a is .Undefined || a is .Null { return it.eval_expr(right, env)? }
+        let a = it.eval_expr(mut host, left, env)?
+        if a is .Undefined || a is .Null { return it.eval_expr(mut host, right, env)? }
         return a
     }
-    let a = it.eval_expr(left, env)?
-    let b = it.eval_expr(right, env)?
-    if op == "+" { return it.add(a, b)? }
-    if op == "===" { return .Bool(it.strict_equals(a, b)) }
-    if op == "!==" { return .Bool(!it.strict_equals(a, b)) }
-    if op == "==" { return .Bool(it.loose_equals(a, b)?) }
-    if op == "!=" { return .Bool(!it.loose_equals(a, b)?) }
-    if op == "<" { return .Bool(it.less_than(a, b, true)? ?? false) }
-    if op == ">" { return .Bool(it.less_than(b, a, false)? ?? false) }
+    let a = it.eval_expr(mut host, left, env)?
+    let b = it.eval_expr(mut host, right, env)?
+    if op == "+" { return it.add(mut host, a, b)? }
+    if op == "===" { return .Bool(it.strict_equals(mut host, a, b)) }
+    if op == "!==" { return .Bool(!it.strict_equals(mut host, a, b)) }
+    if op == "==" { return .Bool(it.loose_equals(mut host, a, b)?) }
+    if op == "!=" { return .Bool(!it.loose_equals(mut host, a, b)?) }
+    if op == "<" { return .Bool(it.less_than(mut host, a, b, true)? ?? false) }
+    if op == ">" { return .Bool(it.less_than(mut host, b, a, false)? ?? false) }
     if op == "<=" {
-        let r = it.less_than(b, a, false)?
+        let r = it.less_than(mut host, b, a, false)?
         return .Bool(if r is .Some(x) { !x } else { false })
     }
     if op == ">=" {
-        let r = it.less_than(a, b, true)?
+        let r = it.less_than(mut host, a, b, true)?
         return .Bool(if r is .Some(x) { !x } else { false })
     }
     if op == "in" {
         if b is .Obj(o) {
-            let k = it.to_key(a)?
+            let k = it.to_key(mut host, a)?
             if it.rt.objects[o.to_u64()].boxed {
                 if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
                     if k == "length" { return .Bool(true) }
@@ -200,26 +200,26 @@ pub fn Interp.eval_binary(mut it: Interp, op: str, left: u32, right: u32, env: u
             }
             return .Bool(it.rt.find_prop(o, k) is .Some(_))
         }
-        let d = it.describe(b)
+        let d = it.describe(mut host, b)
         let msg = "cannot use 'in' operator to search for ... in "
         msg.push(d)
-        fail it.type_error(msg)
+        fail it.type_error(mut host, msg)
     }
     if op == "instanceof" {
-        return .Bool(it.instance_of(a, b)?)
+        return .Bool(it.instance_of(mut host, a, b)?)
     }
-    it.binary_num(op, a, b)?
+    it.binary_num(mut host, op, a, b)?
 }
 
-pub fn Interp.instance_of(mut it: Interp, a: Value, b: Value) -> bool fails { Thrown } {
+pub fn Interp.instance_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, a: Value, b: Value) -> bool fails { Thrown } {
     if !it.rt.is_callable(b) {
-        let d = it.describe(b)
+        let d = it.describe(mut host, b)
         let msg = "right-hand side of 'instanceof' is not callable"
         let _ = d
-        fail it.type_error(msg)
+        fail it.type_error(mut host, msg)
     }
     if b is .Obj(_) {} else { return false }
-    let proto = it.get_property(b, "prototype")?
+    let proto = it.get_property(mut host, b, "prototype")?
     if proto is .Obj(p) {
         if a is .Obj(o) {
             let cur = it.rt.objects[o.to_u64()].proto
@@ -233,31 +233,31 @@ pub fn Interp.instance_of(mut it: Interp, a: Value, b: Value) -> bool fails { Th
         }
         return false
     }
-    fail it.type_error("function has non-object prototype in instanceof check")
+    fail it.type_error(mut host, "function has non-object prototype in instanceof check")
 }
 
-pub fn Interp.eval_unary(mut it: Interp, op: str, arg: u32, env: u32) -> Value fails { Thrown } {
+pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, arg: u32, env: u32) -> Value fails { Thrown } {
     if op == "typeof" {
         // typeof unresolved identifier is "undefined"
-        if it.node(arg) is .Ident(name) {
-            if it.resolve(env, name) is .None {
+        if it.node(mut host, arg) is .Ident(name) {
+            if it.resolve(mut host, env, name) is .None {
                 if it.rt.find_prop(it.rt.global, name) is .None { return it.rt.intern("undefined") }
             }
         }
-        let v = it.eval_expr(arg, env)?
+        let v = it.eval_expr(mut host, arg, env)?
         return it.rt.intern(it.rt.type_of(v))
     }
     if op == "delete" {
-        let rf = it.eval_ref(arg, env)?
+        let rf = it.eval_ref(mut host, arg, env)?
         match rf {
             .Prop { base, key } => {
                 if base is .Obj(o) { return .Bool(it.rt.delete_own(o, key)) }
                 if base is .Undefined || base is .Null {
-                    let d = it.describe(base)
+                    let d = it.describe(mut host, base)
                     let msg = "cannot convert "
                     msg.push(d)
                     msg.push(" to object")
-                    fail it.type_error(msg)
+                    fail it.type_error(mut host, msg)
                 }
                 return .Bool(true)
             },
@@ -267,80 +267,81 @@ pub fn Interp.eval_unary(mut it: Interp, op: str, arg: u32, env: u32) -> Value f
             },
         }
     }
-    let v = it.eval_expr(arg, env)?
+    let v = it.eval_expr(mut host, arg, env)?
     if op == "!" { return .Bool(!to_boolean(it.rt, v)) }
     if op == "void" { return .Undefined }
-    if op == "+" { return .Num(it.to_number(v)?) }
-    if op == "-" { return .Num(-it.to_number(v)?) }
-    if op == "~" { return .Num((to_int32(it.to_number(v)?) ^ -1).to_f64()) }
+    if op == "+" { return .Num(it.to_number(mut host, v)?) }
+    if op == "-" { return .Num(-it.to_number(mut host, v)?) }
+    if op == "~" { return .Num((to_int32(it.to_number(mut host, v)?) ^ -1).to_f64()) }
     .Undefined
 }
 
-pub fn Interp.eval_update(mut it: Interp, op: str, arg: u32, prefix: bool, env: u32) -> Value fails { Thrown } {
-    let rf = it.eval_ref(arg, env)?
-    let old = it.get_ref(rf)?
-    let n = it.to_number(old)?
+pub fn Interp.eval_update<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, arg: u32, prefix: bool, env: u32) -> Value fails { Thrown } {
+    let rf = it.eval_ref(mut host, arg, env)?
+    let old = it.get_ref(mut host, rf)?
+    let n = it.to_number(mut host, old)?
     let newv = if op == "++" { n + 1.0 } else { n - 1.0 }
-    it.put_ref(rf, .Num(newv))?
+    it.put_ref(mut host, rf, .Num(newv))?
     if prefix { .Num(newv) } else { .Num(n) }
 }
 
-pub fn Interp.eval_assign(mut it: Interp, op: str, target: u32, value: u32, env: u32) -> Value fails { Thrown } {
-    let rf = it.eval_ref(target, env)?
+pub fn Interp.eval_assign<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, target: u32, value: u32, env: u32) -> Value fails { Thrown } {
+    let rf = it.eval_ref(mut host, target, env)?
     if op == "=" {
-        let v = it.eval_expr(value, env)?
+        let v = it.eval_expr(mut host, value, env)?
         // named evaluation for anonymous functions
-        it.put_ref(rf, v)?
+        it.put_ref(mut host, rf, v)?
         return v
     }
-    let cur = it.get_ref(rf)?
+    let cur = it.get_ref(mut host, rf)?
     if op == "&&=" {
         if !to_boolean(it.rt, cur) { return cur }
-        let v = it.eval_expr(value, env)?
-        it.put_ref(rf, v)?
+        let v = it.eval_expr(mut host, value, env)?
+        it.put_ref(mut host, rf, v)?
         return v
     }
     if op == "||=" {
         if to_boolean(it.rt, cur) { return cur }
-        let v = it.eval_expr(value, env)?
-        it.put_ref(rf, v)?
+        let v = it.eval_expr(mut host, value, env)?
+        it.put_ref(mut host, rf, v)?
         return v
     }
     if op == "??=" {
         if !(cur is .Undefined || cur is .Null) { return cur }
-        let v = it.eval_expr(value, env)?
-        it.put_ref(rf, v)?
+        let v = it.eval_expr(mut host, value, env)?
+        it.put_ref(mut host, rf, v)?
         return v
     }
-    let rhs = it.eval_expr(value, env)?
+    let rhs = it.eval_expr(mut host, value, env)?
     let bop = op[0..op.len() - 1].clone()
-    let v = if bop == "+" { it.add(cur, rhs)? } else { it.binary_num(bop, cur, rhs)? }
-    it.put_ref(rf, v)?
+    let v = Value.Undefined
+    if bop == "+" { v = it.add(mut host, cur, rhs)? } else { v = it.binary_num(mut host, bop, cur, rhs)? }
+    it.put_ref(mut host, rf, v)?
     v
 }
 
 // ------------------------------------------------------------ calls
 
-pub fn Interp.eval_call(mut it: Interp, callee: u32, args: Vec<u32>, env: u32) -> Value fails { Thrown } {
+pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, callee: u32, args: Vec<u32>, env: u32) -> Value fails { Thrown } {
     // method call: this is the receiver
-    if it.node(callee) is .Member { object, .. } {
-        let rf = it.eval_ref(callee, env)?
-        let f = it.get_ref(rf)?
+    if it.node(mut host, callee) is .Member { object, .. } {
+        let rf = it.eval_ref(mut host, callee, env)?
+        let f = it.get_ref(mut host, rf)?
         // Use the receiver from the reference; evaluating `object` again
         // would run side effects twice (e.g. o.f().g()).
         let base = match rf {
             .Prop { base: b, .. } => b,
-            .Binding { .. } => it.eval_expr(object, env)?,
+            .Binding { .. } => it.eval_expr(mut host, object, env)?,
         }
-        let a = it.eval_args(args, env)?
-        return it.call_value(f, base, a)?
+        let a = it.eval_args(mut host, args, env)?
+        return it.call_value(mut host, f, base, a)?
     }
-    let f = it.eval_expr(callee, env)?
-    let a = it.eval_args(args, env)?
-    let this_val = if it.node(callee) is .Ident(name) {
+    let f = it.eval_expr(mut host, callee, env)?
+    let a = it.eval_args(mut host, args, env)?
+    let this_val = if it.node(mut host, callee) is .Ident(name) {
         // direct eval not special; this is undefined -> global in sloppy
         let _ = name
         Value.Undefined
     } else { Value.Undefined }
-    it.call_value(f, this_val, a)?
+    it.call_value(mut host, f, this_val, a)?
 }

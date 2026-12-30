@@ -25,7 +25,7 @@ priv fn JsonParser.peek(p: JsonParser) -> i64 {
     -1
 }
 
-pub fn Interp.json_value(mut it: Interp, mut p: JsonParser) -> Value fails { Thrown } {
+pub fn Interp.json_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, mut p: JsonParser) -> Value fails { Thrown } {
     p.skip()
     let c = p.peek()
     if c == '{' {
@@ -46,7 +46,7 @@ pub fn Interp.json_value(mut it: Interp, mut p: JsonParser) -> Value fails { Thr
             p.skip()
             if p.peek() != ':' { fail p.err("expected ':'") }
             p.pos = p.pos + 1
-            let v = it.json_value(mut p)?
+            let v = it.json_value(mut host, mut p)?
             it.rt.put_own(o, key, v)
             p.skip()
             if p.peek() == ',' {
@@ -66,7 +66,7 @@ pub fn Interp.json_value(mut it: Interp, mut p: JsonParser) -> Value fails { Thr
         p.pos = p.pos + 1
         p.depth = p.depth + 1
         if p.depth > 400 { fail p.err("nesting too deep") }
-        let a = it.new_array()
+        let a = it.new_array(mut host)
         let n: u64 = 0
         p.skip()
         if p.peek() == ']' {
@@ -75,7 +75,7 @@ pub fn Interp.json_value(mut it: Interp, mut p: JsonParser) -> Value fails { Thr
             return .Obj(a)
         }
         loop {
-            let v = it.json_value(mut p)?
+            let v = it.json_value(mut host, mut p)?
             it.rt.put_own(a, Interp.idx_key(n), v)
             n = n + 1
             p.skip()
@@ -89,7 +89,7 @@ pub fn Interp.json_value(mut it: Interp, mut p: JsonParser) -> Value fails { Thr
             }
             fail p.err("expected ',' or ']'")
         }
-        it.set_array_length(a, n)
+        it.set_array_length(mut host, a, n)
         p.depth = p.depth - 1
         return .Obj(a)
     }
@@ -191,12 +191,12 @@ priv fn JsonParser.hex4(mut p: JsonParser) -> u32 fails { Thrown } {
     v
 }
 
-pub fn Interp.json_native(mut it: Interp, id: u32, args: Vec<Value>) -> Value fails { Thrown } {
+pub fn Interp.json_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, args: Vec<Value>) -> Value fails { Thrown } {
     let a0 = Interp.arg(args, 0)
     if id == N_JSON_PARSE {
-        let text = it.to_string(a0)?
+        let text = it.to_string(mut host, a0)?
         let p = JsonParser { src: text }
-        let r = try { it.json_value(mut p)? }
+        let r = try { it.json_value(mut host, mut p)? }
         if r is .Err(t) {
             fail Thrown { value: it.rt.make_error(3, t.message_text) }
         }
@@ -211,33 +211,33 @@ pub fn Interp.json_native(mut it: Interp, id: u32, args: Vec<Value>) -> Value fa
         if it.rt.is_callable(reviver) {
             let root = it.rt.new_object(.Some(it.rt.object_proto))
             it.rt.put_own(root, "", v)
-            return it.json_revive(root, "", reviver)?
+            return it.json_revive(mut host, root, "", reviver)?
         }
         return v
     }
-    it.json_stringify(args)?
+    it.json_stringify(mut host, args)?
 }
 
-pub fn Interp.json_revive(mut it: Interp, holder: u32, key: str, reviver: Value) -> Value fails { Thrown } {
-    let v = it.get_property(.Obj(holder), key)?
+pub fn Interp.json_revive<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, holder: u32, key: str, reviver: Value) -> Value fails { Thrown } {
+    let v = it.get_property(mut host, .Obj(holder), key)?
     if v is .Obj(o) {
         let keys = it.rt.enumerable_keys(o)
         if it.rt.objects[o.to_u64()].class == .Array {
-            let len = it.array_length(o)
+            let len = it.array_length(mut host, o)
             for i in 0..len {
                 let k = Interp.idx_key(i)
-                let nv = it.json_revive(o, k, reviver)?
+                let nv = it.json_revive(mut host, o, k, reviver)?
                 if nv is .Undefined { let _ = it.rt.delete_own(o, k) } else { it.rt.put_own(o, k, nv) }
             }
             let _ = keys
         } else {
             for k in keys {
-                let nv = it.json_revive(o, k, reviver)?
+                let nv = it.json_revive(mut host, o, k, reviver)?
                 if nv is .Undefined { let _ = it.rt.delete_own(o, k) } else { it.rt.put_own(o, k, nv) }
             }
         }
     }
-    it.call_value(reviver, .Obj(holder), [it.rt.intern(key), v])?
+    it.call_value(mut host, reviver, .Obj(holder), [it.rt.intern(key), v])?
 }
 
 pub struct JsonState {
@@ -248,18 +248,18 @@ pub struct JsonState {
     pub property_list: Option<Vec<str>> = .None,
 }
 
-pub fn Interp.json_stringify(mut it: Interp, args: Vec<Value>) -> Value fails { Thrown } {
+pub fn Interp.json_stringify<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>) -> Value fails { Thrown } {
     let st = JsonState {}
     let replacer = Interp.arg(args, 1)
     if it.rt.is_callable(replacer) {
         st.replacer = replacer
     } else if replacer is .Obj(o) && it.rt.objects[o.to_u64()].class == .Array {
         let list: Vec<str> = []
-        let len = it.array_length(o)
+        let len = it.array_length(mut host, o)
         for i in 0..len {
-            let v = it.get_property(replacer, Interp.idx_key(i))?
+            let v = it.get_property(mut host, replacer, Interp.idx_key(i))?
             if v is .Str(_) || v is .Num(_) {
-                let k = it.to_string(v)?
+                let k = it.to_string(mut host, v)?
                 if !list.contains(k) { list.push(k) }
             }
         }
@@ -271,7 +271,7 @@ pub fn Interp.json_stringify(mut it: Interp, args: Vec<Value>) -> Value fails { 
         else if it.rt.objects[o.to_u64()].primitive is .Some(.Str(s)) { space = .Str(s) }
     }
     if space is .Num(n) {
-        let k = it.to_integer(.Num(n))?
+        let k = it.to_integer(mut host, .Num(n))?
         let kk = if k > 10.0 { 10 } else if k < 0.0 { 0 } else { k.to_u64() }
         for _ in 0..kk { st.gap.push(" ") }
     } else if space is .Str(s) {
@@ -281,24 +281,24 @@ pub fn Interp.json_stringify(mut it: Interp, args: Vec<Value>) -> Value fails { 
     }
     let holder = it.rt.new_object(.Some(it.rt.object_proto))
     it.rt.put_own(holder, "", Interp.arg(args, 0))
-    let r = it.json_str(holder, "", mut st)?
+    let r = it.json_str(mut host, holder, "", mut st)?
     if r is .Some(s) { return it.rt.intern(s) }
     .Undefined
 }
 
 /// Serializes holder[key]. None means the value is omitted (undefined/function).
-pub fn Interp.json_str(mut it: Interp, holder: u32, key: str, mut st: JsonState) -> Option<str> fails { Thrown } {
-    let value = it.get_property(.Obj(holder), key)?
+pub fn Interp.json_str<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, holder: u32, key: str, mut st: JsonState) -> Option<str> fails { Thrown } {
+    let value = it.get_property(mut host, .Obj(holder), key)?
     let v = value
     if v is .Obj(o) {
-        let tj = it.get_property(v, "toJSON")?
+        let tj = it.get_property(mut host, v, "toJSON")?
         if it.rt.is_callable(tj) {
-            v = it.call_value(tj, v, [it.rt.intern(key)])?
+            v = it.call_value(mut host, tj, v, [it.rt.intern(key)])?
         }
         let _ = o
     }
     if it.rt.is_callable(st.replacer) {
-        v = it.call_value(st.replacer, .Obj(holder), [it.rt.intern(key), v])?
+        v = it.call_value(mut host, st.replacer, .Obj(holder), [it.rt.intern(key), v])?
     }
     if v is .Obj(o) {
         if it.rt.objects[o.to_u64()].boxed {
@@ -315,16 +315,16 @@ pub fn Interp.json_str(mut it: Interp, holder: u32, key: str, mut st: JsonState)
         .Obj(o) => {
             if it.rt.objects[o.to_u64()].callable is .Some(_) { return .None }
             for s in st.stack {
-                if s == o { fail it.type_error("converting circular structure to JSON") }
+                if s == o { fail it.type_error(mut host, "converting circular structure to JSON") }
             }
             st.stack.push(o)
             let stepback = st.indent.clone()
             st.indent.push(st.gap)
             let parts: Vec<str> = []
             if it.rt.objects[o.to_u64()].class == .Array {
-                let len = it.array_length(o)
+                let len = it.array_length(mut host, o)
                 for i in 0..len {
-                    let r = it.json_str(o, Interp.idx_key(i), mut st)?
+                    let r = it.json_str(mut host, o, Interp.idx_key(i), mut st)?
                     parts.push(r ?? "null")
                 }
                 let _ = st.stack.pop() ?? 0
@@ -335,7 +335,7 @@ pub fn Interp.json_str(mut it: Interp, holder: u32, key: str, mut st: JsonState)
             }
             let keys = if st.property_list is .Some(pl) { pl.clone() } else { it.rt.enumerable_keys(o) }
             for k in keys {
-                let r = it.json_str(o, k, mut st)?
+                let r = it.json_str(mut host, o, k, mut st)?
                 if r is .Some(s) {
                     let part = quote_json(k)
                     part.push(":")

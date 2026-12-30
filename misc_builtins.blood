@@ -1,6 +1,6 @@
 namespace sangre_js
 
-pub fn Interp.boolean_native(mut it: Interp, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+pub fn Interp.boolean_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     if id == N_BOOLEAN {
         let b = to_boolean(it.rt, Interp.arg(args, 0))
         if construct {
@@ -12,13 +12,13 @@ pub fn Interp.boolean_native(mut it: Interp, id: u32, this_val: Value, args: Vec
         return .Bool(b)
     }
     let bv = if this_val is .Bool(b) { b } else if this_val is .Obj(o) && it.rt.objects[o.to_u64()].primitive is .Some(.Bool(b)) { b } else {
-        fail it.type_error("boolean method called on incompatible receiver")
+        fail it.type_error(mut host, "boolean method called on incompatible receiver")
     }
     if id == N_B_TOSTRING { return it.rt.intern(if bv { "true" } else { "false" }) }
     .Bool(bv)
 }
 
-pub fn Interp.math_native(mut it: Interp, fo: u32, args: Vec<Value>) -> Value fails { Thrown } {
+pub fn Interp.math_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, args: Vec<Value>) -> Value fails { Thrown } {
     let name = ""
     if it.rt.objects[fo.to_u64()].callable is .Some(.Native { name: n, .. }) { name = n.clone() }
     if name == "random" {
@@ -31,7 +31,7 @@ pub fn Interp.math_native(mut it: Interp, fo: u32, args: Vec<Value>) -> Value fa
     }
     if name == "min" || name == "max" || name == "hypot" {
         let nums: Vec<f64> = []
-        for a in args { nums.push(it.to_number(a)?) }
+        for a in args { nums.push(it.to_number(mut host, a)?) }
         if name == "hypot" {
             let s = 0.0
             let inf = false
@@ -53,17 +53,17 @@ pub fn Interp.math_native(mut it: Interp, fo: u32, args: Vec<Value>) -> Value fa
         }
         return .Num(best)
     }
-    let x = it.to_number(Interp.arg(args, 0))?
+    let x = it.to_number(mut host, Interp.arg(args, 0))?
     if name == "pow" {
-        let y = it.to_number(Interp.arg(args, 1))?
+        let y = it.to_number(mut host, Interp.arg(args, 1))?
         return .Num(js_pow(x, y))
     }
     if name == "atan2" {
-        let y = it.to_number(Interp.arg(args, 1))?
+        let y = it.to_number(mut host, Interp.arg(args, 1))?
         return .Num(std.f64.atan2(x, y))
     }
     if name == "imul" {
-        let y = it.to_number(Interp.arg(args, 1))?
+        let y = it.to_number(mut host, Interp.arg(args, 1))?
         let a = to_int32(x)
         let b = to_int32(y)
         return .Num(to_int32((a * b).to_f64()).to_f64())
@@ -112,14 +112,14 @@ pub fn Interp.math_native(mut it: Interp, fo: u32, args: Vec<Value>) -> Value fa
     .Num(std.f64.NAN)
 }
 
-pub fn Interp.error_native(mut it: Interp, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+pub fn Interp.error_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     let _ = fo
     if id == N_ERR_TOSTRING {
-        let _ = it.check_receiver(this_val)?
-        let n = it.get_property(this_val, "name")?
-        let m = it.get_property(this_val, "message")?
-        let ns = if n is .Undefined { "Error" } else { it.to_string(n)? }
-        let ms = if m is .Undefined { "" } else { it.to_string(m)? }
+        let _ = it.check_receiver(mut host, this_val)?
+        let n = it.get_property(mut host, this_val, "name")?
+        let m = it.get_property(mut host, this_val, "message")?
+        let ns = if n is .Undefined { "Error" } else { it.to_string(mut host, n)? }
+        let ms = if m is .Undefined { "" } else { it.to_string(mut host, m)? }
         if ns.is_empty() { return it.rt.intern(ms) }
         if ms.is_empty() { return it.rt.intern(ns) }
         let out = ns
@@ -129,7 +129,7 @@ pub fn Interp.error_native(mut it: Interp, id: u32, fo: u32, this_val: Value, ar
     }
     let kind = (id - N_ERROR).to_u64()
     let a0 = Interp.arg(args, 0)
-    let msg = if a0 is .Undefined { "" } else { it.to_string(a0)? }
+    let msg = if a0 is .Undefined { "" } else { it.to_string(mut host, a0)? }
     let _ = construct
     .Obj(match it.rt.make_error(kind, msg) {
         .Obj(o) => o,

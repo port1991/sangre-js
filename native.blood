@@ -1,62 +1,62 @@
 namespace sangre_js
 
-pub fn Interp.call_native(mut it: Interp, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+pub fn Interp.call_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     if id == 0 { return .Undefined }
     if id == N_BOUND {
         if it.rt.objects[fo.to_u64()].bound is .Some((target, bt, ba)) {
             let all: Vec<Value> = []
             for a in ba { all.push(a) }
             for a in args { all.push(a) }
-            if construct { return it.construct(target, all)? }
-            return it.call_value(target, bt, all)?
+            if construct { return it.construct(mut host, target, all)? }
+            return it.call_value(mut host, target, bt, all)?
         }
         return .Undefined
     }
-    if (id >= 1 && id <= 17) || (id >= 131 && id <= 138) { return it.object_native(id, this_val, args, construct)? }
-    if id >= 20 && id <= 24 { return it.function_native(id, fo, this_val, args)? }
-    if id >= 30 && id <= 55 { return it.array_native(id, this_val, args, construct)? }
-    if id >= 60 && id <= 86 { return it.string_native(id, this_val, args, construct)? }
-    if id >= 90 && id <= 100 { return it.number_native(id, this_val, args, construct)? }
-    if id >= 105 && id <= 107 { return it.boolean_native(id, this_val, args, construct)? }
-    if id == N_MATH { return it.math_native(fo, args)? }
-    if id == N_JSON_PARSE || id == N_JSON_STRINGIFY { return it.json_native(id, args)? }
-    if id >= 120 && id <= 125 { return it.error_native(id, fo, this_val, args, construct)? }
-    if id == N_CONSOLE_LOG { return it.console_log(args)? }
-    fail it.type_error("unknown native function")
+    if (id >= 1 && id <= 17) || (id >= 131 && id <= 138) { return it.object_native(mut host, id, this_val, args, construct)? }
+    if id >= 20 && id <= 24 { return it.function_native(mut host, id, fo, this_val, args)? }
+    if id >= 30 && id <= 55 { return it.array_native(mut host, id, this_val, args, construct)? }
+    if id >= 60 && id <= 86 { return it.string_native(mut host, id, this_val, args, construct)? }
+    if id >= 90 && id <= 100 { return it.number_native(mut host, id, this_val, args, construct)? }
+    if id >= 105 && id <= 107 { return it.boolean_native(mut host, id, this_val, args, construct)? }
+    if id == N_MATH { return it.math_native(mut host, fo, args)? }
+    if id == N_JSON_PARSE || id == N_JSON_STRINGIFY { return it.json_native(mut host, id, args)? }
+    if id >= 120 && id <= 125 { return it.error_native(mut host, id, fo, this_val, args, construct)? }
+    if id == N_CONSOLE_LOG { return it.console_log(mut host, args)? }
+    fail it.type_error(mut host, "unknown native function")
 }
 
 /// Requires an object receiver.
-pub fn Interp.require_object(mut it: Interp, v: Value, what: str) -> u32 fails { Thrown } {
+pub fn Interp.require_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, what: str) -> u32 fails { Thrown } {
     if v is .Obj(o) { return o }
     let msg = what.clone()
     msg.push(" called on non-object")
-    fail it.type_error(msg)
+    fail it.type_error(mut host, msg)
 }
 
 /// ToObject-ish receiver for methods that accept primitives: returns the value.
-pub fn Interp.check_receiver(mut it: Interp, v: Value) -> Value fails { Thrown } {
+pub fn Interp.check_receiver<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> Value fails { Thrown } {
     if v is .Undefined || v is .Null {
-        let d = it.describe(v)
+        let d = it.describe(mut host, v)
         let msg = "cannot convert "
         msg.push(d)
         msg.push(" to object")
-        fail it.type_error(msg)
+        fail it.type_error(mut host, msg)
     }
     v
 }
 
-pub fn Interp.console_log(mut it: Interp, args: Vec<Value>) -> Value fails { Thrown } {
+pub fn Interp.console_log<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>) -> Value fails { Thrown } {
     let line = ""
     for i in 0..args.len() {
         if i > 0 { line.push(" ") }
-        line.push(it.inspect(args[i], [])?)
+        line.push(it.inspect(mut host, args[i], [])?)
     }
     it.rt.output.push(line)
     .Undefined
 }
 
 /// console.log formatting: strings are shown raw at top level, quoted inside.
-pub fn Interp.inspect(mut it: Interp, v: Value, seen: Vec<u32>) -> str fails { Thrown } {
+pub fn Interp.inspect<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, seen: Vec<u32>) -> str fails { Thrown } {
     match v {
         .Str(s) => {
             if seen.is_empty() { return it.rt.s(s) }
@@ -85,10 +85,10 @@ pub fn Interp.inspect(mut it: Interp, v: Value, seen: Vec<u32>) -> str fails { T
                 return out
             }
             if it.rt.objects[o.to_u64()].class == .Error {
-                let n = it.get_property(v, "name")?
-                let m = it.get_property(v, "message")?
-                let ns = it.to_string(n)?
-                let ms = it.to_string(m)?
+                let n = it.get_property(mut host, v, "name")?
+                let m = it.get_property(mut host, v, "message")?
+                let ns = it.to_string(mut host, n)?
+                let ms = it.to_string(mut host, m)?
                 if ms.is_empty() { return ns }
                 let out = ns
                 out.push(": ")
@@ -96,7 +96,7 @@ pub fn Interp.inspect(mut it: Interp, v: Value, seen: Vec<u32>) -> str fails { T
                 return out
             }
             if it.rt.objects[o.to_u64()].class == .Array {
-                let len = it.array_length(o)
+                let len = it.array_length(mut host, o)
                 if len == 0 { return "[]" }
                 let out = "[ "
                 for i in 0..len {
@@ -104,8 +104,8 @@ pub fn Interp.inspect(mut it: Interp, v: Value, seen: Vec<u32>) -> str fails { T
                     let k = ""
                     std.text.push_u64(mut k, i)
                     if it.rt.has_own(o, k) {
-                        let e = it.get_property(v, k)?
-                        out.push(it.inspect(e, next)?)
+                        let e = it.get_property(mut host, v, k)?
+                        out.push(it.inspect(mut host, e, next)?)
                     } else {
                         out.push("<empty>")
                     }
@@ -132,13 +132,13 @@ pub fn Interp.inspect(mut it: Interp, v: Value, seen: Vec<u32>) -> str fails { T
                     out.push("'")
                 }
                 out.push(": ")
-                let e = it.get_property(v, k)?
-                out.push(it.inspect(e, next)?)
+                let e = it.get_property(mut host, v, k)?
+                out.push(it.inspect(mut host, e, next)?)
             }
             out.push(" }")
             out
         },
-        _ => it.to_string(v)?,
+        _ => it.to_string(mut host, v)?,
     }
 }
 

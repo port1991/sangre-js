@@ -8,7 +8,7 @@ pub struct RunResult {
 }
 
 /// Parses and runs a script in this realm. Returns the completion value.
-pub fn Interp.eval_script(mut it: Interp, src: str) -> Value fails { Thrown } {
+pub fn Interp.eval_script<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, src: str) -> Value fails { Thrown } {
     let prog = match try { parse(src)? } {
         .Ok(p) => p,
         .Err(e) => {
@@ -20,12 +20,12 @@ pub fn Interp.eval_script(mut it: Interp, src: str) -> Value fails { Thrown } {
     it.rt.progs.push(prog)
     let saved = it.src
     it.src = (it.rt.progs.len() - 1).to_u32()
-    let stmts = match it.node(it.rt.progs[it.src.to_u64()].root) {
+    let stmts = match it.node(mut host, it.rt.progs[it.src.to_u64()].root) {
         .Program(s) => s,
         _ => [],
     }
     let env = it.rt.global_env
-    let r = try { it.run_script_body(stmts, env)? }
+    let r = try { it.run_script_body(mut host, stmts, env)? }
     it.src = saved
     match r {
         .Ok(v) => v,
@@ -33,16 +33,16 @@ pub fn Interp.eval_script(mut it: Interp, src: str) -> Value fails { Thrown } {
     }
 }
 
-pub fn Interp.run_script_body(mut it: Interp, stmts: Vec<u32>, env: u32) -> Value fails { Thrown } {
-    it.hoist(stmts, env, env)
+pub fn Interp.run_script_body<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, env: u32) -> Value fails { Thrown } {
+    it.hoist(mut host, stmts, env, env)
     let last = Value.Undefined
     for s in stmts {
-        let c = it.eval_stmt(s, env)?
+        let c = it.eval_stmt(mut host, s, env)?
         if c.kind != .Normal {
             if c.kind == .Return { return c.value }
-            fail it.throw_error(3, "illegal break or continue statement")
+            fail it.throw_error(mut host, 3, "illegal break or continue statement")
         }
-        if it.node(s) is .ExprStmt(_) { last = c.value }
+        if it.node(mut host, s) is .ExprStmt(_) { last = c.value }
     }
     last
 }
@@ -50,24 +50,25 @@ pub fn Interp.run_script_body(mut it: Interp, stmts: Vec<u32>, env: u32) -> Valu
 /// Runs source in a fresh realm and collects console output.
 pub fn run_source(src: str) -> RunResult {
     let it = Interp.new()
-    let r = try { it.eval_script(src)? }
+    let host = NoHost {}
+    let r = try { it.eval_script(mut host, src)? }
     let res = RunResult { output: it.rt.output.clone() }
     if r is .Err(t) {
         res.ok = false
-        res.error = it.format_thrown(t.value)
+        res.error = it.format_thrown(mut host, t.value)
     }
     res
 }
 
-pub fn Interp.format_thrown(mut it: Interp, v: Value) -> str {
+pub fn Interp.format_thrown<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> str {
     if v is .Obj(o) {
         if it.rt.objects[o.to_u64()].class == .Error {
-            let r = try { it.inspect(v, [])? }
+            let r = try { it.inspect(mut host, v, [])? }
             if r is .Ok(s) { return s }
         }
     }
     let r = try { let quoted: Vec<u32> = [4294967295]
-        it.inspect(v, quoted)? }
+        it.inspect(mut host, v, quoted)? }
     if r is .Ok(s) {
         let out = "uncaught "
         out.push(s)

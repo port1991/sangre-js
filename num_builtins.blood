@@ -64,18 +64,18 @@ pub fn js_parse_float(src: str) -> f64 {
     string_to_number(s[0..end].clone())
 }
 
-pub fn Interp.this_number(mut it: Interp, v: Value) -> f64 fails { Thrown } {
+pub fn Interp.this_number<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> f64 fails { Thrown } {
     if v is .Num(n) { return n }
     if v is .Obj(o) {
         if it.rt.objects[o.to_u64()].primitive is .Some(.Num(n)) { return n }
     }
-    fail it.type_error("number method called on incompatible receiver")
+    fail it.type_error(mut host, "number method called on incompatible receiver")
 }
 
-pub fn Interp.number_native(mut it: Interp, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+pub fn Interp.number_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     let a0 = Interp.arg(args, 0)
     if id == N_NUMBER {
-        let n = if args.is_empty() { 0.0 } else { it.to_number(a0)? }
+        let n = if args.is_empty() { 0.0 } else { it.to_number(mut host, a0)? }
         if construct {
             let o = it.rt.new_object(.Some(it.rt.number_proto))
             it.rt.objects[o.to_u64()].primitive = .Some(.Num(n))
@@ -97,40 +97,40 @@ pub fn Interp.number_native(mut it: Interp, id: u32, this_val: Value, args: Vec<
         return .Bool(false)
     }
     if id == N_PARSEINT {
-        let s = it.to_string(a0)?
+        let s = it.to_string(mut host, a0)?
         let a1 = Interp.arg(args, 1)
-        let radix = if a1 is .Undefined { 0.0 } else { it.to_integer(a1)? }
+        let radix = if a1 is .Undefined { 0.0 } else { it.to_integer(mut host, a1)? }
         return .Num(js_parse_int(s, radix))
     }
     if id == N_PARSEFLOAT {
-        let s = it.to_string(a0)?
+        let s = it.to_string(mut host, a0)?
         return .Num(js_parse_float(s))
     }
     if id == N_GLOBAL_ISNAN {
-        let n = it.to_number(a0)?
+        let n = it.to_number(mut host, a0)?
         return .Bool(std.f64.is_nan(n))
     }
     if id == N_GLOBAL_ISFINITE {
-        let n = it.to_number(a0)?
+        let n = it.to_number(mut host, a0)?
         return .Bool(std.f64.is_finite(n))
     }
     if id == N_N_VALUEOF {
-        return .Num(it.this_number(this_val)?)
+        return .Num(it.this_number(mut host, this_val)?)
     }
     if id == N_TOFIXED {
-        let x = it.this_number(this_val)?
-        let f = it.to_integer(a0)?
-        if f < 0.0 || f > 100.0 { fail it.throw_error(2, "toFixed() digits argument must be between 0 and 100") }
+        let x = it.this_number(mut host, this_val)?
+        let f = it.to_integer(mut host, a0)?
+        if f < 0.0 || f > 100.0 { fail it.throw_error(mut host, 2, "toFixed() digits argument must be between 0 and 100") }
         if std.f64.is_nan(x) { return it.rt.intern("NaN") }
         if std.f64.abs(x) >= 1e21 { return it.rt.intern(number_to_string(x)) }
         return it.rt.intern(fixed_string(x, f.to_u64()))
     }
     if id == N_N_TOSTRING {
-        let x = it.this_number(this_val)?
+        let x = it.this_number(mut host, this_val)?
         let a = a0
         if a is .Undefined { return it.rt.intern(number_to_string(x)) }
-        let radix = it.to_integer(a)?
-        if radix < 2.0 || radix > 36.0 { fail it.throw_error(2, "toString() radix must be between 2 and 36") }
+        let radix = it.to_integer(mut host, a)?
+        if radix < 2.0 || radix > 36.0 { fail it.throw_error(mut host, 2, "toString() radix must be between 2 and 36") }
         if radix == 10.0 { return it.rt.intern(number_to_string(x)) }
         return it.rt.intern(radix_string(x, radix.to_u64()))
     }

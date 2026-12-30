@@ -1,83 +1,87 @@
 namespace sangre_js
 
-pub fn Interp.eval_expr(mut it: Interp, id: u32, env: u32) -> Value fails { Thrown } {
-    it.tick()?
-    match it.node(id) {
+pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, env: u32) -> Value fails { Thrown } {
+    it.tick(mut host)?
+    match it.node(mut host, id) {
         .Number(n) => .Num(n),
         .Str(s) => it.rt.intern(s),
         .Bool(b) => .Bool(b),
         .Null => .Null,
-        .This => it.get_this(env),
-        .Ident(name) => it.get_ident(env, name)?,
-        .Template { quasis, exprs } => it.eval_template(quasis, exprs, env)?,
-        .Array(items) => it.eval_array(items, env)?,
-        .Object(props) => it.eval_object(props, env)?,
+        .This => it.get_this(mut host, env),
+        .Ident(name) => it.get_ident(mut host, env, name)?,
+        .Template { quasis, exprs } => it.eval_template(mut host, quasis, exprs, env)?,
+        .Array(items) => it.eval_array(mut host, items, env)?,
+        .Object(props) => it.eval_object(mut host, props, env)?,
         .FunctionExpr(f) => {
             let _ = f
-            it.make_function(id, env, "")
+            it.make_function(mut host, id, env, "")
         },
-        .Unary { op, arg } => it.eval_unary(op, arg, env)?,
-        .Update { op, arg, prefix } => it.eval_update(op, arg, prefix, env)?,
-        .Binary { op, left, right } => it.eval_binary(op, left, right, env)?,
-        .Assign { op, target, value } => it.eval_assign(op, target, value, env)?,
+        .Unary { op, arg } => it.eval_unary(mut host, op, arg, env)?,
+        .Update { op, arg, prefix } => it.eval_update(mut host, op, arg, prefix, env)?,
+        .Binary { op, left, right } => it.eval_binary(mut host, op, left, right, env)?,
+        .Assign { op, target, value } => it.eval_assign(mut host, op, target, value, env)?,
         .Cond { cond, cons, alt } => {
-            let c = it.eval_expr(cond, env)?
-            if to_boolean(it.rt, c) { it.eval_expr(cons, env)? } else { it.eval_expr(alt, env)? }
+            let c = it.eval_expr(mut host, cond, env)?
+            if to_boolean(it.rt, c) {
+                it.eval_expr(mut host, cons, env)?
+            } else {
+                it.eval_expr(mut host, alt, env)?
+            }
         },
         .Member { .. } => {
-            let rf = it.eval_ref(id, env)?
-            it.get_ref(rf)?
+            let rf = it.eval_ref(mut host, id, env)?
+            it.get_ref(mut host, rf)?
         },
-        .Call { callee, args } => it.eval_call(callee, args, env)?,
+        .Call { callee, args } => it.eval_call(mut host, callee, args, env)?,
         .New { callee, args } => {
-            let f = it.eval_expr(callee, env)?
-            let a = it.eval_args(args, env)?
-            it.construct(f, a)?
+            let f = it.eval_expr(mut host, callee, env)?
+            let a = it.eval_args(mut host, args, env)?
+            it.construct(mut host, f, a)?
         },
         .Seq(items) => {
             let v = Value.Undefined
-            for e in items { v = it.eval_expr(e, env)? }
+            for e in items { v = it.eval_expr(mut host, e, env)? }
             v
         },
-        .Spread(_) => fail it.throw_error(3, "unexpected spread"),
+        .Spread(_) => fail it.throw_error(mut host, 3, "unexpected spread"),
         _ => .Undefined,
     }
 }
 
-pub fn Interp.eval_template(mut it: Interp, quasis: Vec<str>, exprs: Vec<u32>, env: u32) -> Value fails { Thrown } {
+pub fn Interp.eval_template<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, quasis: Vec<str>, exprs: Vec<u32>, env: u32) -> Value fails { Thrown } {
     let out = ""
     for i in 0..quasis.len() {
         out.push(quasis[i])
         if i < exprs.len() {
-            let v = it.eval_expr(exprs[i], env)?
-            out.push(it.to_string(v)?)
+            let v = it.eval_expr(mut host, exprs[i], env)?
+            out.push(it.to_string(mut host, v)?)
         }
     }
     it.rt.intern(out)
 }
 
-pub fn Interp.eval_args(mut it: Interp, args: Vec<u32>, env: u32) -> Vec<Value> fails { Thrown } {
+pub fn Interp.eval_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<u32>, env: u32) -> Vec<Value> fails { Thrown } {
     let out: Vec<Value> = []
     for a in args {
-        if it.node(a) is .Spread(inner) {
-            let v = it.eval_expr(inner, env)?
-            let items = it.iterate(v)?
+        if it.node(mut host, a) is .Spread(inner) {
+            let v = it.eval_expr(mut host, inner, env)?
+            let items = it.iterate(mut host, v)?
             for x in items { out.push(x) }
         } else {
-            out.push(it.eval_expr(a, env)?)
+            out.push(it.eval_expr(mut host, a, env)?)
         }
     }
     out
 }
 
-pub fn Interp.eval_array(mut it: Interp, items: Vec<Option<u32>>, env: u32) -> Value fails { Thrown } {
-    let o = it.new_array()
+pub fn Interp.eval_array<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, items: Vec<Option<u32>>, env: u32) -> Value fails { Thrown } {
+    let o = it.new_array(mut host)
     let n: u64 = 0
     for item in items {
         if item is .Some(e) {
-            if it.node(e) is .Spread(inner) {
-                let v = it.eval_expr(inner, env)?
-                let xs = it.iterate(v)?
+            if it.node(mut host, e) is .Spread(inner) {
+                let v = it.eval_expr(mut host, inner, env)?
+                let xs = it.iterate(mut host, v)?
                 for x in xs {
                     let k = ""
                     std.text.push_u64(mut k, n)
@@ -86,37 +90,37 @@ pub fn Interp.eval_array(mut it: Interp, items: Vec<Option<u32>>, env: u32) -> V
                 }
                 continue
             }
-            let v = it.eval_expr(e, env)?
+            let v = it.eval_expr(mut host, e, env)?
             let k = ""
             std.text.push_u64(mut k, n)
             it.rt.put_own(o, k, v)
         }
         n = n + 1
     }
-    it.set_array_length(o, n)
+    it.set_array_length(mut host, o, n)
     .Obj(o)
 }
 
-pub fn Interp.eval_object(mut it: Interp, props: Vec<Prop>, env: u32) -> Value fails { Thrown } {
+pub fn Interp.eval_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, props: Vec<Prop>, env: u32) -> Value fails { Thrown } {
     let o = it.rt.new_object(.Some(it.rt.object_proto))
     for p in props {
         if !p.computed && p.key == "..." {
-            if it.node(p.value) is .Spread(inner) {
-                let v = it.eval_expr(inner, env)?
-                it.copy_props(o, v)?
+            if it.node(mut host, p.value) is .Spread(inner) {
+                let v = it.eval_expr(mut host, inner, env)?
+                it.copy_props(mut host, o, v)?
                 continue
             }
         }
         let key = p.key.clone()
         if p.kind == .Get || p.kind == .Set {
-            let f = it.make_function(p.value, env, "")
+            let f = it.make_function(mut host, p.value, env, "")
             let existing = it.rt.own(o, key)
             let getter = if p.kind == .Get { f } else { if existing is .Some(e) { e.getter } else { Value.Undefined } }
             let setter = if p.kind == .Set { f } else { if existing is .Some(e) { e.setter } else { Value.Undefined } }
             it.rt.define(o, key, Property { kind: .Accessor, getter, setter })
             continue
         }
-        let v = it.eval_expr(p.value, env)?
+        let v = it.eval_expr(mut host, p.value, env)?
         // __proto__: literal sets prototype
         if !p.computed && p.key == "__proto__" && p.kind == .Init && !p.shorthand {
             if v is .Obj(pp) { it.rt.objects[o.to_u64()].proto = .Some(pp) }
@@ -133,7 +137,7 @@ pub fn Interp.eval_object(mut it: Interp, props: Vec<Prop>, env: u32) -> Value f
 }
 
 /// Values of an iterable or array-like, for spread and for-of.
-pub fn Interp.iterate(mut it: Interp, v: Value) -> Vec<Value> fails { Thrown } {
+pub fn Interp.iterate<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> Vec<Value> fails { Thrown } {
     let out: Vec<Value> = []
     if v is .Str(s) {
         // iterate by code points
@@ -147,37 +151,37 @@ pub fn Interp.iterate(mut it: Interp, v: Value) -> Vec<Value> fails { Thrown } {
         return out
     }
     if v is .Obj(o) {
-        let lenv = it.get_property(v, "length")?
-        let n = it.to_length(lenv)?
+        let lenv = it.get_property(mut host, v, "length")?
+        let n = it.to_length(mut host, lenv)?
         let _ = o
         for i in 0..n {
             let k = ""
             std.text.push_u64(mut k, i)
-            out.push(it.get_property(v, k)?)
+            out.push(it.get_property(mut host, v, k)?)
         }
         return out
     }
-    let d = it.describe(v)
+    let d = it.describe(mut host, v)
     let msg = d
     msg.push(" is not iterable")
-    fail it.type_error(msg)
+    fail it.type_error(mut host, msg)
 }
 
-pub fn Interp.to_length(mut it: Interp, v: Value) -> u64 fails { Thrown } {
-    let n = it.to_integer(v)?
+pub fn Interp.to_length<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u64 fails { Thrown } {
+    let n = it.to_integer(mut host, v)?
     if n <= 0.0 { return 0 }
     if n > 9007199254740991.0 { return 9007199254740991 }
     n.to_u64()
 }
 
 /// Copies enumerable own properties (object spread / assign).
-pub fn Interp.copy_props(mut it: Interp, target: u32, src: Value) -> () fails { Thrown } {
+pub fn Interp.copy_props<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: u32, src: Value) -> () fails { Thrown } {
     if src is .Undefined || src is .Null { return }
     if src is .Obj(o) {
         let keys = it.rt.enumerable_keys(o)
         for k in keys {
-            let v = it.get_property(src, k)?
-            it.set_property(.Obj(target), k, v)?
+            let v = it.get_property(mut host, src, k)?
+            it.set_property(mut host, .Obj(target), k, v)?
         }
         return
     }
@@ -193,28 +197,28 @@ pub fn Interp.copy_props(mut it: Interp, target: u32, src: Value) -> () fails { 
 
 // ------------------------------------------------------------ references
 
-pub fn Interp.eval_ref(mut it: Interp, id: u32, env: u32) -> Ref fails { Thrown } {
-    match it.node(id) {
-        .Ident(name) => .Binding { name, env: it.resolve(env, name) },
+pub fn Interp.eval_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, env: u32) -> Ref fails { Thrown } {
+    match it.node(mut host, id) {
+        .Ident(name) => .Binding { name, env: it.resolve(mut host, env, name) },
         .Member { object, property, computed } => {
-            let base = it.eval_expr(object, env)?
+            let base = it.eval_expr(mut host, object, env)?
             let key = if computed {
-                let kv = it.eval_expr(property, env)?
+                let kv = it.eval_expr(mut host, property, env)?
                 if base is .Undefined || base is .Null {
-                    let d = it.describe(base)
+                    let d = it.describe(mut host, base)
                     let msg = "cannot read properties of "
                     msg.push(d)
-                    fail it.type_error(msg)
+                    fail it.type_error(mut host, msg)
                 }
-                it.to_key(kv)?
+                it.to_key(mut host, kv)?
             } else {
-                match it.node(property) {
+                match it.node(mut host, property) {
                     .Ident(n) => n,
                     _ => "",
                 }
             }
             if base is .Undefined || base is .Null {
-                let d = it.describe(base)
+                let d = it.describe(mut host, base)
                 let msg = "cannot read properties of "
                 msg.push(d)
                 let _ = msg
@@ -222,32 +226,32 @@ pub fn Interp.eval_ref(mut it: Interp, id: u32, env: u32) -> Ref fails { Thrown 
             .Prop { base, key }
         },
         _ => {
-            let v = it.eval_expr(id, env)?
+            let v = it.eval_expr(mut host, id, env)?
             .Prop { base: v, key: "" }
         },
     }
 }
 
-pub fn Interp.get_ref(mut it: Interp, rf: Ref) -> Value fails { Thrown } {
+pub fn Interp.get_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf: Ref) -> Value fails { Thrown } {
     match rf {
         .Binding { name, env } => {
-            if env is .Some(e) { return it.get_binding(e, name)? }
+            if env is .Some(e) { return it.get_binding(mut host, e, name)? }
             // maybe global object
             if it.rt.find_prop(it.rt.global, name) is .Some(_) {
-                return it.get_property(.Obj(it.rt.global), name)?
+                return it.get_property(mut host, .Obj(it.rt.global), name)?
             }
             if name == "undefined" || name == "NaN" || name == "Infinity" {
-                return it.get_property(.Obj(it.rt.global), name)?
+                return it.get_property(mut host, .Obj(it.rt.global), name)?
             }
             let msg = name.clone()
             msg.push(" is not defined")
-            fail it.throw_error(4, msg)
+            fail it.throw_error(mut host, 4, msg)
         },
-        .Prop { base, key } => it.get_property(base, key)?,
+        .Prop { base, key } => it.get_property(mut host, base, key)?,
     }
 }
 
-pub fn Interp.put_ref(mut it: Interp, rf: Ref, value: Value) -> () fails { Thrown } {
+pub fn Interp.put_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf: Ref, value: Value) -> () fails { Thrown } {
     match rf {
         .Binding { name, env } => {
             if env is .Some(e) {
@@ -256,20 +260,20 @@ pub fn Interp.put_ref(mut it: Interp, rf: Ref, value: Value) -> () fails { Throw
                         let msg = "cannot access '"
                         msg.push(name)
                         msg.push("' before initialization")
-                        fail it.throw_error(4, msg)
+                        fail it.throw_error(mut host, 4, msg)
                     }
                     if !b.mutable {
                         let msg = "assignment to constant variable '"
                         msg.push(name)
                         msg.push("'")
-                        fail it.type_error(msg)
+                        fail it.type_error(mut host, msg)
                     }
                     let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value, mutable: b.mutable, initialized: true })
                 }
                 return
             }
-            it.set_property(.Obj(it.rt.global), name, value)?
+            it.set_property(mut host, .Obj(it.rt.global), name, value)?
         },
-        .Prop { base, key } => it.set_property(base, key, value)?,
+        .Prop { base, key } => it.set_property(mut host, base, key, value)?,
     }
 }
