@@ -3,7 +3,11 @@ import os, re, subprocess, sys, json
 import pathlib
 import atexit, tempfile
 ROOT = str(pathlib.Path(__file__).resolve().parent.parent / "test262")          # test262 checkout or vendored dir
-BIN = str(pathlib.Path(__file__).resolve().parent.parent / "sangre_js")
+_BASE = pathlib.Path(__file__).resolve().parent.parent
+# The command-line runner is built with `blood build cli` (root) or `blood build` inside cli/.
+BIN = str(_BASE / "sangre_js_cli")
+if not pathlib.Path(BIN).exists() and (_BASE / "cli" / "sangre_js_cli").exists():
+    BIN = str(_BASE / "cli" / "sangre_js_cli")
 DIRS = ['test']
 ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters'}
 ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js'}
