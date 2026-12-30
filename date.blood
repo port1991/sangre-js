@@ -1,0 +1,1109 @@
+namespace sangre_js
+
+// Native ids for Date (340..389).
+pub const N_DATE: u32 = 340
+pub const N_DATE_NOW: u32 = 341
+pub const N_DATE_PARSE: u32 = 342
+pub const N_DATE_UTC: u32 = 343
+pub const N_DATE_GETTIME: u32 = 344
+pub const N_DATE_GET_FULLYEAR: u32 = 345
+pub const N_DATE_GET_UTCFULLYEAR: u32 = 346
+pub const N_DATE_GET_MONTH: u32 = 347
+pub const N_DATE_GET_UTCMONTH: u32 = 348
+pub const N_DATE_GET_DATE: u32 = 349
+pub const N_DATE_GET_UTCDATE: u32 = 350
+pub const N_DATE_GET_DAY: u32 = 351
+pub const N_DATE_GET_UTCDAY: u32 = 352
+pub const N_DATE_GET_HOURS: u32 = 353
+pub const N_DATE_GET_UTCHOURS: u32 = 354
+pub const N_DATE_GET_MINUTES: u32 = 355
+pub const N_DATE_GET_UTCMINUTES: u32 = 356
+pub const N_DATE_GET_SECONDS: u32 = 357
+pub const N_DATE_GET_UTCSECONDS: u32 = 358
+pub const N_DATE_GET_MS: u32 = 359
+pub const N_DATE_GET_UTCMS: u32 = 360
+pub const N_DATE_GET_TZOFFSET: u32 = 361
+pub const N_DATE_SETTIME: u32 = 362
+pub const N_DATE_SET_MS: u32 = 363
+pub const N_DATE_SET_UTCMS: u32 = 364
+pub const N_DATE_SET_SECONDS: u32 = 365
+pub const N_DATE_SET_UTCSECONDS: u32 = 366
+pub const N_DATE_SET_MINUTES: u32 = 367
+pub const N_DATE_SET_UTCMINUTES: u32 = 368
+pub const N_DATE_SET_HOURS: u32 = 369
+pub const N_DATE_SET_UTCHOURS: u32 = 370
+pub const N_DATE_SET_DATE: u32 = 371
+pub const N_DATE_SET_UTCDATE: u32 = 372
+pub const N_DATE_SET_MONTH: u32 = 373
+pub const N_DATE_SET_UTCMONTH: u32 = 374
+pub const N_DATE_SET_FULLYEAR: u32 = 375
+pub const N_DATE_SET_UTCFULLYEAR: u32 = 376
+pub const N_DATE_TOSTRING: u32 = 377
+pub const N_DATE_TODATESTRING: u32 = 378
+pub const N_DATE_TOTIMESTRING: u32 = 379
+pub const N_DATE_TOUTCSTRING: u32 = 380
+pub const N_DATE_TOISOSTRING: u32 = 381
+pub const N_DATE_TOJSON: u32 = 382
+pub const N_DATE_TOLOCALE: u32 = 383
+pub const N_DATE_TOLOCALEDATE: u32 = 384
+pub const N_DATE_TOLOCALETIME: u32 = 385
+pub const N_DATE_TOPRIMITIVE: u32 = 386
+pub const N_DATE_GETYEAR: u32 = 387
+pub const N_DATE_SETYEAR: u32 = 388
+pub const N_DATE_TOGMTSTRING: u32 = 389
+
+const MS_PER_DAY: f64 = 86400000.0
+
+// ------------------------------------------------------------ clock and time zone
+
+/// Current UTC time in milliseconds, from the host clock.
+/// Host.now_ms already exists. NoHost (the CLI and unit tests) returns 0, the epoch,
+/// and FakeHost returns its own now field. A browser host can supply real time
+/// through that same Host method.
+pub fn Interp.host_now_ms<H: sangre_js.binding.Host>(it: Interp, host: H) -> f64 {
+    let _ = it
+    host.now_ms()
+}
+
+/// Local time zone offset east of UTC, in milliseconds, at UTC time t.
+/// TODO(host-timezone): Host has no time zone capability yet. Until one is added,
+/// local time is UTC (offset 0), which keeps tests deterministic.
+pub fn Interp.local_tz_offset_ms(it: Interp, t: f64) -> f64 {
+    let _ = it
+    let _ = t
+    0.0
+}
+
+// ------------------------------------------------------------ time math
+
+fn date_floor(x: f64) -> f64 { std.f64.floor(x) }
+
+/// x modulo y, with the sign of y (y > 0 here).
+fn date_mod(x: f64, y: f64) -> f64 { x - y * date_floor(x / y) }
+
+fn date_finite(x: f64) -> bool { std.f64.is_finite(x) }
+
+fn date_day(t: f64) -> f64 { date_floor(t / MS_PER_DAY) }
+
+fn date_time_within_day(t: f64) -> f64 { date_mod(t, MS_PER_DAY) }
+
+fn date_days_in_year(y: f64) -> f64 {
+    if date_mod(y, 4.0) != 0.0 { return 365.0 }
+    if date_mod(y, 100.0) != 0.0 { return 366.0 }
+    if date_mod(y, 400.0) != 0.0 { return 365.0 }
+    366.0
+}
+
+fn date_day_from_year(y: f64) -> f64 {
+    365.0 * (y - 1970.0) + date_floor((y - 1969.0) / 4.0) - date_floor((y - 1901.0) / 100.0) + date_floor((y - 1601.0) / 400.0)
+}
+
+fn date_time_from_year(y: f64) -> f64 { MS_PER_DAY * date_day_from_year(y) }
+
+fn date_year_from_time(t: f64) -> f64 {
+    // Estimate, then walk to the year whose start is <= t.
+    let y = date_floor(t / (MS_PER_DAY * 365.2425)) + 1970.0
+    while date_time_from_year(y) > t { y = y - 1.0 }
+    while date_time_from_year(y + 1.0) <= t { y = y + 1.0 }
+    y
+}
+
+fn date_in_leap_year(t: f64) -> f64 {
+    if date_days_in_year(date_year_from_time(t)) == 366.0 { 1.0 } else { 0.0 }
+}
+
+fn date_day_within_year(t: f64) -> f64 {
+    date_day(t) - date_day_from_year(date_year_from_time(t))
+}
+
+fn date_month_from_time(t: f64) -> f64 {
+    let d = date_day_within_year(t)
+    let leap = date_in_leap_year(t)
+    if d < 31.0 { return 0.0 }
+    if d < 59.0 + leap { return 1.0 }
+    if d < 90.0 + leap { return 2.0 }
+    if d < 120.0 + leap { return 3.0 }
+    if d < 151.0 + leap { return 4.0 }
+    if d < 181.0 + leap { return 5.0 }
+    if d < 212.0 + leap { return 6.0 }
+    if d < 243.0 + leap { return 7.0 }
+    if d < 273.0 + leap { return 8.0 }
+    if d < 304.0 + leap { return 9.0 }
+    if d < 334.0 + leap { return 10.0 }
+    11.0
+}
+
+fn date_from_time(t: f64) -> f64 {
+    let d = date_day_within_year(t)
+    let m = date_month_from_time(t)
+    let leap = date_in_leap_year(t)
+    if m == 0.0 { return d + 1.0 }
+    if m == 1.0 { return d - 30.0 }
+    if m == 2.0 { return d - 58.0 - leap }
+    if m == 3.0 { return d - 89.0 - leap }
+    if m == 4.0 { return d - 119.0 - leap }
+    if m == 5.0 { return d - 150.0 - leap }
+    if m == 6.0 { return d - 180.0 - leap }
+    if m == 7.0 { return d - 211.0 - leap }
+    if m == 8.0 { return d - 242.0 - leap }
+    if m == 9.0 { return d - 272.0 - leap }
+    if m == 10.0 { return d - 303.0 - leap }
+    d - 333.0 - leap
+}
+
+fn date_week_day(t: f64) -> f64 { date_mod(date_day(t) + 4.0, 7.0) }
+
+fn date_hour_from_time(t: f64) -> f64 { date_mod(date_floor(t / 3600000.0), 24.0) }
+fn date_min_from_time(t: f64) -> f64 { date_mod(date_floor(t / 60000.0), 60.0) }
+fn date_sec_from_time(t: f64) -> f64 { date_mod(date_floor(t / 1000.0), 60.0) }
+fn date_ms_from_time(t: f64) -> f64 { date_mod(t, 1000.0) }
+
+fn date_make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+    if !date_finite(hour) || !date_finite(min) || !date_finite(sec) || !date_finite(ms) { return std.f64.NAN }
+    let h = std.f64.trunc(hour)
+    let m = std.f64.trunc(min)
+    let s = std.f64.trunc(sec)
+    let milli = std.f64.trunc(ms)
+    h * 3600000.0 + m * 60000.0 + s * 1000.0 + milli
+}
+
+fn date_month_start(m: f64, leap: f64) -> f64 {
+    if m == 0.0 { return 0.0 }
+    if m == 1.0 { return 31.0 }
+    if m == 2.0 { return 59.0 + leap }
+    if m == 3.0 { return 90.0 + leap }
+    if m == 4.0 { return 120.0 + leap }
+    if m == 5.0 { return 151.0 + leap }
+    if m == 6.0 { return 181.0 + leap }
+    if m == 7.0 { return 212.0 + leap }
+    if m == 8.0 { return 243.0 + leap }
+    if m == 9.0 { return 273.0 + leap }
+    if m == 10.0 { return 304.0 + leap }
+    334.0 + leap
+}
+
+fn date_make_day(year: f64, month: f64, date: f64) -> f64 {
+    if !date_finite(year) || !date_finite(month) || !date_finite(date) { return std.f64.NAN }
+    let y = std.f64.trunc(year)
+    let m = std.f64.trunc(month)
+    let dt = std.f64.trunc(date)
+    let ym = y + date_floor(m / 12.0)
+    let mn = date_mod(m, 12.0)
+    let leap = if date_days_in_year(ym) == 366.0 { 1.0 } else { 0.0 }
+    let day = date_day_from_year(ym) + date_month_start(mn, leap) + dt - 1.0
+    day
+}
+
+fn date_make_date(day: f64, time: f64) -> f64 {
+    if !date_finite(day) || !date_finite(time) { return std.f64.NAN }
+    day * MS_PER_DAY + time
+}
+
+fn date_time_clip(time: f64) -> f64 {
+    if !date_finite(time) || std.f64.abs(time) > 8.64e15 { return std.f64.NAN }
+    let c = std.f64.trunc(time)
+    if c == 0.0 { return 0.0 }
+    c
+}
+
+/// LocalTime(t): UTC time to local time.
+pub fn Interp.date_local_time(it: Interp, t: f64) -> f64 {
+    t + it.local_tz_offset_ms(t)
+}
+
+/// UTC(t): local time to UTC time. The offset is looked up at the UTC instant,
+/// approximated here by the offset at the local time, which is exact when the
+/// offset is constant (always, while the offset is 0).
+pub fn Interp.date_utc_time(it: Interp, t: f64) -> f64 {
+    t - it.local_tz_offset_ms(t)
+}
+
+fn date_make_full_year(year: f64) -> f64 {
+    if std.f64.is_nan(year) { return std.f64.NAN }
+    let yi = if date_finite(year) { std.f64.trunc(year) } else { year }
+    if yi == 0.0 { return 1900.0 }
+    if yi >= 0.0 && yi <= 99.0 { return 1900.0 + yi }
+    yi
+}
+
+// ------------------------------------------------------------ formatting
+
+fn date_pad(n: f64, width: u64) -> str {
+    let s = number_to_string(std.f64.abs(n))
+    while s.len() < width {
+        let p = "0"
+        p.push(s)
+        s = p
+    }
+    s
+}
+
+fn date_weekday_name(w: f64) -> str {
+    if w == 0.0 { return "Sun" }
+    if w == 1.0 { return "Mon" }
+    if w == 2.0 { return "Tue" }
+    if w == 3.0 { return "Wed" }
+    if w == 4.0 { return "Thu" }
+    if w == 5.0 { return "Fri" }
+    "Sat"
+}
+
+fn date_month_name(m: f64) -> str {
+    if m == 0.0 { return "Jan" }
+    if m == 1.0 { return "Feb" }
+    if m == 2.0 { return "Mar" }
+    if m == 3.0 { return "Apr" }
+    if m == 4.0 { return "May" }
+    if m == 5.0 { return "Jun" }
+    if m == 6.0 { return "Jul" }
+    if m == 7.0 { return "Aug" }
+    if m == 8.0 { return "Sep" }
+    if m == 9.0 { return "Oct" }
+    if m == 10.0 { return "Nov" }
+    "Dec"
+}
+
+/// Year as printed by toString/toUTCString: at least 4 digits, "-" when negative.
+fn date_year_text(y: f64) -> str {
+    let out = if y < 0.0 { "-" } else { "" }
+    out.push(date_pad(y, 4))
+    out
+}
+
+fn date_hms(t: f64) -> str {
+    let out = date_pad(date_hour_from_time(t), 2)
+    out.push(":")
+    out.push(date_pad(date_min_from_time(t), 2))
+    out.push(":")
+    out.push(date_pad(date_sec_from_time(t), 2))
+    out
+}
+
+/// "GMT+0000" for a local offset in milliseconds.
+fn date_gmt_offset(off: f64) -> str {
+    let out = "GMT"
+    let mins = std.f64.trunc(off / 60000.0)
+    out.push(if mins < 0.0 { "-" } else { "+" })
+    let a = std.f64.abs(mins)
+    out.push(date_pad(date_floor(a / 60.0), 2))
+    out.push(date_pad(date_mod(a, 60.0), 2))
+    out
+}
+
+/// ToDateString: the result of Date() and Date.prototype.toString.
+pub fn Interp.date_to_string(it: Interp, t: f64) -> str {
+    if std.f64.is_nan(t) { return "Invalid Date" }
+    let lt = it.date_local_time(t)
+    let out = date_weekday_name(date_week_day(lt))
+    out.push(" ")
+    out.push(date_month_name(date_month_from_time(lt)))
+    out.push(" ")
+    out.push(date_pad(date_from_time(lt), 2))
+    out.push(" ")
+    out.push(date_year_text(date_year_from_time(lt)))
+    out.push(" ")
+    out.push(date_hms(lt))
+    out.push(" ")
+    out.push(date_gmt_offset(it.local_tz_offset_ms(t)))
+    if it.local_tz_offset_ms(t) == 0.0 { out.push(" (Coordinated Universal Time)") }
+    out
+}
+
+fn Interp.date_to_date_string(it: Interp, t: f64) -> str {
+    if std.f64.is_nan(t) { return "Invalid Date" }
+    let lt = it.date_local_time(t)
+    let out = date_weekday_name(date_week_day(lt))
+    out.push(" ")
+    out.push(date_month_name(date_month_from_time(lt)))
+    out.push(" ")
+    out.push(date_pad(date_from_time(lt), 2))
+    out.push(" ")
+    out.push(date_year_text(date_year_from_time(lt)))
+    out
+}
+
+fn Interp.date_to_time_string(it: Interp, t: f64) -> str {
+    if std.f64.is_nan(t) { return "Invalid Date" }
+    let lt = it.date_local_time(t)
+    let out = date_hms(lt)
+    out.push(" ")
+    out.push(date_gmt_offset(it.local_tz_offset_ms(t)))
+    if it.local_tz_offset_ms(t) == 0.0 { out.push(" (Coordinated Universal Time)") }
+    out
+}
+
+fn date_to_utc_string(t: f64) -> str {
+    if std.f64.is_nan(t) { return "Invalid Date" }
+    let out = date_weekday_name(date_week_day(t))
+    out.push(", ")
+    out.push(date_pad(date_from_time(t), 2))
+    out.push(" ")
+    out.push(date_month_name(date_month_from_time(t)))
+    out.push(" ")
+    out.push(date_year_text(date_year_from_time(t)))
+    out.push(" ")
+    out.push(date_hms(t))
+    out.push(" GMT")
+    out
+}
+
+fn date_to_iso_string(t: f64) -> str {
+    let y = date_year_from_time(t)
+    let out = ""
+    if y < 0.0 {
+        out.push("-")
+        out.push(date_pad(y, 6))
+    } else if y > 9999.0 {
+        out.push("+")
+        out.push(date_pad(y, 6))
+    } else {
+        out.push(date_pad(y, 4))
+    }
+    out.push("-")
+    out.push(date_pad(date_month_from_time(t) + 1.0, 2))
+    out.push("-")
+    out.push(date_pad(date_from_time(t), 2))
+    out.push("T")
+    out.push(date_hms(t))
+    out.push(".")
+    out.push(date_pad(date_ms_from_time(t), 3))
+    out.push("Z")
+    out
+}
+
+/// Simple deterministic locale formats, in local time.
+fn Interp.date_locale_date(it: Interp, t: f64) -> str {
+    let lt = it.date_local_time(t)
+    let out = number_to_string(date_month_from_time(lt) + 1.0)
+    out.push("/")
+    out.push(number_to_string(date_from_time(lt)))
+    out.push("/")
+    out.push(date_year_text(date_year_from_time(lt)))
+    out
+}
+
+fn Interp.date_locale_time(it: Interp, t: f64) -> str {
+    let lt = it.date_local_time(t)
+    let h = date_hour_from_time(lt)
+    let h12 = date_mod(h, 12.0)
+    let out = number_to_string(if h12 == 0.0 { 12.0 } else { h12 })
+    out.push(":")
+    out.push(date_pad(date_min_from_time(lt), 2))
+    out.push(":")
+    out.push(date_pad(date_sec_from_time(lt), 2))
+    out.push(if h < 12.0 { " AM" } else { " PM" })
+    out
+}
+
+// ------------------------------------------------------------ parsing
+
+struct DateScan {
+    s: str,
+    i: u64,
+    ok: bool,
+}
+
+fn DateScan.ch(p: DateScan, off: u64) -> u32 {
+    let at = p.i + off
+    if at >= p.s.len() { return 0 }
+    p.s.byte(at).to_u32()
+}
+
+fn DateScan.is_digit_at(p: DateScan, off: u64) -> bool {
+    let c = p.ch(off)
+    c >= '0' && c <= '9'
+}
+
+/// Reads exactly n digits. Returns -1 on failure.
+fn DateScan.digits(mut p: DateScan, n: u64) -> f64 {
+    if !p.ok { return -1.0 }
+    let v = 0.0
+    for _ in 0..n {
+        if !p.is_digit_at(0) {
+            p.ok = false
+            return -1.0
+        }
+        v = v * 10.0 + (p.ch(0) - '0').to_f64()
+        p.i = p.i + 1
+    }
+    v
+}
+
+/// Reads 1 to max digits. Returns -1 on failure. count is stored in read.
+fn DateScan.some_digits(mut p: DateScan, max: u64) -> f64 {
+    if !p.ok { return -1.0 }
+    let v: f64 = 0.0
+    let n: u64 = 0
+    while n < max && p.is_digit_at(0) {
+        v = v * 10.0 + (p.ch(0) - '0').to_f64()
+        p.i = p.i + 1
+        n = n + 1
+    }
+    if n == 0 { p.ok = false; return -1.0 }
+    v
+}
+
+fn DateScan.eat(mut p: DateScan, c: u32) -> bool {
+    if p.ok && p.ch(0) == c {
+        p.i = p.i + 1
+        return true
+    }
+    false
+}
+
+fn DateScan.eat_ci(mut p: DateScan, c: u32) -> bool {
+    let got = p.ch(0) | 32
+    if p.ok && got == (c | 32) && ((p.ch(0) >= 'A' && p.ch(0) <= 'Z') || (p.ch(0) >= 'a' && p.ch(0) <= 'z') || p.ch(0) == c) {
+        p.i = p.i + 1
+        return true
+    }
+    false
+}
+
+fn DateScan.skip_spaces(mut p: DateScan) {
+    while p.ch(0) == ' ' || p.ch(0) == '\t' { p.i = p.i + 1 }
+}
+
+fn date_lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    c
+}
+
+/// Matches a word case-insensitively at the current position.
+fn DateScan.word(mut p: DateScan, w: str) -> bool {
+    if p.i + w.len() > p.s.len() { return false }
+    for k in 0..w.len() {
+        if date_lower(p.s.byte(p.i + k).to_u32()) != date_lower(w.byte(k).to_u32()) { return false }
+    }
+    p.i = p.i + w.len()
+    true
+}
+
+fn DateScan.month_name(mut p: DateScan) -> f64 {
+    let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    let full = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+    let save = p.i
+    for k in 0..12 {
+        p.i = save
+        if p.word(full[k]) { return k.to_f64() }
+    }
+    for k in 0..12 {
+        p.i = save
+        if p.word(names[k]) { return k.to_f64() }
+    }
+    p.i = save
+    -1.0
+}
+
+fn DateScan.weekday_name(mut p: DateScan) -> bool {
+    let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+    let save = p.i
+    for k in 0..7 {
+        p.i = save
+        if p.word(names[k]) { return true }
+    }
+    let short = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+    for k in 0..7 {
+        p.i = save
+        if p.word(short[k]) { return true }
+    }
+    p.i = save
+    false
+}
+
+struct DateFields {
+    ok: bool,
+    year: f64,
+    month: f64,
+    day: f64,
+    hour: f64,
+    min: f64,
+    sec: f64,
+    ms: f64,
+    /// true when the string names a zone (Z or an offset, or GMT/UTC).
+    zoned: bool,
+    /// Offset east of UTC in milliseconds, when zoned.
+    offset: f64,
+    /// true for date-only ISO forms, which are UTC.
+    date_only: bool,
+}
+
+fn date_fields_fail() -> DateFields {
+    DateFields { ok: false, year: 0.0, month: 0.0, day: 1.0, hour: 0.0, min: 0.0, sec: 0.0, ms: 0.0, zoned: false, offset: 0.0, date_only: false }
+}
+
+/// Parses the ISO Date Time String Format, including expanded years.
+fn date_parse_iso(s: str) -> DateFields {
+    let p = DateScan { s: s.clone(), i: 0, ok: true }
+    let f = date_fields_fail()
+    let sign: f64 = 1.0
+    let expanded = false
+    if p.ch(0) == '+' || p.ch(0) == '-' {
+        expanded = true
+        if p.ch(0) == '-' { sign = -1.0 }
+        p.i = p.i + 1
+        f.year = p.digits(6)
+    } else {
+        f.year = p.digits(4)
+    }
+    if !p.ok { return date_fields_fail() }
+    // -000000 is not a valid expanded year.
+    if expanded && sign < 0.0 && f.year == 0.0 { return date_fields_fail() }
+    f.year = sign * f.year
+    f.month = 0.0
+    f.day = 1.0
+    if p.eat('-') {
+        let m = p.digits(2)
+        if !p.ok || m < 1.0 || m > 12.0 { return date_fields_fail() }
+        f.month = m - 1.0
+        if p.eat('-') {
+            let d = p.digits(2)
+            if !p.ok || d < 1.0 || d > 31.0 { return date_fields_fail() }
+            f.day = d
+        }
+    }
+    f.date_only = true
+    if p.eat_ci('T') || p.eat(' ') {
+        f.date_only = false
+        let h = p.digits(2)
+        if !p.ok || !p.eat(':') { return date_fields_fail() }
+        let mi = p.digits(2)
+        if !p.ok || mi > 59.0 { return date_fields_fail() }
+        let se = 0.0
+        let ms = 0.0
+        if p.eat(':') {
+            se = p.digits(2)
+            if !p.ok || se > 59.0 { return date_fields_fail() }
+            if p.eat('.') {
+                let start = p.i
+                let frac: f64 = 0.0
+                let n: u64 = 0
+                while p.is_digit_at(0) {
+                    if n < 3 { frac = frac * 10.0 + (p.ch(0) - '0').to_f64() }
+                    n = n + 1
+                    p.i = p.i + 1
+                }
+                if p.i == start { return date_fields_fail() }
+                while n < 3 { frac = frac * 10.0; n = n + 1 }
+                ms = frac
+            }
+        }
+        if h > 24.0 { return date_fields_fail() }
+        if h == 24.0 && (mi != 0.0 || se != 0.0 || ms != 0.0) { return date_fields_fail() }
+        f.hour = h
+        f.min = mi
+        f.sec = se
+        f.ms = ms
+        if p.eat_ci('Z') {
+            f.zoned = true
+            f.offset = 0.0
+        } else if p.ch(0) == '+' || p.ch(0) == '-' {
+            let osign = if p.ch(0) == '-' { -1.0 } else { 1.0 }
+            p.i = p.i + 1
+            let oh = p.digits(2)
+            let om = 0.0
+            if p.eat(':') {
+                om = p.digits(2)
+            } else if p.is_digit_at(0) {
+                om = p.digits(2)
+            }
+            if !p.ok || oh > 23.0 || om > 59.0 { return date_fields_fail() }
+            f.zoned = true
+            f.offset = osign * (oh * 3600000.0 + om * 60000.0)
+        }
+    }
+    if !p.ok || p.i != s.len() { return date_fields_fail() }
+    f.ok = true
+    f
+}
+
+/// Parses the formats produced by toString, toUTCString and common legacy forms.
+fn date_parse_legacy(s: str) -> DateFields {
+    let p = DateScan { s: s.clone(), i: 0, ok: true }
+    let f = date_fields_fail()
+    p.skip_spaces()
+    if p.weekday_name() {
+        let _ = p.eat(',')
+        p.skip_spaces()
+    }
+    let got_date = false
+    if p.is_digit_at(0) {
+        // Could be "DD MMM YYYY", "MM/DD/YYYY", or ISO-like "YYYY/MM/DD".
+        let start = p.i
+        let a = p.some_digits(6)
+        if p.ch(0) == '/' {
+            p.i = p.i + 1
+            let b = p.some_digits(2)
+            if !p.eat('/') { return date_fields_fail() }
+            let c = p.some_digits(6)
+            if !p.ok { return date_fields_fail() }
+            if a > 31.0 {
+                f.year = a
+                f.month = b - 1.0
+                f.day = c
+            } else {
+                f.month = a - 1.0
+                f.day = b
+                f.year = c
+            }
+            got_date = true
+        } else {
+            p.i = start
+            let _ = p.eat('+')
+            let d = p.some_digits(2)
+            p.skip_spaces()
+            let m = p.month_name()
+            if m >= 0.0 {
+                // DD MMM YYYY
+                p.skip_spaces()
+                let y = date_legacy_year(mut p)
+                if !p.ok { return date_fields_fail() }
+                f.day = d
+                f.month = m
+                f.year = y
+                got_date = true
+            } else {
+                return date_fields_fail()
+            }
+        }
+    } else {
+        let m = p.month_name()
+        if m < 0.0 { return date_fields_fail() }
+        p.skip_spaces()
+        let d = p.some_digits(2)
+        if !p.ok { return date_fields_fail() }
+        let _ = p.eat(',')
+        p.skip_spaces()
+        let y = date_legacy_year(mut p)
+        if !p.ok { return date_fields_fail() }
+        f.month = m
+        f.day = d
+        f.year = y
+        got_date = true
+    }
+    if !got_date { return date_fields_fail() }
+    if f.month < 0.0 || f.month > 11.0 || f.day < 1.0 || f.day > 31.0 { return date_fields_fail() }
+    f.date_only = true
+    p.skip_spaces()
+    if p.is_digit_at(0) {
+        f.date_only = false
+        let h = p.some_digits(2)
+        if !p.eat(':') { return date_fields_fail() }
+        let mi = p.digits(2)
+        let se = 0.0
+        if p.eat(':') {
+            se = p.digits(2)
+        }
+        if !p.ok || h > 24.0 || mi > 59.0 || se > 59.0 { return date_fields_fail() }
+        f.hour = h
+        f.min = mi
+        f.sec = se
+        // Optional AM/PM
+        p.skip_spaces()
+        let save = p.i
+        if p.word("am") {
+            if h == 12.0 { f.hour = 0.0 }
+        } else {
+            p.i = save
+            if p.word("pm") {
+                if h < 12.0 { f.hour = h + 12.0 }
+            } else {
+                p.i = save
+            }
+        }
+        p.skip_spaces()
+        let zsave = p.i
+        if p.word("gmt") || p.word("utc") {
+            f.zoned = true
+            f.offset = 0.0
+            if p.ch(0) == '+' || p.ch(0) == '-' {
+                let osign = if p.ch(0) == '-' { -1.0 } else { 1.0 }
+                p.i = p.i + 1
+                let oh = p.digits(2)
+                let om = 0.0
+                if p.eat(':') { om = p.digits(2) } else if p.is_digit_at(0) { om = p.digits(2) }
+                if !p.ok || oh > 23.0 || om > 59.0 { return date_fields_fail() }
+                f.offset = osign * (oh * 3600000.0 + om * 60000.0)
+            }
+        } else {
+            p.i = zsave
+        }
+        p.skip_spaces()
+        if p.eat('(') {
+            while p.i < s.len() && p.ch(0) != ')' { p.i = p.i + 1 }
+            if !p.eat(')') { return date_fields_fail() }
+        }
+    } else {
+        // Date only, optional zone.
+        let zsave = p.i
+        if p.word("gmt") || p.word("utc") {
+            f.zoned = true
+        } else {
+            p.i = zsave
+        }
+    }
+    p.skip_spaces()
+    if !p.ok || p.i != s.len() { return date_fields_fail() }
+    f.ok = true
+    f
+}
+
+fn date_legacy_year(mut p: DateScan) -> f64 {
+    let sign: f64 = 1.0
+    if p.ch(0) == '-' {
+        sign = -1.0
+        p.i = p.i + 1
+    } else if p.ch(0) == '+' {
+        p.i = p.i + 1
+    }
+    let y = p.some_digits(6)
+    sign * y
+}
+
+/// Date.parse: milliseconds, or NaN.
+pub fn Interp.date_parse(it: Interp, s: str) -> f64 {
+    let f = date_parse_iso(s)
+    if !f.ok { f = date_parse_legacy(s) }
+    if !f.ok { return std.f64.NAN }
+    let day = date_make_day(f.year, f.month, f.day)
+    let time = date_make_time(f.hour, f.min, f.sec, f.ms)
+    let t = date_make_date(day, time)
+    if f.zoned {
+        t = t - f.offset
+    } else if !f.date_only {
+        t = it.date_utc_time(t)
+    }
+    date_time_clip(t)
+}
+
+// ------------------------------------------------------------ instances
+
+priv fn Rt.date_native_fn(mut rt: Rt, name: str, id: u32, length: u64, ctor: bool) -> u32 {
+    let o = rt.new_object(.Some(rt.function_proto))
+    rt.objects[o.to_u64()].class = .Function
+    rt.objects[o.to_u64()].callable = .Some(.Native { id, name: name.clone() })
+    rt.objects[o.to_u64()].is_constructor = ctor
+    rt.define(o, "length", Property { value: .Num(length.to_f64()), writable: false, enumerable: false })
+    rt.define(o, "name", Property { value: rt.intern(name), writable: false, enumerable: false })
+    o
+}
+
+priv fn Rt.date_method(mut rt: Rt, target: u32, name: str, id: u32, length: u64) -> u32 {
+    let f = rt.date_native_fn(name, id, length, false)
+    rt.define(target, name, Property { value: .Obj(f), enumerable: false })
+    f
+}
+
+fn Interp.date_proto(it: Interp) -> u32 {
+    if it.rt.own(it.rt.global, "Date") is .Some(c) {
+        if c.value is .Obj(ctor) {
+            if it.rt.own(ctor, "prototype") is .Some(p) {
+                if p.value is .Obj(po) { return po }
+            }
+        }
+    }
+    it.rt.object_proto
+}
+
+fn Interp.new_date(mut it: Interp, t: f64) -> u32 {
+    let o = it.rt.new_object(.Some(it.date_proto()))
+    it.rt.objects[o.to_u64()].class = .Date
+    it.rt.objects[o.to_u64()].primitive = .Some(.Num(t))
+    o
+}
+
+/// [[DateValue]] of this, or None when this is not a Date.
+fn Interp.this_date_value(it: Interp, this_val: Value) -> Option<f64> {
+    if this_val is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .Date {
+            if it.rt.objects[o.to_u64()].primitive is .Some(.Num(t)) { return .Some(t) }
+        }
+    }
+    .None
+}
+
+fn Interp.set_date_value(mut it: Interp, this_val: Value, t: f64) {
+    if this_val is .Obj(o) {
+        it.rt.objects[o.to_u64()].primitive = .Some(.Num(t))
+    }
+}
+
+/// Installs Date in every realm.
+pub fn Rt.init_dates(mut rt: Rt) {
+    let dp = rt.new_object(.Some(rt.object_proto))
+    let dc = rt.date_native_fn("Date", N_DATE, 7, true)
+    rt.define(dc, "prototype", Property { value: .Obj(dp), writable: false, enumerable: false, configurable: false })
+    let _ = rt.date_method(dc, "now", N_DATE_NOW, 0)
+    let _ = rt.date_method(dc, "parse", N_DATE_PARSE, 1)
+    let _ = rt.date_method(dc, "UTC", N_DATE_UTC, 7)
+    rt.global_var("Date", .Obj(dc))
+
+    rt.define(dp, "constructor", Property { value: .Obj(dc), enumerable: false })
+    let _ = rt.date_method(dp, "toString", N_DATE_TOSTRING, 0)
+    let _ = rt.date_method(dp, "toDateString", N_DATE_TODATESTRING, 0)
+    let _ = rt.date_method(dp, "toTimeString", N_DATE_TOTIMESTRING, 0)
+    let _ = rt.date_method(dp, "toISOString", N_DATE_TOISOSTRING, 0)
+    let utc_str = rt.date_method(dp, "toUTCString", N_DATE_TOUTCSTRING, 0)
+    // Annex B: Date.prototype.toGMTString is the same function object as toUTCString.
+    rt.define(dp, "toGMTString", Property { value: .Obj(utc_str), enumerable: false })
+    let _ = rt.date_method(dp, "getDate", N_DATE_GET_DATE, 0)
+    let _ = rt.date_method(dp, "setDate", N_DATE_SET_DATE, 1)
+    let _ = rt.date_method(dp, "getDay", N_DATE_GET_DAY, 0)
+    let _ = rt.date_method(dp, "getFullYear", N_DATE_GET_FULLYEAR, 0)
+    let _ = rt.date_method(dp, "setFullYear", N_DATE_SET_FULLYEAR, 3)
+    let _ = rt.date_method(dp, "getHours", N_DATE_GET_HOURS, 0)
+    let _ = rt.date_method(dp, "setHours", N_DATE_SET_HOURS, 4)
+    let _ = rt.date_method(dp, "getMilliseconds", N_DATE_GET_MS, 0)
+    let _ = rt.date_method(dp, "setMilliseconds", N_DATE_SET_MS, 1)
+    let _ = rt.date_method(dp, "getMinutes", N_DATE_GET_MINUTES, 0)
+    let _ = rt.date_method(dp, "setMinutes", N_DATE_SET_MINUTES, 3)
+    let _ = rt.date_method(dp, "getMonth", N_DATE_GET_MONTH, 0)
+    let _ = rt.date_method(dp, "setMonth", N_DATE_SET_MONTH, 2)
+    let _ = rt.date_method(dp, "getSeconds", N_DATE_GET_SECONDS, 0)
+    let _ = rt.date_method(dp, "setSeconds", N_DATE_SET_SECONDS, 2)
+    let _ = rt.date_method(dp, "getTime", N_DATE_GETTIME, 0)
+    let _ = rt.date_method(dp, "setTime", N_DATE_SETTIME, 1)
+    let _ = rt.date_method(dp, "getTimezoneOffset", N_DATE_GET_TZOFFSET, 0)
+    let _ = rt.date_method(dp, "getUTCDate", N_DATE_GET_UTCDATE, 0)
+    let _ = rt.date_method(dp, "setUTCDate", N_DATE_SET_UTCDATE, 1)
+    let _ = rt.date_method(dp, "getUTCDay", N_DATE_GET_UTCDAY, 0)
+    let _ = rt.date_method(dp, "getUTCFullYear", N_DATE_GET_UTCFULLYEAR, 0)
+    let _ = rt.date_method(dp, "setUTCFullYear", N_DATE_SET_UTCFULLYEAR, 3)
+    let _ = rt.date_method(dp, "getUTCHours", N_DATE_GET_UTCHOURS, 0)
+    let _ = rt.date_method(dp, "setUTCHours", N_DATE_SET_UTCHOURS, 4)
+    let _ = rt.date_method(dp, "getUTCMilliseconds", N_DATE_GET_UTCMS, 0)
+    let _ = rt.date_method(dp, "setUTCMilliseconds", N_DATE_SET_UTCMS, 1)
+    let _ = rt.date_method(dp, "getUTCMinutes", N_DATE_GET_UTCMINUTES, 0)
+    let _ = rt.date_method(dp, "setUTCMinutes", N_DATE_SET_UTCMINUTES, 3)
+    let _ = rt.date_method(dp, "getUTCMonth", N_DATE_GET_UTCMONTH, 0)
+    let _ = rt.date_method(dp, "setUTCMonth", N_DATE_SET_UTCMONTH, 2)
+    let _ = rt.date_method(dp, "getUTCSeconds", N_DATE_GET_UTCSECONDS, 0)
+    let _ = rt.date_method(dp, "setUTCSeconds", N_DATE_SET_UTCSECONDS, 2)
+    let _ = rt.date_method(dp, "valueOf", N_DATE_GETTIME, 0)
+    let _ = rt.date_method(dp, "getYear", N_DATE_GETYEAR, 0)
+    let _ = rt.date_method(dp, "setYear", N_DATE_SETYEAR, 1)
+    let _ = rt.date_method(dp, "toJSON", N_DATE_TOJSON, 1)
+    let _ = rt.date_method(dp, "toLocaleString", N_DATE_TOLOCALE, 0)
+    let _ = rt.date_method(dp, "toLocaleDateString", N_DATE_TOLOCALEDATE, 0)
+    let _ = rt.date_method(dp, "toLocaleTimeString", N_DATE_TOLOCALETIME, 0)
+    let tp = rt.date_native_fn("[Symbol.toPrimitive]", N_DATE_TOPRIMITIVE, 1, false)
+    rt.define_key(dp, .Sym(rt.sym_to_primitive), Property { value: .Obj(tp), writable: false, enumerable: false, configurable: true })
+}
+
+fn Interp.date_components<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>, utc: bool) -> f64 fails { Thrown } {
+    let y0 = it.to_number(mut host, Interp.arg(args, 0))?
+    let m = if args.len() > 1 { it.to_number(mut host, args[1])? } else { 0.0 }
+    let d = if args.len() > 2 { it.to_number(mut host, args[2])? } else { 1.0 }
+    let h = if args.len() > 3 { it.to_number(mut host, args[3])? } else { 0.0 }
+    let mi = if args.len() > 4 { it.to_number(mut host, args[4])? } else { 0.0 }
+    let s = if args.len() > 5 { it.to_number(mut host, args[5])? } else { 0.0 }
+    let ms = if args.len() > 6 { it.to_number(mut host, args[6])? } else { 0.0 }
+    let y = date_make_full_year(y0)
+    let t = date_make_date(date_make_day(y, m, d), date_make_time(h, mi, s, ms))
+    let u = if utc { t } else { it.date_utc_time(t) }
+    date_time_clip(u)
+}
+
+pub fn Interp.date_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    let _ = fo
+    if id == N_DATE {
+        if !construct {
+            let now = date_time_clip(it.host_now_ms(host))
+            return it.rt.intern(it.date_to_string(now))
+        }
+        let tv = 0.0
+        if args.len() == 0 {
+            tv = it.host_now_ms(host)
+        } else if args.len() == 1 {
+            let v = args[0]
+            let copied = false
+            if v is .Obj(o) {
+                if it.rt.objects[o.to_u64()].class == .Date {
+                    if it.rt.objects[o.to_u64()].primitive is .Some(.Num(t)) {
+                        tv = t
+                        copied = true
+                    }
+                }
+            }
+            if !copied {
+                let p = it.to_primitive_hint(mut host, v, "default")?
+                if p is .Str(sid) {
+                    tv = it.date_parse(it.rt.s(sid))
+                } else {
+                    tv = it.to_number(mut host, p)?
+                }
+            }
+        } else {
+            return .Obj(it.new_date(it.date_components(mut host, args, false)?))
+        }
+        return .Obj(it.new_date(date_time_clip(tv)))
+    }
+    if id == N_DATE_NOW {
+        return .Num(date_time_clip(it.host_now_ms(host)))
+    }
+    if id == N_DATE_PARSE {
+        let s = it.to_string(mut host, Interp.arg(args, 0))?
+        return .Num(it.date_parse(s))
+    }
+    if id == N_DATE_UTC {
+        return .Num(it.date_components(mut host, args, true)?)
+    }
+
+    // Date.prototype.toJSON works on any object.
+    if id == N_DATE_TOJSON {
+        let o = it.to_object(mut host, this_val)?
+        let tv = it.to_primitive_hint(mut host, .Obj(o), "number")?
+        if tv is .Num(n) {
+            if !std.f64.is_finite(n) { return .Null }
+        }
+        let iso = it.get_property(mut host, .Obj(o), "toISOString")?
+        if !it.rt.is_callable(iso) { fail it.type_error(mut host, "toISOString is not a function") }
+        return it.call_value(mut host, iso, .Obj(o), [])?
+    }
+
+    // Date.prototype[Symbol.toPrimitive]
+    if id == N_DATE_TOPRIMITIVE {
+        if !(this_val is .Obj(_)) { fail it.type_error(mut host, "Symbol.toPrimitive called on non-object") }
+        let hint = Interp.arg(args, 0)
+        let prefer_string = false
+        let valid = false
+        if hint is .Str(sid) {
+            let h = it.rt.s(sid)
+            if h == "string" || h == "default" { prefer_string = true; valid = true }
+            if h == "number" { prefer_string = false; valid = true }
+        }
+        if !valid { fail it.type_error(mut host, "invalid hint") }
+        // OrdinaryToPrimitive
+        let first = if prefer_string { "toString" } else { "valueOf" }
+        let second = if prefer_string { "valueOf" } else { "toString" }
+        let a = it.get_property(mut host, this_val, first)?
+        if it.rt.is_callable(a) {
+            let r = it.call_value(mut host, a, this_val, [])?
+            if !(r is .Obj(_)) { return r }
+        }
+        let b = it.get_property(mut host, this_val, second)?
+        if it.rt.is_callable(b) {
+            let r = it.call_value(mut host, b, this_val, [])?
+            if !(r is .Obj(_)) { return r }
+        }
+        fail it.type_error(mut host, "cannot convert object to primitive value")
+    }
+
+    let tv = it.this_date_value(this_val)
+    if tv is .None { fail it.type_error(mut host, "this is not a Date object") }
+    let t = tv ?? std.f64.NAN
+    let nan = std.f64.is_nan(t)
+
+    if id == N_DATE_GETTIME { return .Num(t) }
+    if id == N_DATE_TOSTRING { return it.rt.intern(it.date_to_string(t)) }
+    if id == N_DATE_TODATESTRING { return it.rt.intern(it.date_to_date_string(t)) }
+    if id == N_DATE_TOTIMESTRING { return it.rt.intern(it.date_to_time_string(t)) }
+    if id == N_DATE_TOUTCSTRING || id == N_DATE_TOGMTSTRING { return it.rt.intern(date_to_utc_string(t)) }
+    if id == N_DATE_TOISOSTRING {
+        if nan { fail it.throw_error(mut host, 2, "Invalid time value") }
+        return it.rt.intern(date_to_iso_string(t))
+    }
+    if id == N_DATE_TOLOCALE || id == N_DATE_TOLOCALEDATE || id == N_DATE_TOLOCALETIME {
+        if nan { return it.rt.intern("Invalid Date") }
+        if id == N_DATE_TOLOCALEDATE { return it.rt.intern(it.date_locale_date(t)) }
+        if id == N_DATE_TOLOCALETIME { return it.rt.intern(it.date_locale_time(t)) }
+        let out = it.date_locale_date(t)
+        out.push(", ")
+        out.push(it.date_locale_time(t))
+        return it.rt.intern(out)
+    }
+    if id == N_DATE_GET_TZOFFSET {
+        if nan { return .Num(std.f64.NAN) }
+        return .Num((t - it.date_local_time(t)) / 60000.0)
+    }
+
+    // Getters.
+    if id >= N_DATE_GET_FULLYEAR && id <= N_DATE_GET_UTCMS || id == N_DATE_GETYEAR {
+        if nan { return .Num(std.f64.NAN) }
+        let utc = id == N_DATE_GET_UTCFULLYEAR || id == N_DATE_GET_UTCMONTH || id == N_DATE_GET_UTCDATE || id == N_DATE_GET_UTCDAY || id == N_DATE_GET_UTCHOURS || id == N_DATE_GET_UTCMINUTES || id == N_DATE_GET_UTCSECONDS || id == N_DATE_GET_UTCMS
+        let lt = if utc { t } else { it.date_local_time(t) }
+        if id == N_DATE_GET_FULLYEAR || id == N_DATE_GET_UTCFULLYEAR { return .Num(date_year_from_time(lt)) }
+        if id == N_DATE_GETYEAR { return .Num(date_year_from_time(lt) - 1900.0) }
+        if id == N_DATE_GET_MONTH || id == N_DATE_GET_UTCMONTH { return .Num(date_month_from_time(lt)) }
+        if id == N_DATE_GET_DATE || id == N_DATE_GET_UTCDATE { return .Num(date_from_time(lt)) }
+        if id == N_DATE_GET_DAY || id == N_DATE_GET_UTCDAY { return .Num(date_week_day(lt)) }
+        if id == N_DATE_GET_HOURS || id == N_DATE_GET_UTCHOURS { return .Num(date_hour_from_time(lt)) }
+        if id == N_DATE_GET_MINUTES || id == N_DATE_GET_UTCMINUTES { return .Num(date_min_from_time(lt)) }
+        if id == N_DATE_GET_SECONDS || id == N_DATE_GET_UTCSECONDS { return .Num(date_sec_from_time(lt)) }
+        return .Num(date_ms_from_time(lt))
+    }
+
+    if id == N_DATE_SETTIME {
+        let v = date_time_clip(it.to_number(mut host, Interp.arg(args, 0))?)
+        it.set_date_value(this_val, v)
+        return .Num(v)
+    }
+
+    // Setters. Coerce every supplied argument left to right before using the time value.
+    let utc_set = id == N_DATE_SET_UTCMS || id == N_DATE_SET_UTCSECONDS || id == N_DATE_SET_UTCMINUTES || id == N_DATE_SET_UTCHOURS || id == N_DATE_SET_UTCDATE || id == N_DATE_SET_UTCMONTH || id == N_DATE_SET_UTCFULLYEAR
+    let n = args.len()
+    let a0 = 0.0
+    let a1 = 0.0
+    let a2 = 0.0
+    let a3 = 0.0
+    a0 = it.to_number(mut host, Interp.arg(args, 0))?
+    if n > 1 { a1 = it.to_number(mut host, args[1])? }
+    if n > 2 { a2 = it.to_number(mut host, args[2])? }
+    if n > 3 { a3 = it.to_number(mut host, args[3])? }
+
+    let full_year_set = id == N_DATE_SET_FULLYEAR || id == N_DATE_SET_UTCFULLYEAR || id == N_DATE_SETYEAR
+    let base = t
+    if full_year_set && nan { base = 0.0 }
+    if !full_year_set && nan { return .Num(std.f64.NAN) }
+    let lt = if utc_set || id == N_DATE_SETYEAR && false { base } else { it.date_local_time(base) }
+    // setYear is local.
+    let lt2 = if utc_set { base } else { lt }
+
+    let h = date_hour_from_time(lt2)
+    let mi = date_min_from_time(lt2)
+    let s = date_sec_from_time(lt2)
+    let ms = date_ms_from_time(lt2)
+    let y = date_year_from_time(lt2)
+    let m = date_month_from_time(lt2)
+    let d = date_from_time(lt2)
+
+    if id == N_DATE_SET_MS || id == N_DATE_SET_UTCMS {
+        ms = a0
+    } else if id == N_DATE_SET_SECONDS || id == N_DATE_SET_UTCSECONDS {
+        s = a0
+        if n > 1 { ms = a1 }
+    } else if id == N_DATE_SET_MINUTES || id == N_DATE_SET_UTCMINUTES {
+        mi = a0
+        if n > 1 { s = a1 }
+        if n > 2 { ms = a2 }
+    } else if id == N_DATE_SET_HOURS || id == N_DATE_SET_UTCHOURS {
+        h = a0
+        if n > 1 { mi = a1 }
+        if n > 2 { s = a2 }
+        if n > 3 { ms = a3 }
+    } else if id == N_DATE_SET_DATE || id == N_DATE_SET_UTCDATE {
+        d = a0
+    } else if id == N_DATE_SET_MONTH || id == N_DATE_SET_UTCMONTH {
+        m = a0
+        if n > 1 { d = a1 }
+    } else if id == N_DATE_SET_FULLYEAR || id == N_DATE_SET_UTCFULLYEAR {
+        y = a0
+        if n > 1 { m = a1 }
+        if n > 2 { d = a2 }
+    } else if id == N_DATE_SETYEAR {
+        // Annex B: a missing or NaN year sets the time value to NaN.
+        if n == 0 || std.f64.is_nan(a0) {
+            it.set_date_value(this_val, std.f64.NAN)
+            return .Num(std.f64.NAN)
+        }
+        y = date_make_full_year(a0)
+    } else {
+        fail it.type_error(mut host, "unknown Date method")
+    }
+
+    let new_date = date_make_date(date_make_day(y, m, d), date_make_time(h, mi, s, ms))
+    let u = if utc_set { new_date } else { it.date_utc_time(new_date) }
+    let v = date_time_clip(u)
+    it.set_date_value(this_val, v)
+    .Num(v)
+}

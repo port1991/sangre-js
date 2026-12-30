@@ -1,0 +1,22 @@
+call string Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)
+now 0 0
+epoch 1970-01-01T00:00:00.000Z Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time) Thu, 01 Jan 1970 00:00:00 GMT
+parts 2020-02-29T03:04:05.006Z
+copy 1234
+parse 1577923200000 1577934245006 0 NaN
+expanded +010000-01-01T00:00:00.000Z -000001-01-01T00:00:00.000Z
+year99 1999 915148800000
+get 2021 5 15 2 12 30 45 100 0
+local 2021 5 15 2 12
+set 2021-01-01T12:30:45.100Z 0 0
+invalid Invalid Date NaN NaN
+iso RangeError
+json "1970-01-01T00:00:00.000Z" null
+prim 0 Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)
+tag [object Date] [object Object]
+brand TypeError
+sub true true 1970-01-01T00:00:00.000Z
+clip 8640000000000000 NaN
+locale 1/1/1970, 12:00:00 AM 1/1/1970 12:00:00 AM
+year 70 true
+datestr Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)
