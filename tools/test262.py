@@ -9,8 +9,8 @@ BIN = str(_BASE / "sangre_js_cli")
 if not pathlib.Path(BIN).exists() and (_BASE / "cli" / "sangre_js_cli").exists():
     BIN = str(_BASE / "cli" / "sangre_js_cli")
 DIRS = ['test']
-ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters', 'class', 'computed-property-names', 'new.target', 'super', 'Symbol', 'Symbol.prototype.description', 'Symbol.iterator', 'Symbol.toPrimitive', 'Symbol.hasInstance', 'Symbol.toStringTag', 'Map', 'Set', 'WeakMap', 'WeakSet', 'symbols-as-weakmap-keys', 'Promise', 'Promise.allSettled', 'Promise.any', 'Promise.prototype.finally', 'promise-with-resolvers', 'AggregateError', 'generators', 'async-functions'}
-ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js', 'asyncHelpers.js', 'promiseHelper.js', 'assertRelativeDateMs.js', 'dateConstants.js'}
+ALLOWED_FEATURES = {'destructuring-binding', 'destructuring-assignment', 'default-parameters', 'rest-parameters', 'class', 'computed-property-names', 'new.target', 'super', 'Symbol', 'Symbol.prototype.description', 'Symbol.iterator', 'Symbol.toPrimitive', 'Symbol.hasInstance', 'Symbol.toStringTag', 'Map', 'Set', 'WeakMap', 'WeakSet', 'symbols-as-weakmap-keys', 'Promise', 'Promise.allSettled', 'Promise.any', 'Promise.prototype.finally', 'promise-with-resolvers', 'AggregateError', 'generators', 'async-functions', 'regexp-named-groups', 'regexp-lookbehind', 'regexp-dotall', 'regexp-match-indices', 'Symbol.match', 'Symbol.matchAll', 'Symbol.replace', 'Symbol.search', 'Symbol.split', 'String.prototype.matchAll', 'String.prototype.replaceAll'}
+ALLOWED_INCLUDES = {'assert.js', 'compareArray.js', 'propertyHelper.js', 'asyncHelpers.js', 'promiseHelper.js', 'assertRelativeDateMs.js', 'dateConstants.js', 'compareIterator.js', 'regExpUtils.js'}
 SKIP_FLAGS = {'module', 'onlyStrict', 'raw'}
 
 def meta(src):
