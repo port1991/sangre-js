@@ -1,0 +1,5 @@
+console.log(Number('42'), Number(''), Number('abc'), Number(true), Number(null), Number('0x1f'))
+console.log(Number.isNaN(NaN), Number.isNaN('NaN'), Number.isFinite(1), Number.isFinite(Infinity), Number.isInteger(2), Number.isInteger(2.5))
+console.log(parseInt('42px'), parseInt('0x10'), parseInt('11', 2), parseInt('z', 36), parseFloat('3.5em'), parseFloat('.25'))
+console.log(isNaN('x'), isFinite('3'), (255).toString(16), (8).toString(2), (0.5).toString(2))
+console.log((3.14159).toFixed(2), (2).toFixed(3), (1.005).toFixed(2), (1234.5).toFixed(0), (-2.5).toFixed(0))

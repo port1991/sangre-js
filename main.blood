@@ -1,0 +1,26 @@
+namespace sangre_js
+
+/// sangre-js: run a JavaScript file and print its console output.
+/// Usage: sangre-js <file.js>
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: sangre-js <file.js>")
+        return 2
+    }
+    let read: Option<str> = try { std.sys.Fs.read_text(args[0])? }
+    if read is .None {
+        std.sys.Stdio.eprintln("cannot read ${args[0]}")
+        return 2
+    }
+    let src = read ?? ""
+    let r = run_source(src)
+    for line in r.output {
+        std.sys.Stdio.write_out("${line}\n") ?? return 1
+    }
+    if !r.ok {
+        std.sys.Stdio.eprintln(r.error)
+        return 1
+    }
+    0
+}

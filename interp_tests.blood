@@ -1,0 +1,48 @@
+namespace sangre_js
+
+pub fn run_out(src: str) -> str {
+    let r = run_source(src)
+    let out = ""
+    for l in r.output {
+        out.push(l)
+        out.push("\n")
+    }
+    if !r.ok {
+        out.push("THROWS ")
+        out.push(r.error)
+    }
+    out
+}
+
+test "arithmetic and strings" {
+    assert run_out("console.log(1 + 2, 'a' + 1, 1 + '2', 0.1 + 0.2, 10 / 4, 7 % 3, 2 ** 10)") == "3 a1 12 0.30000000000000004 2.5 1 1024\n"
+    assert run_out("console.log(1e21, 0.000001, 1e-7, 123456789, -0)") == "1e+21 0.000001 1e-7 123456789 0\n"
+}
+
+test "equality and typeof" {
+    assert run_out("console.log(1 == '1', 1 === '1', null == undefined, null === undefined, NaN === NaN, typeof x, typeof 1, typeof 'a', typeof null, typeof [], typeof (() => 1), typeof undefined)") == "true false true false false undefined number string object object function undefined\n"
+}
+
+test "variables closures" {
+    let src = "function counter() { let n = 0; return () => ++n } const c = counter(); console.log(c(), c(), c())\nconsole.log(a); var a = 1; try { b } catch (e) { console.log(e.name) } let b = 2\nconsole.log(typeof notDefined)"
+    assert run_out(src) == "1 2 3\nundefined\nReferenceError\nundefined\n"
+}
+
+test "objects arrays" {
+    let src = "const o = { b: 2, a: 1, 1: 'x' }; console.log(Object.keys(o).join(','))\nconst a = [3, 1, 2]; a.push(4); console.log(a.map(x => x * 2).join('-'), a.filter(x => x > 2).length, a.reduce((s, x) => s + x, 0))\na.sort((x, y) => x - y); console.log(a.join())\nconsole.log(JSON.stringify({ a: [1, { b: null }], c: 'x' }, null, 1))"
+    let want = "1,b,a\n6-2-4-8 2 10\n1,2,3,4\n{\n \"a\": [\n  1,\n  {\n   \"b\": null\n  }\n ],\n \"c\": \"x\"\n}\n"
+    let got = run_out(src)
+    assert got == want
+}
+
+test "exceptions and loops" {
+    let src = "outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j == 1) continue; if (i == 2) break outer; console.log(i, j) } }\ntry { throw new TypeError('bad') } catch (e) { console.log(e.name, e.message, e instanceof TypeError, e instanceof Error) } finally { console.log('fin') }\nfunction f() { try { return 1 } finally { console.log('f finally') } }\nconsole.log(f())"
+    assert run_out(src) == "0 0\n0 2\n1 0\n1 2\nTypeError bad true true\nfin\nf finally\n1\n"
+}
+
+test "this and new" {
+    let src = "function P(x) { this.x = x } P.prototype.get = function () { return this.x }\nconst p = new P(5); console.log(p.get(), p instanceof P)\nconst o = { v: 3, m() { return this.v }, a: function () { const f = () => this.v; return f() } }; console.log(o.m(), o.a())\nfunction args() { return arguments.length + ':' + arguments[1] } console.log(args(1, 2, 3))"
+    assert run_out(src) == "5 true\n3 3\n3:2\n"
+}
+
+

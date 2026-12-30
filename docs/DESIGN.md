@@ -158,7 +158,7 @@ Summary:
    reads geometry through `metrics` or `computed_style`. The engine does not
    report dirty state back.
 
-Pending additions from our side, to agree with the Sangre lead:
+Additions from our side, now agreed and included in [docs/dom-binding-interface.md](https://github.com/port1991/sangre/blob/main/docs/dom-binding-interface.md) (sangre commit 79bbff6):
 
 - A `Task.Script` variant, so a script that arrives later (for example an
   external script Sangre finished fetching) can be queued and run as a task.

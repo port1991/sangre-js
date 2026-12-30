@@ -1,0 +1,10 @@
+Error boom
+finally
+true TypeError
+ReferenceError
+f finally
+try
+finally wins
+caught 2
+SyntaxError
+TypeError: bad RangeError

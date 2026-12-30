@@ -1,0 +1,68 @@
+namespace sangre_js
+
+/// Runs every corpus/run/*.js file.
+///
+/// Each name.js has a name.expected file beside it: the exact console output,
+/// or a line "throws: <text>" when the script must fail with an error
+/// containing <text>. Expected outputs were generated with Node.js.
+/// Prints one line per case and a summary, and fails if any case fails.
+test "corpus run" {
+    provide { std.sys.Host } {
+        let names = std.sys.Fs.list("corpus/run")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let report = ""
+        for f in files {
+            let path = "corpus/run/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let epath = path[0..path.len() - 3].clone()
+            epath.push(".expected")
+            let etext = std.sys.Fs.read_text(epath)?
+            let want_throw = etext.starts_with("throws:")
+            let throws = ""
+            if want_throw {
+                throws = etext[7..etext.len()].trim().clone()
+            }
+            let r = run_source(text)
+            let ok = false
+            if want_throw {
+                ok = !r.ok && r.error.contains(throws)
+            } else {
+                let got = ""
+                for l in r.output {
+                    got.push(l)
+                    got.push("\n")
+                }
+                ok = r.ok && got == etext
+            }
+            if ok { passed = passed + 1 } else { failed = failed + 1 }
+            report.push(if ok { "PASS " } else { "FAIL " })
+            report.push(f)
+            if !ok {
+                report.push("\n  expected: ")
+                if want_throw { report.push("throws "); report.push(throws) }
+                report.push(etext.replace("\n", " | "))
+                report.push("\n  got:      ")
+                if !r.ok { report.push("throws "); report.push(r.error) }
+                for e in r.output { report.push(e); report.push(" | ") }
+            }
+            report.push("\n")
+        }
+        report.push("corpus/run: ")
+        std.text.push_u64(mut report, passed)
+        report.push(" passed, ")
+        std.text.push_u64(mut report, failed)
+        report.push(" failed, ")
+        std.text.push_u64(mut report, passed + failed)
+        report.push(" total\n")
+        dbg(report)
+        assert files.len() > 0
+        assert failed == 0
+    }
+}

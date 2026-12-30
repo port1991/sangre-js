@@ -1,0 +1,26 @@
+{
+  "name": "sangre",
+  "version": 1,
+  "flags": {
+    "js": true,
+    "dom": false
+  },
+  "pages": [
+    {
+      "url": "https://example.com/",
+      "scripts": [
+        "a.js",
+        "b.js"
+      ]
+    },
+    {
+      "url": "https://example.org/",
+      "scripts": []
+    }
+  ],
+  "note": "quotes \" and newline \n inside"
+}
+true
+https://example.com/ 2
+https://example.org/ 0
+true false
