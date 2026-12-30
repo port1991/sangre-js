@@ -14,6 +14,7 @@ pub struct Completion {
 pub enum Ref {
     Binding { name: str, env: Option<u32> },
     Prop { base: Value, key: str },
+    SuperProp { base: Value, receiver: Value, key: str },
 }
 
 
@@ -413,13 +414,13 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     let o = it.rt.new_object(.Some(it.rt.function_proto))
     it.rt.objects[o.to_u64()].class = .Function
     let arrow = f.arrow
-    let lt = if arrow { it.get_this(mut host, env) } else { Value.Undefined }
-    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, lexical_this: lt, name: name.clone(), source: it.src }))
-    it.rt.objects[o.to_u64()].is_constructor = !arrow
+    let is_ctor = !arrow && !f.is_method
+    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, name: name.clone(), source: it.src, strict: f.strict }))
+    it.rt.objects[o.to_u64()].is_constructor = is_ctor
     let fname = if name.is_empty() { f.name.clone() } else { name.clone() }
     it.rt.define(o, "name", Property { value: it.rt.intern(fname), writable: false, enumerable: false })
     it.rt.define(o, "length", Property { value: .Num(params_length(f.params).to_f64()), writable: false, enumerable: false })
-    if !arrow {
+    if is_ctor {
         let proto = it.rt.new_object(.Some(it.rt.object_proto))
         it.rt.define(proto, "constructor", Property { value: .Obj(o), enumerable: false })
         it.rt.define(o, "prototype", Property { value: .Obj(proto), enumerable: false })
@@ -442,7 +443,7 @@ pub fn Interp.call_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                         let _ = name
                         it.call_native(mut host, id, o, this_val, args, false)?
                     },
-                    .User(f) => it.call_user(mut host, o, f, this_val, args)?,
+                    .User(f) => it.call_user_ex(mut host, o, f, this_val, args, .Undefined)?,
                 }
             }
             it.rt.depth = it.rt.depth - 1
@@ -458,7 +459,13 @@ pub fn Interp.call_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
     fail it.type_error(mut host, msg)
 }
 
-priv fn Interp.call_user<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>, new_target: Value) -> Value fails { Thrown } {
+    if f.is_class_ctor && new_target is .Undefined {
+        fail it.type_error(mut host, "class constructor cannot be invoked without 'new'")
+    }
+    if f.implicit_ctor {
+        return it.run_implicit_ctor(mut host, fo, f, this_val, args, new_target)?
+    }
     let saved = it.src
     it.src = f.source
     let func = match it.node(mut host, f.node) {
@@ -468,11 +475,18 @@ priv fn Interp.call_user<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
     }
     let fenv = it.rt.new_env(.Some(f.env), true)
     let env = fenv
-    if f.arrow {
-        it.rt.envs[env.to_u64()].this_val = .Some(f.lexical_this)
-    } else {
-        let t = if this_val is .Undefined || this_val is .Null { Value.Obj(it.rt.global) } else { it.box_this(mut host, this_val)? }
-        it.rt.envs[env.to_u64()].this_val = .Some(t)
+    it.rt.envs[env.to_u64()].strict = f.strict
+    if !f.arrow {
+        it.rt.envs[env.to_u64()].new_target = new_target
+        it.rt.envs[env.to_u64()].home_obj = f.home_obj
+        it.rt.envs[env.to_u64()].active_fn = .Some(fo)
+        if f.derived {
+            it.rt.envs[env.to_u64()].this_val = .Some(.Undefined)
+            it.rt.envs[env.to_u64()].this_initialized = false
+        } else {
+            let t = if f.strict { this_val } else if this_val is .Undefined || this_val is .Null { Value.Obj(it.rt.global) } else { it.box_this(mut host, this_val)? }
+            it.rt.envs[env.to_u64()].this_val = .Some(t)
+        }
     }
     // A separate parameter scope exists only when some parameter has a default.
     let separate = params_have_default(func.params)
@@ -494,7 +508,7 @@ priv fn Interp.call_user<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         it.run_function_body(mut host, func.body, benv)?
     }
     it.src = saved
-    let _ = fo
+    if f.derived { return it.finish_derived_ctor(mut host, fenv, result)? }
     result
 }
 
@@ -534,37 +548,7 @@ pub fn Interp.run_function_body<H: sangre_js.binding.Host>(mut it: Interp, mut h
 
 /// Constructs with `new`.
 pub fn Interp.construct<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, callee: Value, args: Vec<Value>) -> Value fails { Thrown } {
-    if callee is .Obj(o) {
-        if it.rt.objects[o.to_u64()].is_constructor {
-            if it.rt.objects[o.to_u64()].callable.clone() is .Some(c) {
-                match c {
-                    .Native { id, name } => {
-                        let _ = name
-                        it.rt.depth = it.rt.depth + 1
-                        let r = try { it.call_native(mut host, id, o, .Undefined, args, true)? }
-                        it.rt.depth = it.rt.depth - 1
-                        match r {
-                            .Ok(v) => return v,
-                            .Err(t) => fail t,
-                        }
-                    },
-                    .User(f) => {
-                        let proto = it.get_property(mut host, callee, "prototype")?
-                        let p: Option<u32> = if proto is .Obj(pp) { .Some(pp) } else { .Some(it.rt.object_proto) }
-                        let obj = it.rt.new_object(p)
-                        let r = it.call_value(mut host, callee, .Obj(obj), args)?
-                        let _ = f
-                        if r is .Obj(_) { return r }
-                        return .Obj(obj)
-                    },
-                }
-            }
-        }
-    }
-    let d = it.describe(mut host, callee)
-    let msg = d
-    msg.push(" is not a constructor")
-    fail it.type_error(mut host, msg)
+    it.construct_with_target(mut host, callee, args, callee)?
 }
 
 // ------------------------------------------------------------ hoisting
@@ -633,7 +617,9 @@ pub fn Interp.hoist<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmt
     }
     // lexical declarations: create TDZ bindings
     for s in stmts {
-        if it.node(mut host, s) is .VarDecl { kind, decls } {
+        if it.node(mut host, s) is .ClassDecl(c) {
+            it.create_binding(mut host, lex, c.name, .LexicalUninit, .Undefined)
+        } else if it.node(mut host, s) is .VarDecl { kind, decls } {
             if kind != .Var {
                 for d in decls {
                     let names: Vec<str> = []

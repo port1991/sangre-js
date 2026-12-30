@@ -13,6 +13,11 @@ pub fn Interp.eval_stmt<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
             normal(.Undefined)
         },
         .Function(_) => normal(.Undefined),
+        .ClassDecl(c) => {
+            let v = it.eval_class(mut host, c, env, "")?
+            let _ = it.rt.envs[env.to_u64()].vars.insert(c.name.clone(), Binding { value: v, mutable: true, initialized: true })
+            normal(.Undefined)
+        },
         .Return(e) => {
             let v = if e is .Some(x) { it.eval_expr(mut host, x, env)? } else { Value.Undefined }
             Completion { kind: .Return, value: v }

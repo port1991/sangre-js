@@ -261,6 +261,7 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 }
                 return .Bool(true)
             },
+            .SuperProp { .. } => fail it.throw_error(mut host, 4, "cannot delete super property"),
             .Binding { name, env: e } => {
                 if e is .Some(_) { return .Bool(false) }
                 return .Bool(it.rt.delete_own(it.rt.global, name))
@@ -295,6 +296,11 @@ pub fn Interp.eval_assign<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     let id_name = match it.node(mut host, target) { .Ident(n) => n, _ => "" }
     if op == "=" {
         let v = if id_name.is_empty() { it.eval_expr(mut host, value, env)? } else { it.eval_named(mut host, value, env, id_name)? }
+        if rf is .Binding { name: bn, env: .None } && it.in_strict(mut host, env) && it.rt.find_prop(it.rt.global, bn) is .None {
+            let msg = bn.clone()
+            msg.push(" is not defined")
+            fail it.throw_error(mut host, 4, msg)
+        }
         it.put_ref(mut host, rf, v)?
         return v
     }
@@ -328,6 +334,9 @@ pub fn Interp.eval_assign<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
 // ------------------------------------------------------------ calls
 
 pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, callee: u32, args: Vec<u32>, env: u32) -> Value fails { Thrown } {
+    if it.node(mut host, callee) is .Super {
+        return it.eval_super_call(mut host, args, env)?
+    }
     // method call: this is the receiver
     if it.node(mut host, callee) is .Member { object, .. } {
         let rf = it.eval_ref(mut host, callee, env)?
@@ -336,6 +345,7 @@ pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         // would run side effects twice (e.g. o.f().g()).
         let base = match rf {
             .Prop { base: b, .. } => b,
+            .SuperProp { receiver, .. } => receiver,
             .Binding { .. } => it.eval_expr(mut host, object, env)?,
         }
         let a = it.eval_args(mut host, args, env)?

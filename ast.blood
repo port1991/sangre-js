@@ -35,6 +35,25 @@ pub struct Func {
     pub body: u32,
     pub arrow: bool = false,
     pub expression_body: bool = false,
+    pub is_method: bool = false,
+    pub strict: bool = false,
+}
+
+/// One element of a class body (constructor, method, getter or setter).
+pub struct ClassElem {
+    pub key: str = "",
+    pub key_expr: u32 = 0,
+    pub computed: bool = false,
+    pub is_static: bool = false,
+    pub kind: PropKind = .Method,
+    pub value: u32,
+}
+
+/// A class declaration or expression.
+pub struct ClassDef {
+    pub name: str = "",
+    pub super_class: Option<u32> = .None,
+    pub body: Vec<ClassElem> = [],
 }
 
 /// One formal parameter: a binding pattern, an optional default, and the rest flag.
@@ -123,6 +142,15 @@ pub enum Node {
     PatArray(Vec<Option<ArrayElem>>),
     /// Object binding or assignment pattern.
     PatObject(Vec<ObjElem>),
+
+    /// Class declaration.
+    ClassDecl(ClassDef),
+    /// Class expression.
+    ClassExpr(ClassDef),
+    /// `super` keyword inside a method or derived constructor.
+    Super,
+    /// `new.target` meta-property.
+    NewTarget,
 }
 
 pub struct SwitchCase {

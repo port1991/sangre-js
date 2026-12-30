@@ -1,0 +1,433 @@
+namespace sangre_js
+
+// ------------------------------------------------------------ class evaluation
+
+/// Evaluates a class declaration or expression, optionally inferring `name`.
+pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, c: ClassDef, env: u32, inferred: str) -> Value fails { Thrown } {
+    let class_scope = it.rt.new_env(.Some(env), false)
+    it.rt.envs[class_scope.to_u64()].strict = true
+    if !c.name.is_empty() {
+        let _ = it.rt.envs[class_scope.to_u64()].vars.insert(
+            c.name.clone(),
+            Binding { value: .Undefined, mutable: false, initialized: false },
+        )
+    }
+
+    let proto_parent: Option<u32> = .Some(it.rt.object_proto)
+    let ctor_parent: Option<u32> = .Some(it.rt.function_proto)
+    let derived = false
+    if c.super_class is .Some(sc) {
+        derived = true
+        let sv = it.eval_expr(mut host, sc, class_scope)?
+        if sv is .Null {
+            proto_parent = .None
+            ctor_parent = .Some(it.rt.function_proto)
+        } else if sv is .Obj(so) && it.rt.objects[so.to_u64()].is_constructor {
+            let sp = it.get_property(mut host, sv, "prototype")?
+            if sp is .Obj(spp) {
+                proto_parent = .Some(spp)
+            } else if sp is .Null {
+                proto_parent = .None
+            } else {
+                fail it.type_error(mut host, "class extends value does not have valid prototype property")
+            }
+            ctor_parent = .Some(so)
+        } else {
+            fail it.type_error(mut host, "class extends value is not a constructor or null")
+        }
+    }
+
+    let proto = it.rt.new_object(proto_parent)
+
+    // Find explicit constructor, if any.
+    let ctor_node: Option<u32> = .None
+    for el in c.body {
+        if !el.is_static && !el.computed && el.key == "constructor" {
+            ctor_node = .Some(el.value)
+        }
+    }
+
+    let ctor_o = it.make_class_ctor(mut host, ctor_node, class_scope, ctor_parent, derived, proto)
+    it.rt.define(ctor_o, "prototype", Property {
+        value: .Obj(proto),
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    })
+    it.rt.define(proto, "constructor", Property {
+        value: .Obj(ctor_o),
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    })
+
+    // Evaluate class elements in source order (skipping explicit constructor).
+    for el in c.body {
+        if !el.is_static && !el.computed && el.key == "constructor" { continue }
+        let key = if el.computed {
+            let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
+            it.to_key(mut host, kv)?
+        } else {
+            el.key.clone()
+        }
+        if el.is_static && key == "prototype" {
+            fail it.type_error(mut host, "classes may not have a static property named 'prototype'")
+        }
+        let target = if el.is_static { ctor_o } else { proto }
+        let fname = match el.kind {
+            .Get => {
+                let s = "get "
+                s.push(key)
+                s
+            },
+            .Set => {
+                let s = "set "
+                s.push(key)
+                s
+            },
+            _ => key.clone(),
+        }
+        let fv = it.make_function(mut host, el.value, class_scope, fname)
+        it.set_home_obj(mut host, fv, target)
+        if el.kind == .Get || el.kind == .Set {
+            let existing = it.rt.own(target, key)
+            let getter = if el.kind == .Get { fv } else { if existing is .Some(e) { e.getter } else { Value.Undefined } }
+            let setter = if el.kind == .Set { fv } else { if existing is .Some(e) { e.setter } else { Value.Undefined } }
+            it.rt.define(target, key, Property {
+                kind: .Accessor,
+                getter,
+                setter,
+                enumerable: false,
+                configurable: true,
+            })
+        } else {
+            it.rt.define(target, key, Property {
+                value: fv,
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            })
+        }
+    }
+
+    // SetFunctionName unless a static "name" property was defined.
+    if !it.rt.has_own(ctor_o, "name") {
+        let cname = if !c.name.is_empty() { c.name.clone() } else { inferred }
+        it.rt.define(ctor_o, "name", Property {
+            value: it.rt.intern(cname),
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        })
+    }
+
+    if !c.name.is_empty() {
+        let _ = it.rt.envs[class_scope.to_u64()].vars.insert(
+            c.name.clone(),
+            Binding { value: .Obj(ctor_o), mutable: false, initialized: true },
+        )
+    }
+
+    .Obj(ctor_o)
+}
+
+priv fn Interp.make_class_ctor<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    ctor_node: Option<u32>,
+    env: u32,
+    ctor_parent: Option<u32>,
+    derived: bool,
+    proto: u32,
+) -> u32 {
+    let o = it.rt.new_object(ctor_parent)
+    it.rt.objects[o.to_u64()].class = .Function
+    it.rt.objects[o.to_u64()].is_constructor = true
+    if ctor_node is .Some(nid) {
+        let f = match it.node(mut host, nid) {
+            .FunctionExpr(g) => g,
+            _ => Func { body: nid },
+        }
+        it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn {
+            node: nid,
+            env,
+            source: it.src,
+            is_class_ctor: true,
+            derived,
+            implicit_ctor: false,
+            home_obj: .Some(proto),
+            strict: true,
+        }))
+        it.rt.define(o, "length", Property {
+            value: .Num(params_length(f.params).to_f64()),
+            writable: false,
+            enumerable: false,
+        })
+    } else {
+        it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn {
+            node: 0,
+            env,
+            source: it.src,
+            is_class_ctor: true,
+            derived,
+            implicit_ctor: true,
+            home_obj: .Some(proto),
+            strict: true,
+        }))
+        it.rt.define(o, "length", Property {
+            value: .Num(0.0),
+            writable: false,
+            enumerable: false,
+        })
+    }
+    o
+}
+
+/// Attaches a home object (for `super.prop`) to a user function value.
+pub fn Interp.set_home_obj<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fv: Value, home: u32) {
+    if fv is .Obj(fo) {
+        if it.rt.objects[fo.to_u64()].callable.clone() is .Some(.User(uf)) {
+            let u = uf
+            u.home_obj = .Some(home)
+            it.rt.objects[fo.to_u64()].callable = .Some(.User(u))
+        }
+    }
+}
+
+// ------------------------------------------------------------ construct / super / new.target
+
+/// Gets the prototype object from a constructor .prototype property, falling back to default_proto.
+priv fn Interp.proto_from_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, ctor: Value, default_proto: u32) -> u32 fails { Thrown } {
+    let p = it.get_property(mut host, ctor, "prototype")?
+    if p is .Obj(po) { return po }
+    default_proto
+}
+
+/// Constructs with an explicit newTarget.
+pub fn Interp.construct_with_target<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, callee: Value, args: Vec<Value>, new_target: Value) -> Value fails { Thrown } {
+    if callee is .Obj(o) {
+        if it.rt.objects[o.to_u64()].is_constructor {
+            if it.rt.objects[o.to_u64()].callable.clone() is .Some(c) {
+                match c {
+                    .Native { id, name } => {
+                        let _ = name
+                        it.rt.depth = it.rt.depth + 1
+                        if it.rt.depth > it.rt.max_depth {
+                            it.rt.depth = it.rt.depth - 1
+                            fail it.throw_error(mut host, 2, "maximum call stack size exceeded")
+                        }
+                        let r = try { it.call_native(mut host, id, o, .Undefined, args, true)? }
+                        it.rt.depth = it.rt.depth - 1
+                        match r {
+                            .Ok(v) => {
+                                if new_target is .Obj(nt) && nt != o {
+                                    if v is .Obj(res_o) {
+                                        let def_p = it.rt.objects[res_o.to_u64()].proto ?? it.rt.object_proto
+                                        let p = it.proto_from_ctor(mut host, new_target, def_p)?
+                                        it.rt.objects[res_o.to_u64()].proto = .Some(p)
+                                    }
+                                }
+                                return v
+                            },
+                            .Err(t) => fail t,
+                        }
+                    },
+                    .User(f) => {
+                        it.rt.depth = it.rt.depth + 1
+                        if it.rt.depth > it.rt.max_depth {
+                            it.rt.depth = it.rt.depth - 1
+                            fail it.throw_error(mut host, 2, "maximum call stack size exceeded")
+                        }
+                        let r = try {
+                            if f.derived {
+                                it.call_user_ex(mut host, o, f, .Undefined, args, new_target)?
+                            } else {
+                                let p = it.proto_from_ctor(mut host, new_target, it.rt.object_proto)?
+                                let obj = it.rt.new_object(.Some(p))
+                                let res = it.call_user_ex(mut host, o, f, .Obj(obj), args, new_target)?
+                                if res is .Obj(_) { res } else { Value.Obj(obj) }
+                            }
+                        }
+                        it.rt.depth = it.rt.depth - 1
+                        match r {
+                            .Ok(v) => return v,
+                            .Err(t) => fail t,
+                        }
+                    },
+                }
+            }
+        }
+    }
+    let d = it.describe(mut host, callee)
+    let msg = d
+    msg.push(" is not a constructor")
+    fail it.type_error(mut host, msg)
+}
+
+/// Runs an implicit base or derived class constructor.
+pub fn Interp.run_implicit_ctor<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    fo: u32,
+    f: UserFn,
+    this_val: Value,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value fails { Thrown } {
+    if !f.derived { return this_val }
+    if it.rt.objects[fo.to_u64()].proto is .Some(sc) {
+        return it.construct_with_target(mut host, .Obj(sc), args, new_target)?
+    }
+    fail it.type_error(mut host, "super constructor is not a constructor")
+}
+
+/// Finalizes the return value of a derived class constructor.
+pub fn Interp.finish_derived_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, fenv: u32, result: Value) -> Value fails { Thrown } {
+    if result is .Obj(_) { return result }
+    if !(result is .Undefined) {
+        fail it.type_error(mut host, "derived constructors may only return object or undefined")
+    }
+    if !it.rt.envs[fenv.to_u64()].this_initialized {
+        fail it.throw_error(mut host, 4, "must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+    }
+    it.rt.envs[fenv.to_u64()].this_val ?? Value.Undefined
+}
+
+/// Nearest enclosing non-arrow function environment.
+pub fn Interp.this_env<H: sangre_js.binding.Host>(it: Interp, mut host: H, env: u32) -> Option<u32> {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].active_fn is .Some(_) { return .Some(e) }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    .None
+}
+
+/// Evaluates `this`, throwing ReferenceError if inside a derived constructor before `super()`.
+pub fn Interp.eval_this<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, env: u32) -> Value fails { Thrown } {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].this_val is .Some(t) {
+            if !it.rt.envs[e.to_u64()].this_initialized {
+                fail it.throw_error(mut host, 4, "must call super constructor in derived class before accessing 'this'")
+            }
+            return t
+        }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    .Obj(it.rt.global)
+}
+
+/// Evaluates `new.target`.
+pub fn Interp.eval_new_target<H: sangre_js.binding.Host>(it: Interp, mut host: H, env: u32) -> Value {
+    if it.this_env(mut host, env) is .Some(e) {
+        return it.rt.envs[e.to_u64()].new_target
+    }
+    .Undefined
+}
+
+/// True if `env` is inside a strict-mode scope (e.g. a class body).
+pub fn Interp.in_strict<H: sangre_js.binding.Host>(it: Interp, mut host: H, env: u32) -> bool {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].strict { return true }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    false
+}
+
+/// Evaluates `super(...args)`.
+pub fn Interp.eval_super_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<u32>, env: u32) -> Value fails { Thrown } {
+    let fenv = match it.this_env(mut host, env) {
+        .Some(e) => e,
+        .None => fail it.throw_error(mut host, 4, "'super()' is only valid in derived class constructors"),
+    }
+    let fo = match it.rt.envs[fenv.to_u64()].active_fn {
+        .Some(f) => f,
+        .None => fail it.throw_error(mut host, 4, "'super()' is only valid in derived class constructors"),
+    }
+    let new_target = it.rt.envs[fenv.to_u64()].new_target
+    let super_ctor = match it.rt.objects[fo.to_u64()].proto {
+        .Some(sc) => Value.Obj(sc),
+        .None => Value.Null,
+    }
+    let arg_vals = it.eval_args(mut host, args, env)?
+    let res = it.construct_with_target(mut host, super_ctor, arg_vals, new_target)?
+    if it.rt.envs[fenv.to_u64()].this_initialized {
+        fail it.throw_error(mut host, 4, "super constructor may only be called once")
+    }
+    it.rt.envs[fenv.to_u64()].this_val = .Some(res)
+    it.rt.envs[fenv.to_u64()].this_initialized = true
+    res
+}
+
+/// Builds a SuperProp reference for `super.prop` or `super[expr]`.
+pub fn Interp.eval_super_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, property: u32, computed: bool, env: u32) -> Ref fails { Thrown } {
+    let fenv = match it.this_env(mut host, env) {
+        .Some(e) => e,
+        .None => fail it.throw_error(mut host, 4, "'super' property access is only valid inside methods"),
+    }
+    let receiver = it.eval_this(mut host, env)?
+    let key = if computed {
+        let kv = it.eval_expr(mut host, property, env)?
+        it.to_key(mut host, kv)?
+    } else {
+        match it.node(mut host, property) {
+            .Ident(n) => n,
+            _ => "",
+        }
+    }
+    let base = if it.rt.envs[fenv.to_u64()].home_obj is .Some(ho) {
+        if it.rt.objects[ho.to_u64()].proto is .Some(bp) { Value.Obj(bp) } else { Value.Null }
+    } else {
+        Value.Null
+    }
+    .SuperProp { base, receiver, key }
+}
+
+/// Reads a `super` property with `receiver` as `this`.
+pub fn Interp.get_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, receiver: Value, key: str) -> Value fails { Thrown } {
+    let bo = match base {
+        .Obj(o) => o,
+        _ => fail it.type_error(mut host, "cannot read properties of null (reading super property)"),
+    }
+    if it.rt.find_prop(bo, key) is .Some((_, p)) {
+        if p.kind == .Accessor {
+            if p.getter is .Undefined { return .Undefined }
+            return it.call_value(mut host, p.getter, receiver, [])?
+        }
+        return p.value
+    }
+    .Undefined
+}
+
+/// Writes a `super` property, invoking inherited setters on `base` with `receiver`,
+/// or defining/updating an own data property on `receiver`.
+pub fn Interp.set_super_prop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, receiver: Value, key: str, value: Value) -> () fails { Thrown } {
+    if base is .Obj(bo) {
+        if it.rt.find_prop(bo, key) is .Some((_, p)) {
+            if p.kind == .Accessor {
+                if p.setter is .Undefined {
+                    fail it.type_error(mut host, "cannot set property which has only a getter")
+                }
+                let _ = it.call_value(mut host, p.setter, receiver, [value])?
+                return
+            }
+            if !p.writable {
+                fail it.type_error(mut host, "cannot assign to read only property")
+            }
+        }
+    }
+    if receiver is .Obj(ro) {
+        if it.rt.own(ro, key) is .Some(ep) {
+            if ep.kind == .Accessor || !ep.writable {
+                fail it.type_error(mut host, "cannot assign to read only property")
+            }
+        } else if !it.rt.objects[ro.to_u64()].extensible {
+            fail it.type_error(mut host, "cannot add property to non-extensible object")
+        }
+        it.rt.put_own(ro, key, value)
+        return
+    }
+    fail it.type_error(mut host, "cannot create property on non-object")
+}

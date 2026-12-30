@@ -7,7 +7,9 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         .Str(s) => it.rt.intern(s),
         .Bool(b) => .Bool(b),
         .Null => .Null,
-        .This => it.get_this(mut host, env),
+        .This => it.eval_this(mut host, env)?,
+        .NewTarget => it.eval_new_target(mut host, env),
+        .ClassExpr(c) => it.eval_class(mut host, c, env, "")?,
         .Ident(name) => it.get_ident(mut host, env, name)?,
         .Template { quasis, exprs } => it.eval_template(mut host, quasis, exprs, env)?,
         .Array(items) => it.eval_array(mut host, items, env)?,
@@ -54,6 +56,11 @@ pub fn Interp.eval_named<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         it.tick(mut host)?
         let inferred = if f.name.is_empty() { name } else { "" }
         return it.make_function(mut host, id, env, inferred)
+    }
+    if it.node(mut host, id) is .ClassExpr(c) {
+        it.tick(mut host)?
+        let inferred = if c.name.is_empty() { name } else { "" }
+        return it.eval_class(mut host, c, env, inferred)?
     }
     it.eval_expr(mut host, id, env)?
 }
@@ -131,6 +138,7 @@ pub fn Interp.eval_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
             let fname = if p.kind == .Get { "get " } else { "set " }
             fname.push(key)
             let f = it.make_function(mut host, p.value, env, fname)
+            it.set_home_obj(mut host, f, o)
             let existing = it.rt.own(o, key)
             let getter = if p.kind == .Get { f } else { if existing is .Some(e) { e.getter } else { Value.Undefined } }
             let setter = if p.kind == .Set { f } else { if existing is .Some(e) { e.setter } else { Value.Undefined } }
@@ -146,6 +154,7 @@ pub fn Interp.eval_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
             continue
         }
         if p.kind == .Method {
+            it.set_home_obj(mut host, v, o)
             it.rt.define(o, key, Property { value: v, enumerable: true })
         } else {
             it.rt.put_own(o, key, v)
@@ -219,6 +228,9 @@ pub fn Interp.eval_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, i
     match it.node(mut host, id) {
         .Ident(name) => .Binding { name, env: it.resolve(mut host, env, name) },
         .Member { object, property, computed } => {
+            if it.node(mut host, object) is .Super {
+                return it.eval_super_ref(mut host, property, computed, env)?
+            }
             let base = it.eval_expr(mut host, object, env)?
             let key = if computed {
                 let kv = it.eval_expr(mut host, property, env)?
@@ -266,6 +278,7 @@ pub fn Interp.get_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
             fail it.throw_error(mut host, 4, msg)
         },
         .Prop { base, key } => it.get_property(mut host, base, key)?,
+        .SuperProp { base, receiver, key } => it.get_super_prop(mut host, base, receiver, key)?,
     }
 }
 
@@ -293,5 +306,6 @@ pub fn Interp.put_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
             it.set_property(mut host, .Obj(it.rt.global), name, value)?
         },
         .Prop { base, key } => it.set_property(mut host, base, key, value)?,
+        .SuperProp { base, receiver, key } => it.set_super_prop(mut host, base, receiver, key, value)?,
     }
 }

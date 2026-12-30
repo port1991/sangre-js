@@ -218,6 +218,10 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
             }
             out.push(")")
         },
+        .ClassDecl(c) => p.write_class(mut out, c, "class"),
+        .ClassExpr(c) => p.write_class(mut out, c, "class-expr"),
+        .Super => out.push("super"),
+        .NewTarget => out.push("new.target"),
         .Switch { cond, cases } => {
             out.push("(switch")
             p.kid(mut out, cond)
@@ -273,4 +277,31 @@ priv fn Program.write_pattern(p: Program, mut out: str, id: u32) {
         return
     }
     p.write(mut out, id)
+}
+
+priv fn Program.write_class(p: Program, mut out: str, c: ClassDef, label: str) {
+    out.push("(")
+    out.push(label)
+    out.push(" ")
+    out.push(if c.name.is_empty() { "nil" } else { c.name.clone() })
+    p.opt(mut out, c.super_class)
+    for el in c.body {
+        out.push(" (")
+        if el.is_static { out.push("static ") }
+        match el.kind {
+            .Init | .Method => out.push("method "),
+            .Get => out.push("get "),
+            .Set => out.push("set "),
+        }
+        if el.computed {
+            out.push("(computed")
+            p.kid(mut out, el.key_expr)
+            out.push(")")
+        } else {
+            out.push(quote(el.key))
+        }
+        p.kid(mut out, el.value)
+        out.push(")")
+    }
+    out.push(")")
 }

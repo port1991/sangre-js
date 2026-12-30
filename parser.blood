@@ -18,6 +18,12 @@ pub struct Parser {
     rest_comma: Vec<u32> = [],
     /// True inside a for-in/of head, where a destructuring declaration may lack an initializer.
     for_head: bool = false,
+    /// True inside a method, accessor or class constructor (and arrows inside them).
+    allow_super_prop: bool = false,
+    /// True inside a derived class constructor (and arrows inside it).
+    allow_super_call: bool = false,
+    /// Nesting depth inside class bodies (strict mode).
+    in_class: u64 = 0,
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -397,7 +403,13 @@ priv fn Parser.postfix(mut p: Parser) -> u32 fails { SyntaxError } {
 priv fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_kw("new") {
         let _ = p.next()
-        if p.is_punct(".") { fail p.error("new.target is not supported yet") }
+        if p.eat_punct(".") {
+            if !p.is_ident_named("target") { fail p.error("expected 'target' after 'new.'") }
+            let _ = p.next()
+            if p.functions == 0 { fail p.error("'new.target' is only valid inside functions") }
+            let n = p.add(.NewTarget)
+            return p.suffixes(n, true)?
+        }
         let callee = p.member_only()?
         let args: Vec<u32> = []
         if p.is_punct("(") { args = p.arguments()? }
@@ -412,6 +424,13 @@ priv fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxError } {
 priv fn Parser.member_only(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_kw("new") {
         let _ = p.next()
+        if p.eat_punct(".") {
+            if !p.is_ident_named("target") { fail p.error("expected 'target' after 'new.'") }
+            let _ = p.next()
+            if p.functions == 0 { fail p.error("'new.target' is only valid inside functions") }
+            let n = p.add(.NewTarget)
+            return p.suffixes(n, false)?
+        }
         let callee = p.member_only()?
         let args: Vec<u32> = []
         if p.is_punct("(") { args = p.arguments()? }
@@ -419,6 +438,9 @@ priv fn Parser.member_only(mut p: Parser) -> u32 fails { SyntaxError } {
         return p.suffixes(n, false)?
     }
     let base = p.primary()?
+    if p.nodes[base.to_u64()].clone() is .Super && !(p.is_punct(".") || p.is_punct("[")) {
+        fail p.error("'super' cannot be used with 'new'")
+    }
     p.suffixes(base, false)?
 }
 
@@ -512,8 +534,22 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
                 let _ = p.next()
                 return p.function_rest(true)?
             }
-            if t.text == "class" { fail p.error("classes are not supported yet") }
-            if t.text == "super" { fail p.error("'super' is only valid inside classes") }
+            if t.text == "class" {
+                let _ = p.next()
+                return p.class_def(true)?
+            }
+            if t.text == "super" {
+                let _ = p.next()
+                if p.is_punct("(") {
+                    if !p.allow_super_call { fail p.error("'super()' is only valid in derived class constructors") }
+                    return p.add(.Super)
+                }
+                if p.is_punct(".") || p.is_punct("[") {
+                    if !p.allow_super_prop { fail p.error("'super' property access is only valid inside methods") }
+                    return p.add(.Super)
+                }
+                fail p.error("'super' keyword unexpected here")
+            }
             if t.text == "import" { fail p.error("import is not supported yet") }
         },
         .TemplateNoSub | .TemplateHead => return p.template()?,
@@ -615,7 +651,7 @@ priv fn Parser.property_key(mut p: Parser) -> (str, bool, u32) fails { SyntaxErr
         },
         .Number => {
             let _ = p.next()
-            (t.text, false, 0)
+            (number_to_string(t.number), false, 0)
         },
         _ => {
             fail p.error_here("a property name")
@@ -699,20 +735,34 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool) -> u32 fails { Syntax
     p.loops = 0
     let saved_labels = p.labels.clone()
     let saved_label_loops = p.label_on_loop.clone()
+    let saved_sp = p.allow_super_prop
+    let saved_sc = p.allow_super_call
     p.labels = []
     p.label_on_loop = []
+    p.allow_super_prop = false
+    p.allow_super_call = false
     let body = p.block()?
     p.loops = saved_loops
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
+    p.allow_super_prop = saved_sp
+    p.allow_super_call = saved_sc
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
-    let f = Func { name, params: move params, body }
+    let f = Func { name, params: move params, body, strict: p.in_class > 0 }
     if is_expr { return p.add(.FunctionExpr(f)) }
     p.add(.Function(f))
 }
 
 priv fn Parser.method_function(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.method_function_with(true, false)?
+}
+
+priv fn Parser.method_function_with(mut p: Parser, super_prop: bool, super_call: bool) -> u32 fails { SyntaxError } {
+    let saved_sp = p.allow_super_prop
+    let saved_sc = p.allow_super_call
+    p.allow_super_prop = super_prop
+    p.allow_super_call = super_call
     let params = p.params()?
     p.functions = p.functions + 1
     let saved_loops = p.loops
@@ -725,9 +775,11 @@ priv fn Parser.method_function(mut p: Parser) -> u32 fails { SyntaxError } {
     p.loops = saved_loops
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
+    p.allow_super_prop = saved_sp
+    p.allow_super_call = saved_sc
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
-    p.add(.FunctionExpr(Func { name: "", params: move params, body }))
+    p.add(.FunctionExpr(Func { name: "", params: move params, body, is_method: true, strict: p.in_class > 0 }))
 }
 
 priv fn Parser.params(mut p: Parser) -> Vec<Param> fails { SyntaxError } {
@@ -760,7 +812,7 @@ priv fn Parser.check_params(p: Parser, params: Vec<Param>) -> () fails { SyntaxE
         if prm.rest || prm.default is .Some(_) || p.is_pattern_node(prm.pattern) { simple = false }
         p.pattern_names(prm.pattern, mut names)
     }
-    if !simple { p.check_duplicate_names(names)? }
+    if !simple || p.in_class > 0 { p.check_duplicate_names(names)? }
 }
 
 priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
@@ -787,7 +839,7 @@ priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
     p.label_on_loop = saved_label_loops
     p.functions = p.functions - 1
     if !expression_body { p.check_strict_params(params, body)? }
-    p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body }))
+    p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body, strict: p.in_class > 0 }))
 }
 
 // ---------------------------------------------------------------- statements
@@ -858,7 +910,10 @@ priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
         return p.add(.Debugger)
     }
     if p.is_kw("switch") { return p.switch_statement()? }
-    if p.is_kw("class") { fail p.error("classes are not supported yet") }
+    if p.is_kw("class") {
+        let _ = p.next()
+        return p.class_def(false)?
+    }
     if p.is_kw("import") || p.is_kw("export") { fail p.error("modules are not supported yet") }
     if p.is_kw("with") { fail p.error("'with' statements are not supported") }
     // Labeled statement.
@@ -1471,6 +1526,14 @@ priv fn Parser.has_cover(p: Parser, id: u32) -> bool {
         },
         .Binary { left, right, .. } | .Assign { target: left, value: right, .. } | .Member { object: left, property: right, .. } => p.has_cover(left) || p.has_cover(right),
         .Cond { cond, cons, alt } => p.has_cover(cond) || p.has_cover(cons) || p.has_cover(alt),
+        .ClassDecl(c) | .ClassExpr(c) => {
+            if c.super_class is .Some(sc) { if p.has_cover(sc) { return true } }
+            for el in c.body {
+                if el.computed && p.has_cover(el.key_expr) { return true }
+                if p.has_cover(el.value) { return true }
+            }
+            false
+        },
         .Call { callee, args } | .New { callee, args } => {
             if p.has_cover(callee) { return true }
             for a in args { if p.has_cover(a) { return true } }
@@ -1549,4 +1612,81 @@ priv fn Parser.check_accessor_params(p: Parser, kind: PropKind, f: u32) -> () fa
         if params.len() != 1 { fail p.error("setter must have exactly one parameter") }
         if params[0].rest { fail p.error("setter parameter cannot be a rest parameter") }
     }
+}
+
+// ---------------------------------------------------------------- classes
+
+/// Parses a class declaration or expression. The 'class' keyword is consumed.
+priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxError } {
+    let name = ""
+    if p.at_binding_name() && !p.is_kw("extends") {
+        if p.in_class > 0 && p.text() == "let" { fail p.error("unexpected 'let' in strict mode") }
+        name = p.next().text
+    } else if !is_expr {
+        fail p.error_here("a class name")
+    }
+    let super_class: Option<u32> = .None
+    if p.is_kw("extends") {
+        let _ = p.next()
+        super_class = .Some(p.lhs()?)
+    }
+    let derived = super_class is .Some(_)
+    p.expect_punct("{")?
+    p.in_class = p.in_class + 1
+    let body: Vec<ClassElem> = []
+    let has_ctor = false
+    while !p.is_punct("}") {
+        if p.is_eof() {
+            p.in_class = p.in_class - 1
+            fail p.error_here("'}'")
+        }
+        if p.eat_punct(";") { continue }
+        let is_static = false
+        if p.is_ident_named("static") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.is_punct_at(1, "=") {
+            let _ = p.next()
+            is_static = true
+        }
+        if p.is_punct("*") {
+            p.in_class = p.in_class - 1
+            fail p.error("generator methods are not supported yet")
+        }
+        if p.is_ident_named("async") && !p.is_punct_at(1, "(") && !p.is_punct_at(1, ";") && !p.is_punct_at(1, "}") && !p.toks[p.pos + 1].newline_before {
+            p.in_class = p.in_class - 1
+            fail p.error("async methods are not supported yet")
+        }
+        let kind = PropKind.Method
+        if p.accessor_kind() is .Some(ak) {
+            let _ = p.next()
+            kind = ak
+        }
+        let (key, computed, key_expr) = p.property_key()?
+        if !p.is_punct("(") {
+            p.in_class = p.in_class - 1
+            fail p.error("class fields are not supported yet")
+        }
+        let is_ctor = !is_static && !computed && key == "constructor"
+        if is_ctor {
+            if kind != .Method {
+                p.in_class = p.in_class - 1
+                fail p.error("class constructor may not be an accessor")
+            }
+            if has_ctor {
+                p.in_class = p.in_class - 1
+                fail p.error("a class may only have one constructor")
+            }
+            has_ctor = true
+        }
+        if is_static && !computed && key == "prototype" {
+            p.in_class = p.in_class - 1
+            fail p.error("classes may not have a static property named 'prototype'")
+        }
+        let fn_node = p.method_function_with(true, is_ctor && derived)?
+        if kind == .Get || kind == .Set { p.check_accessor_params(kind, fn_node)? }
+        body.push(ClassElem { key, key_expr, computed, is_static, kind, value: fn_node })
+    }
+    p.in_class = p.in_class - 1
+    p.expect_punct("}")?
+    let def = ClassDef { name, super_class: move super_class, body: move body }
+    if is_expr { return p.add(.ClassExpr(def)) }
+    p.add(.ClassDecl(def))
 }

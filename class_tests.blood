@@ -1,0 +1,86 @@
+namespace sangre_js
+
+test "classes basics and descriptors" {
+    let src = "class Point { constructor(x, y) { this.x = x; this.y = y; } sum() { return this.x + this.y; } static origin() { return new Point(0, 0); } get mag2() { return this.x * this.x + this.y * this.y; } set scale(k) { this.x *= k; this.y *= k; } }
+"
+    src.push("const p = new Point(3, 4); p.scale = 2;
+")
+    src.push("console.log(p.sum(), p.mag2, Point.origin().sum(), p instanceof Point, Point.name, Point.length)
+")
+    src.push("console.log(Object.keys(Point.prototype).length, Object.keys(Point).length)
+")
+    src.push("try { Point(1, 2); } catch (e) { console.log(e.name); }
+")
+    src.push("const d = Object.getOwnPropertyDescriptor(Point, 'prototype'); console.log(d.writable, d.enumerable, d.configurable)
+")
+    assert run_out(src) == "14 100 0 true Point 2
+0 0
+TypeError
+false false false
+"
+}
+
+test "classes inheritance super and new.target" {
+    let src = "class Base { constructor(v) { this.v = v; this.nt = new.target.name; } greet() { return 'B:' + this.v; } static kind() { return 'base'; } }
+"
+    src.push("class Sub extends Base { constructor(v) { super(v * 2); this.s = true; } greet() { return super.greet() + '/S'; } static kind() { return super.kind() + '+sub'; } }
+")
+    src.push("const s = new Sub(5); console.log(s.v, s.nt, s.greet(), Sub.kind(), s instanceof Sub, s instanceof Base)
+")
+    src.push("class AutoSub extends Base {}
+")
+    src.push("const a = new AutoSub(7); console.log(a.v, a.nt, a instanceof AutoSub)
+")
+    src.push("class NullSub extends null { constructor() { return Object.create(new.target.prototype); } }
+")
+    src.push("const n = new NullSub(); console.log(Object.getPrototypeOf(NullSub.prototype), n instanceof NullSub)
+")
+    assert run_out(src) == "10 Sub B:10/S base+sub true true
+7 AutoSub true
+null true
+"
+}
+
+test "classes derived this tdz strict and inner scope" {
+    let src = "class A {}
+"
+    src.push("class B extends A { constructor() { try { this.x = 1; } catch (e) { console.log(e.name); } super(); this.x = 2; } }
+")
+    src.push("console.log(new B().x)
+")
+    src.push("class C extends A { constructor() { super(); return 42; } }
+")
+    src.push("try { new C(); } catch (e) { console.log(e.name); }
+")
+    src.push("class D { m() { undeclaredStrictVar = 1; } }
+")
+    src.push("try { new D().m(); } catch (e) { console.log(e.name); }
+")
+    src.push("const K = class Inner { static me() { return Inner === K; } static bad() { Inner = 1; } };
+")
+    src.push("console.log(K.name, K.me()); try { K.bad(); } catch (e) { console.log(e.name); }
+")
+    src.push("const Anon = class {}; console.log(Anon.name)
+")
+    assert run_out(src) == "ReferenceError
+2
+TypeError
+ReferenceError
+Inner true
+TypeError
+Anon
+"
+}
+
+test "classes computed keys and super arrow" {
+    let src = "const k = 'dyn';
+"
+    src.push("class Base { constructor(x) { this.x = x; } [k]() { return this.x; } }
+")
+    src.push("class Sub extends Base { constructor(x) { const f = () => this.x; super(x + 1); this.fromArrow = f(); } [k]() { return super[k]() * 10; } }
+")
+    src.push("const s = new Sub(4); console.log(s.fromArrow, s.dyn(), Sub.prototype[k].name)
+")
+    assert run_out(src) == "5 50 dyn
+"
+}

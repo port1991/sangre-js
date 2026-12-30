@@ -46,6 +46,11 @@ pub struct UserFn {
     pub name: str = "",
     /// Program (source) this function belongs to; functions keep their AST.
     pub source: u32 = 0,
+    pub is_class_ctor: bool = false,
+    pub derived: bool = false,
+    pub implicit_ctor: bool = false,
+    pub home_obj: Option<u32> = .None,
+    pub strict: bool = false,
 }
 
 pub struct Obj {
@@ -110,6 +115,16 @@ pub struct Env {
     pub var_scope: bool = false,
     /// `this` binding for function environments.
     pub this_val: Option<Value> = .None,
+    /// False in a derived class constructor until `super()` returns.
+    pub this_initialized: bool = true,
+    /// `new.target` value for function environments.
+    pub new_target: Value = .Undefined,
+    /// `[[HomeObject]]` for `super.x` property access.
+    pub home_obj: Option<u32> = .None,
+    /// Active function object, for `super()` prototype lookup.
+    pub active_fn: Option<u32> = .None,
+    /// True inside strict code (e.g. class bodies).
+    pub strict: bool = false,
 }
 
 /// A JavaScript exception: any thrown value.
