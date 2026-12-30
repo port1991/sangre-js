@@ -1,0 +1,55 @@
+namespace sangre_js
+
+/// Runs every corpus/parse/*.js file.
+///
+/// Each file starts with a header line: "# ok <expected S-expression>" or
+/// "# error <substring of the expected error>". The rest is JavaScript source.
+/// Prints one line per case and a summary, and fails if any case fails.
+test "corpus parse" {
+    provide { std.sys.Host } {
+        let names = std.sys.Fs.list("corpus/parse")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let report = ""
+        for f in files {
+            let path = "corpus/parse/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let nl = text.find("\n") ?? text.len()
+            let header = text[0..nl].clone()
+            let src = if nl < text.len() { text[nl + 1..text.len()].clone() } else { "" }
+            let got = try { parse_to_sexpr(src)? } catch { e => e.format() }
+            let ok = false
+            if header.starts_with("# ok ") {
+                ok = got == header[5..header.len()]
+            } else if header.starts_with("# error ") {
+                ok = got.starts_with("SyntaxError") && got.contains(header[8..header.len()])
+            }
+            if ok { passed = passed + 1 } else { failed = failed + 1 }
+            report.push(if ok { "PASS " } else { "FAIL " })
+            report.push(f)
+            if !ok {
+                report.push("\n  expected: ")
+                report.push(header)
+                report.push("\n  got:      ")
+                report.push(got)
+            }
+            report.push("\n")
+        }
+        report.push("corpus/parse: ")
+        std.text.push_u64(mut report, passed)
+        report.push(" passed, ")
+        std.text.push_u64(mut report, failed)
+        report.push(" failed, ")
+        std.text.push_u64(mut report, passed + failed)
+        report.push(" total\n")
+        dbg(report)
+        assert files.len() > 0
+        assert failed == 0
+    }
+}
