@@ -86,3 +86,20 @@ test "each entry starts with a fresh step budget" {
         assert d.errors.len() == 0
     }
 }
+
+test "wrapper_nodes lists wrapped nodes once each" {
+    let (r, h) = limited(100000)
+    let before = r.wrapper_nodes()
+    let b = h.body_index()
+    let e = h.add_element(b, "div", "w", "")
+    let c = r.eval(mut h, "let a = document.getElementById('w'); let b = document.getElementById('w'); a === b", "t")
+    assert c is .Value(_)
+    let after = r.wrapper_nodes()
+    assert after.len() == before.len() + 1
+    let id = h.id_of(e)
+    let found: u64 = 0
+    for n in after { if n.index == id.index && n.generation == id.generation { found += 1 } }
+    assert found == 1
+    r.nodes_destroyed([id])
+    assert r.wrapper_nodes().len() == before.len()
+}

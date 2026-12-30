@@ -253,3 +253,11 @@ priv fn Realm.begin(mut r: Realm) {
 /// Whether the last engine entry (eval, run_task, dispatch_event or
 /// run_microtasks) was stopped by the step limit.
 pub fn Realm.aborted(r: Realm) -> bool { r.it.rt.aborted }
+
+/// The nodes the realm holds wrappers for, one entry per node, in creation
+/// order. Sangre uses this to decide which detached nodes it may destroy.
+pub fn Realm.wrapper_nodes(r: Realm) -> Vec<sangre_js.binding.NodeId> {
+    let out: Vec<sangre_js.binding.NodeId> = []
+    for (id, _) in r.it.rt.dom.wrappers { out.push(id) }
+    out
+}
