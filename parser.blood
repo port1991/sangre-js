@@ -594,23 +594,28 @@ priv fn Parser.array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
     node
 }
 
-priv fn Parser.property_key(mut p: Parser) -> (str, bool) fails { SyntaxError } {
+priv fn Parser.property_key(mut p: Parser) -> (str, bool, u32) fails { SyntaxError } {
     if p.eat_punct("[") {
-        fail p.error("computed property names are not supported yet")
+        let saved = p.no_in
+        p.no_in = false
+        let expr = p.assignment()?
+        p.no_in = saved
+        p.expect_punct("]")?
+        return ("", true, expr)
     }
     let t = p.cur()
     match t.kind {
         .Ident | .Keyword => {
             let _ = p.next()
-            (t.text, false)
+            (t.text, false, 0)
         },
         .Str => {
             let _ = p.next()
-            (t.value, false)
+            (t.value, false, 0)
         },
         .Number => {
             let _ = p.next()
-            (t.text, false)
+            (t.text, false, 0)
         },
         _ => {
             fail p.error_here("a property name")
@@ -634,23 +639,24 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
             let accessor = p.accessor_kind()
             if accessor is .Some(ak) {
                 let _ = p.next()
-                let (gkey, gcomputed) = p.property_key()?
+                let (gkey, gcomputed, gkey_expr) = p.property_key()?
                 let gf = p.method_function()?
                 p.check_accessor_params(ak, gf)?
-                props.push(Prop { key: gkey, value: gf, computed: gcomputed, kind: ak })
+                props.push(Prop { key: gkey, key_expr: gkey_expr, value: gf, computed: gcomputed, kind: ak })
                 if p.is_punct("}") { break }
                 p.expect_punct(",")?
                 continue
             }
-            let (key, computed) = p.property_key()?
+            let (key, computed, key_expr) = p.property_key()?
             if p.eat_punct(":") {
                 let value = p.assignment()?
-                props.push(Prop { key, value, computed })
+                props.push(Prop { key, key_expr, value, computed })
             } else if p.is_punct("(") {
                 let f = p.method_function()?
-                props.push(Prop { key, value: f, computed, kind: .Method })
+                props.push(Prop { key, key_expr, value: f, computed, kind: .Method })
             } else {
                 // Shorthand, possibly with a default (cover grammar for patterns).
+                if computed { fail p.error_here("':' after computed property name") }
                 let t = p.toks[p.pos - 1]
                 if t.kind != .Ident { fail p.error_here("':' after property name") }
                 // An escaped reserved word is an IdentifierName, not an identifier.
@@ -1238,16 +1244,19 @@ priv fn Parser.object_binding_pattern(mut p: Parser) -> u32 fails { SyntaxError 
             break
         }
         let key = ""
+        let key_expr: u32 = 0
+        let computed = false
         let shorthand = false
         let target: u32 = 0
-        if p.is_punct("[") { fail p.error("computed property names are not supported yet") }
         if p.at_binding_name() && (p.is_punct_at(1, ",") || p.is_punct_at(1, "}") || p.is_punct_at(1, "=")) {
             shorthand = true
             key = p.next().text
             target = p.add(.PatIdent(key.clone()))
         } else {
-            let (k, _) = p.property_key()?
+            let (k, comp, kexpr) = p.property_key()?
             key = k
+            computed = comp
+            key_expr = kexpr
             p.expect_punct(":")?
             target = p.binding_pattern()?
         }
@@ -1258,7 +1267,7 @@ priv fn Parser.object_binding_pattern(mut p: Parser) -> u32 fails { SyntaxError 
             default = .Some(p.assignment()?)
             p.no_in = saved
         }
-        elems.push(ObjElem { key, target, default: move default, shorthand })
+        elems.push(ObjElem { key, key_expr, computed, target, default: move default, shorthand })
         if p.is_punct("}") { break }
         p.expect_punct(",")?
     }
@@ -1384,7 +1393,7 @@ priv fn Parser.object_assign_pattern(mut p: Parser, props: Vec<Prop>) -> u32 fai
         }
         let (t, d) = p.split_default(pr.value)
         let target = p.to_assign_pattern(t)?
-        elems.push(ObjElem { key: pr.key.clone(), target, default: d, shorthand: pr.shorthand })
+        elems.push(ObjElem { key: pr.key.clone(), key_expr: pr.key_expr, computed: pr.computed, target, default: d, shorthand: pr.shorthand })
     }
     p.add(.PatObject(elems))
 }
@@ -1395,6 +1404,7 @@ priv fn Parser.has_cover(p: Parser, id: u32) -> bool {
         .Object(props) => {
             for pr in props {
                 if pr.cover { return true }
+                if pr.computed && p.has_cover(pr.key_expr) { return true }
                 if p.has_cover(pr.value) { return true }
             }
             false
@@ -1433,6 +1443,7 @@ priv fn Parser.has_cover(p: Parser, id: u32) -> bool {
         },
         .PatObject(elems) => {
             for e in elems {
+                if e.computed && p.has_cover(e.key_expr) { return true }
                 if e.default is .Some(d) { if p.has_cover(d) { return true } }
                 if p.has_cover(e.target) { return true }
             }

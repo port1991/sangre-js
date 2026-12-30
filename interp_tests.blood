@@ -61,3 +61,15 @@ test "function name inference" {
     assert run_out("const o = { m() {}, f: function() {}, a: () => {}, get g() {}, set g(v) {} }; const d = Object.getOwnPropertyDescriptor(o, 'g'); console.log(o.m.name, o.f.name, o.a.name, d.get.name, d.set.name)") == "m f a get g set g
 "
 }
+
+test "computed property names" {
+    assert run_out("const k = 'foo'; const o = { [k]: 1, [k + '2']() { return 2 }, get ['g' + 1]() { return 3 }, set ['g' + 1](v) { this.x = v } }; o.g1 = 9; console.log(o.foo, o.foo2(), o.foo2.name, o.g1, o.x)") == "1 2 foo2 3 9
+"
+    assert run_out("const p = { ['__proto__']: { a: 1 } }; console.log(Object.getPrototypeOf(p) === Object.prototype, p['__proto__'].a)") == "true 1
+"
+    assert run_out("const key = 'b'; const { [key]: v, ...r } = { a: 1, b: 2 }; console.log(v, JSON.stringify(r))") == "2 {\"a\":1}\n"
+    assert run_out("let x; ({ ['k']: x } = { k: 7 }); console.log(x)") == "7
+"
+    assert run_out("const o = { ['fn']: () => {} }; console.log(o.fn.name)") == "fn
+"
+}

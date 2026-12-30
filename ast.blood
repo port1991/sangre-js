@@ -17,6 +17,8 @@ pub enum PropKind { Init, Method, Get, Set }
 pub struct Prop {
     /// Key text: identifier name, decoded string, or number source text.
     pub key: str,
+    /// Expression node for a computed key; 0 when not computed.
+    pub key_expr: u32 = 0,
     pub value: u32,
     pub computed: bool = false,
     pub shorthand: bool = false,
@@ -56,6 +58,9 @@ pub struct ArrayElem {
 /// One property of an object pattern.
 pub struct ObjElem {
     pub key: str,
+    /// Expression node for a computed key; 0 when not computed.
+    pub key_expr: u32 = 0,
+    pub computed: bool = false,
     /// Target node: a pattern, or for assignment patterns an identifier or member.
     pub target: u32,
     pub default: Option<u32> = .None,

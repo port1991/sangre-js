@@ -121,7 +121,12 @@ pub fn Interp.eval_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
                 continue
             }
         }
-        let key = p.key.clone()
+        let key = if p.computed {
+            let kv = it.eval_expr(mut host, p.key_expr, env)?
+            it.to_key(mut host, kv)?
+        } else {
+            p.key.clone()
+        }
         if p.kind == .Get || p.kind == .Set {
             let fname = if p.kind == .Get { "get " } else { "set " }
             fname.push(key)

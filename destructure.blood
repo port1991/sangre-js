@@ -140,8 +140,14 @@ priv fn Interp.bind_object_pattern<H: sangre_js.binding.Host>(mut it: Interp, mu
             it.bind_pattern(mut host, e.target, .Obj(obj), env, kind)?
             continue
         }
-        used.push(e.key.clone())
-        let v = it.get_property(mut host, value, e.key)?
+        let key = if e.computed {
+            let kv = it.eval_expr(mut host, e.key_expr, env)?
+            it.to_key(mut host, kv)?
+        } else {
+            e.key.clone()
+        }
+        used.push(key.clone())
+        let v = it.get_property(mut host, value, key)?
         if e.default is .Some(d) && v is .Undefined && it.node(mut host, e.target) is .Member { .. } {
             let rf = it.eval_ref(mut host, e.target, env)?
             let dv = it.eval_expr(mut host, d, env)?

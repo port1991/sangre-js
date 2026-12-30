@@ -144,7 +144,11 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
                     .Get => out.push("get "),
                     .Set => out.push("set "),
                 }
-                if pr.key == "..." && !pr.shorthand {
+                if pr.computed {
+                    out.push("(computed")
+                    p.kid(mut out, pr.key_expr)
+                    out.push(")")
+                } else if pr.key == "..." && !pr.shorthand {
                     out.push("spread")
                 } else {
                     out.push(quote(pr.key))
@@ -199,7 +203,13 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
                     p.write_pattern(mut out, e.target)
                 } else {
                     out.push(if e.shorthand { "shorthand " } else { "prop " })
-                    out.push(quote(e.key))
+                    if e.computed {
+                        out.push("(computed")
+                        p.kid(mut out, e.key_expr)
+                        out.push(")")
+                    } else {
+                        out.push(quote(e.key))
+                    }
                     out.push(" ")
                     p.write_pattern(mut out, e.target)
                     if e.default is .Some(d) { out.push(" ="); p.kid(mut out, d) }
