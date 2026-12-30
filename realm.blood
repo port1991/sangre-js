@@ -10,6 +10,7 @@ pub fn Realm.create_realm<H: sangre_js.binding.Host>(mut host: H, cfg: sangre_js
     it.rt.dom.limits = cfg.limits
     it.rt.dom.url = cfg.url.clone()
     it.rt.step_limit = cfg.limits.steps_per_task
+    it.rt.heap_limit_bytes = cfg.limits.heap_bytes
     it.rt.max_depth = cfg.limits.max_call_depth
     it.install_dom(mut host)
     Realm { it }
@@ -217,12 +218,13 @@ pub fn Realm.release_callback(mut r: Realm, cb: sangre_js.binding.CallbackId) {
 pub fn Realm.set_limits(mut r: Realm, limits: sangre_js.binding.Limits) {
     r.it.rt.dom.limits = limits
     r.it.rt.step_limit = limits.steps_per_task
+    r.it.rt.heap_limit_bytes = limits.heap_bytes
     r.it.rt.max_depth = limits.max_call_depth
 }
 
 pub fn Realm.heap_stats(r: Realm) -> sangre_js.binding.HeapStats {
     sangre_js.binding.HeapStats {
-        used_bytes: 0,
+        used_bytes: r.it.rt.heap_bytes,
         limit_bytes: r.it.rt.dom.limits.heap_bytes,
         objects: r.it.rt.objects.len(),
         wrappers: r.it.rt.dom.wrappers.len(),
@@ -243,13 +245,15 @@ pub fn Realm.output(r: Realm) -> Vec<str> { r.it.rt.output.clone() }
 /// The error a step-limit stop raises. While the stop is in effect, every step
 /// raises it again, so a JS catch block cannot resume the script.
 pub fn Interp.stop_error<H: sangre_js.binding.Host>(mut it: Interp, mut host: H) -> Thrown {
-    it.throw_error(mut host, 2, "script exceeded the step limit")
+    let msg = if it.rt.abort_reason.is_empty() { "script exceeded the step limit" } else { it.rt.abort_reason.clone() }
+    it.throw_error(mut host, 2, msg)
 }
 
 /// Starts an engine entry: fresh step budget, no pending stop.
 priv fn Realm.begin(mut r: Realm) {
     r.it.rt.steps = 0
     r.it.rt.aborted = false
+    r.it.rt.abort_reason = ""
 }
 
 /// Steps consumed by the most recent engine entry (eval, run_task,

@@ -15,8 +15,14 @@ pub struct Rt {
     pub output: Vec<str> = [],
     pub steps: u64 = 0,
     pub step_limit: u64 = 200000000,
-    /// Set when the step limit stopped the current entry; cleared when the next one starts.
+    /// Set when the step or memory limit stopped the current entry; cleared when the next one starts.
     pub aborted: bool = false,
+    pub abort_reason: str = "",
+    /// Estimated heap bytes allocated in this runtime.
+    pub heap_bytes: u64 = 0,
+    /// Soft memory limit in bytes (0 = unlimited). Default 256 MiB for standalone runs;
+    /// Realm overrides this from Limits.heap_bytes.
+    pub heap_limit_bytes: u64 = 268435456,
     pub depth: u64 = 0,
     pub max_depth: u64 = 400,
     // well-known prototypes and constructors
@@ -90,7 +96,20 @@ pub struct Rt {
 
 // ------------------------------------------------------------ strings
 
+pub fn Rt.account_alloc(mut rt: Rt, bytes: u64) {
+    rt.heap_bytes = rt.heap_bytes + bytes
+    if rt.heap_limit_bytes > 0 && rt.heap_bytes > rt.heap_limit_bytes && !rt.aborted {
+        rt.aborted = true
+        rt.abort_reason = "script exceeded the memory limit"
+    }
+}
+
+pub fn Rt.set_heap_limit(mut rt: Rt, bytes: u64) {
+    rt.heap_limit_bytes = bytes
+}
+
 pub fn Rt.intern(mut rt: Rt, s: str) -> Value {
+    rt.account_alloc(32 + s.len())
     rt.strings.push(s.clone())
     .Str((rt.strings.len() - 1).to_u32())
 }
@@ -140,6 +159,7 @@ pub fn utf16_to_string(units: Vec<u32>) -> str {
 // ------------------------------------------------------------ objects
 
 pub fn Rt.new_object(mut rt: Rt, proto: Option<u32>) -> u32 {
+    rt.account_alloc(512)
     rt.objects.push(Obj { proto })
     (rt.objects.len() - 1).to_u32()
 }
@@ -170,6 +190,7 @@ pub fn Rt.put_own(mut rt: Rt, id: u32, key: str, value: Value) {
         return
     }
     if !rt.objects[o].extensible { return }
+    rt.account_alloc(64 + key.len())
     rt.objects[o].props.push((key.clone(), Property { value }))
     rt.objects[o].index.insert(key.clone(), rt.objects[o].props.len() - 1)
 }
@@ -181,6 +202,7 @@ pub fn Rt.define(mut rt: Rt, id: u32, key: str, move p: Property) {
         rt.objects[o].props[idx].1 = p
         return
     }
+    rt.account_alloc(64 + key.len())
     rt.objects[o].props.push((key.clone(), p))
     rt.objects[o].index.insert(key.clone(), rt.objects[o].props.len() - 1)
 }
@@ -245,6 +267,7 @@ pub fn Rt.enumerable_keys(rt: Rt, id: u32) -> Vec<str> {
 // ------------------------------------------------------------ environments
 
 pub fn Rt.new_env(mut rt: Rt, parent: Option<u32>, var_scope: bool) -> u32 {
+    rt.account_alloc(256)
     rt.envs.push(Env { parent, var_scope })
     (rt.envs.len() - 1).to_u32()
 }

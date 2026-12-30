@@ -479,9 +479,15 @@ pub fn Interp.node<H: sangre_js.binding.Host>(it: Interp, mut host: H, id: u32) 
 
 pub fn Interp.tick<H: sangre_js.binding.Host>(mut it: Interp, mut host: H) -> () fails { Thrown } {
     if it.rt.aborted { fail it.stop_error(mut host) }
+    if it.rt.heap_limit_bytes > 0 && it.rt.heap_bytes > it.rt.heap_limit_bytes {
+        it.rt.aborted = true
+        it.rt.abort_reason = "script exceeded the memory limit"
+        fail it.stop_error(mut host)
+    }
     it.rt.steps = it.rt.steps + 1
     if it.rt.steps > it.rt.step_limit {
         it.rt.aborted = true
+        it.rt.abort_reason = "script exceeded the step limit"
         fail it.stop_error(mut host)
     }
 }

@@ -137,6 +137,8 @@ pub fn Interp.array_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         let start = rel_index(it.to_integer(mut host, a0)?, len)
         let a1 = Interp.arg(args, 1)
         let end = if a1 is .Undefined { len } else { rel_index(it.to_integer(mut host, a1)?, len) }
+        let count = if end > start { end - start } else { 0 }
+        if count > 4294967295 { fail it.throw_error(mut host, 2, "Invalid array length") }
         let arr = it.new_array(mut host)
         let n: u64 = 0
         let i = start

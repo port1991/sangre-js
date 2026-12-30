@@ -103,3 +103,26 @@ test "wrapper_nodes lists wrapped nodes once each" {
     r.nodes_destroyed([id])
     assert r.wrapper_nodes().len() == before.len()
 }
+
+test "runaway object allocation hits heap limit cleanly" {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig {
+        url: "t",
+        limits: sangre_js.binding.Limits { steps_per_task: 10000000, heap_bytes: 512 * 1024 },
+    })
+    let c = r.eval(mut h, "let a = []; try { while (true) { a.push({ x: 1, y: 2 }); } } catch (e) { console.log('caught') }", "t")
+    assert c is .Aborted(_)
+    assert r.aborted()
+    assert r.heap_stats().used_bytes > 512 * 1024
+}
+
+test "runaway string growth hits heap limit cleanly" {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig {
+        url: "t",
+        limits: sangre_js.binding.Limits { steps_per_task: 10000000, heap_bytes: 512 * 1024 },
+    })
+    let c = r.eval(mut h, "let s = 'abcdefgh'; while (true) { s = s + s; }", "t")
+    assert c is .Aborted(_)
+    assert r.aborted()
+}
