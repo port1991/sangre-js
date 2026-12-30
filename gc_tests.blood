@@ -126,3 +126,167 @@ test "gc stress mode passes post-sweep integrity checks across eval, microtasks,
     assert r.output() == ["5 5"]
     assert r.heap_stats().collections >= 10
 }
+
+test "gc default is auto mode and collects only when the heap passes the threshold" {
+    let (r, h) = gc_realm()
+    assert r.it.rt.gc_enabled
+    assert !r.it.rt.gc_stress
+    // Small script: below the 4 MiB threshold, no collection at the eval exit.
+    let _ = r.eval(mut h, "(function() { for (let i = 0; i < 100; i++) { let o = { i: i }; } })();", "t")
+    assert r.heap_stats().collections == 0
+    // Allocation-heavy script: passes the threshold, so the quiescent exit collects.
+    let _ = r.eval(mut h, "(function() { for (let i = 0; i < 20000; i++) { let o = { i: i, s: 'x' + i }; } })(); globalThis.keep = [1, 2, 3];", "t")
+    assert r.heap_stats().collections >= 1
+    assert r.it.rt.gc_threshold >= 4194304
+    let c = r.eval(mut h, "console.log(globalThis.keep.length);", "t")
+    assert c is .Value(_)
+    assert r.output() == ["3"]
+    // Mode 0 turns automatic collection off.
+    r.set_gc_mode(0)
+    let n = r.heap_stats().collections
+    let _ = r.eval(mut h, "(function() { for (let i = 0; i < 20000; i++) { let o = { i: i }; } })();", "t")
+    assert r.heap_stats().collections == n
+}
+
+test "gc released detached wrapper: NodeId in Collected.released, later nodes_destroyed is a no-op" {
+    let (r, h) = gc_realm()
+    let _ = r.eval(mut h, "
+        (function() { let d = document.createElement('section'); d.expando = 1; let child = document.createElement('b'); d.appendChild(child); })();
+    ", "t")
+    let before = r.wrapper_nodes()
+    let col = r.collect(h)
+    assert col.released.len() == 2
+    let nid = col.released[0]
+    // Per-node NodeId: the released node is no longer reported by wrapper_nodes.
+    let still = false
+    for w in r.wrapper_nodes() { if node_eq(w, nid) { still = true } }
+    assert !still
+    assert before.len() == r.wrapper_nodes().len() + 2
+    // Sangre later destroys the node and tells the realm: nothing left to drop, no crash.
+    h.destroy(nid.index)
+    r.nodes_destroyed([nid])
+    r.nodes_destroyed(col.released)
+    let col2 = r.collect(h)
+    assert col2.released.len() == 0
+    let c = r.eval(mut h, "console.log(document.body !== null, document.createElement('i').tagName);", "t")
+    assert c is .Value(_)
+    assert r.output() == ["true I"]
+}
+
+test "gc roots: DOM prototypes, document and window survive with globals deleted, under stress" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    let b = h.body_index()
+    let _ = h.add_element(b, "div", "conn", "")
+    let c0 = r.eval(mut h, "
+        globalThis.savedDoc = document;
+        globalThis.savedWin = window;
+        globalThis.savedObject = Object;
+        globalThis.savedEvent = Event;
+        globalThis.savedPromise = Promise;
+        delete globalThis.Object; delete globalThis.Array; delete globalThis.Promise;
+        delete globalThis.EventTarget; delete globalThis.Node; delete globalThis.Element;
+        delete globalThis.Document; delete globalThis.HTMLElement; delete globalThis.Event;
+        delete globalThis.document; delete globalThis.window;
+    ", "t")
+    assert c0 is .Value(_)
+    let _ = r.run_microtasks(mut h)
+    let _ = r.collect(h)
+    let c = r.eval(mut h, "
+        let d = savedDoc.createElement('div');
+        d.classList.add('a');
+        d.style.color = 'red';
+        let kids = savedDoc.body.childNodes;
+        savedDoc.getElementById('conn').setAttribute('data-x', '1');
+        let ev = new savedEvent('x');
+        let pr = savedPromise.resolve(1);
+        let dp = savedObject.getPrototypeOf(savedDoc);
+        let wp = savedObject.getPrototypeOf(savedWin);
+        console.log(d.tagName, d.classList.contains('a'), d.style.color, kids.length >= 1, savedDoc.getElementById('conn').getAttribute('data-x'), ev.type, pr instanceof savedPromise, dp !== null, wp !== null, savedWin.document === undefined);
+    ", "t")
+    if c is .Thrown(e) { dbg("${e.name}: ${e.message}") }
+    assert c is .Value(_)
+    let d = r.dispatch_event(mut h, h.id_of(b), sangre_js.binding.Event { kind: "click" })
+    assert !d.aborted
+    assert r.output() == ["DIV true red true 1 x true true true true"]
+}
+
+test "gc roots: queued tasks (timer, frame, fetch, event) keep their callbacks and promises alive under stress" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    h.canned.push(("/q.json", 200, "{\"v\": 7}"))
+    let b = h.body_index()
+    let btn = h.add_element(b, "button", "qb", "")
+    let _ = r.eval(mut h, "
+        globalThis.log = [];
+        setTimeout(function () { log.push('timer'); }, 1);
+        fetch('/q.json').then(function (r) { return r.json() }).then(function (j) { log.push('fetch' + j.v) });
+        document.getElementById('qb').addEventListener('click', function (e) { log.push('click:' + e.type) });
+    ", "t")
+    // Queue tasks without running them, then force collections while they sit in the queue.
+    let errs = drive(mut r, mut h, 0)
+    let _ = errs
+    for tm in h.timers {
+        if !tm.cleared {
+            r.queue_task(sangre_js.binding.Task.Timer { id: sangre_js.binding.TimerId { v: tm.id }, cb: tm.cb })?
+        }
+    }
+    for f in h.fetches {
+        r.queue_task(sangre_js.binding.Task.FetchDone { id: sangre_js.binding.RequestId { v: f.id }, result: sangre_js.binding.FetchResult.Done { response: sangre_js.binding.Response { url: f.url.clone(), status: f.status, body: utf8_bytes(f.body) } } })?
+    }
+    r.queue_task(sangre_js.binding.Task.Event { target: h.id_of(btn), event: sangre_js.binding.Event { kind: "click" } })?
+    let _ = r.collect(h)
+    let _ = r.collect(h)
+    let queued = r.it.rt.dom.tasks.len()
+    assert queued >= 3
+    for _ in 0..queued {
+        let run = r.run_task(mut h)
+        assert run.ran
+        assert !run.aborted
+        assert run.errors.len() == 0
+    }
+    let _ = r.eval(mut h, "console.log(log.join(','));", "t")
+    assert r.output() == ["timer,fetch7,click:click"]
+}
+
+test "gc roots: pending fetch promise settled later, and console output strings survive collections" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    h.canned.push(("/p.json", 200, "{\"v\": 3}"))
+    // The fetch promise is dropped by JS; only rt.dom.fetches keeps it (and its reactions) alive.
+    let _ = r.eval(mut h, "
+        console.log('out-' + 'line');
+        fetch('/p.json').then(function (r) { return r.json() }).then(function (j) { console.log('late' + j.v) });
+    ", "t")
+    let _ = r.collect(h)
+    let errs = drive(mut r, mut h, 20)
+    assert errs.len() == 0
+    let _ = r.collect(h)
+    assert r.output() == ["out-line", "late3"]
+}
+
+test "gc roots: inline on* attribute handlers run correctly under stress collections" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    let b = h.body_index()
+    let btn = h.add_element(b, "button", "ib", "")
+    h.nodes[btn.to_u64()].attrs.push(("onclick", "globalThis.n = (globalThis.n || 0) + 1;"))
+    let _ = r.eval(mut h, "globalThis.n = 0;", "t")
+    for _ in 0..3 {
+        let d = r.dispatch_event(mut h, h.id_of(btn), sangre_js.binding.Event { kind: "click" })
+        assert d.errors.len() == 0
+    }
+    let _ = r.eval(mut h, "console.log(globalThis.n);", "t")
+    assert r.output() == ["3"]
+}
+
+test "gc stress keeps async function and async generator state alive across await" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    let c = r.eval(mut h, "// Async generators, async generator methods, yield*, and for-await-of\nasync function* seq(n) {\n  for (let i = 1; i <= n; i++) {\n    yield await Promise.resolve(i * 10);\n  }\n  return \"end\";\n}\n\nclass Stream {\n  async *items() {\n    const r = yield* seq(3);\n    yield r;\n    yield* [Promise.resolve(\"x\"), \"y\"];\n  }\n}\n\n(async () => {\n  const out = [];\n  for await (const v of new Stream().items()) {\n    out.push(v);\n  }\n  console.log(\"stream:\", out.join(\",\"));\n\n  let closed = false;\n  const syncIter = {\n    n: 0,\n    [Symbol.iterator]() { return this; },\n    next() { return { value: Promise.resolve(++this.n), done: false }; },\n    return() { closed = true; return { value: undefined, done: true }; }\n  };\n  const got = [];\n  for await (const v of syncIter) {\n    got.push(v);\n    if (v === 2) break;\n  }\n  console.log(\"sync:\", got.join(\",\"), \"closed:\", closed);\n})();\n", "t")
+    assert c is .Value(_)
+    let errs = r.run_microtasks(mut h)
+    assert errs.len() == 0
+    assert r.output() == ["stream: 10,20,30,end,x,y", "sync: 1,2 closed: true"]
+    assert r.heap_stats().collections >= 2
+}

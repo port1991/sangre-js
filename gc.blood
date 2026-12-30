@@ -154,6 +154,14 @@ priv fn GcState.trace_obj(mut st: GcState, rt: Rt, id: u32) {
         st.mark_val(target)
         st.mark_val(this_v)
         for a in args { st.mark_val(a) }
+        // Async-function await reactions keep their generator state id as a Number
+        // in bound.0 (generator.blood, N_ASYNC_FULFILLED / N_ASYNC_REJECTED).
+        if o.callable is .Some(.Native { id: native_id, name }) {
+            let _ = name
+            if (native_id == N_ASYNC_FULFILLED || native_id == N_ASYNC_REJECTED) && target is .Num(n) {
+                if n >= 0.0 { st.mark_gen_state(rt, n.to_u32()) }
+            }
+        }
     }
     st.mark_val(o.presult)
     for r in o.reactions { st.mark_reaction(r) }
@@ -309,6 +317,7 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
     }
     for (nid, obj) in rt.dom.wrappers {
         if host.is_alive(nid) {
+            // An is_connected error (HostError.Stale) means the node is gone: treat it as disconnected.
             let conn = try { host.is_connected(nid)? }
             if conn is .Ok(true) { st.mark_o(obj) }
         }
@@ -436,6 +445,8 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
     if freed_bytes >= rt.heap_bytes { rt.heap_bytes = 0 } else { rt.heap_bytes = rt.heap_bytes - freed_bytes }
     rt.gc_collections = rt.gc_collections + 1
     let next_thresh = if rt.heap_bytes * 2 > 4194304 { rt.heap_bytes * 2 } else { 4194304 }
+    // Clamp to the heap limit so a heap that stays near the limit still collects at safepoints.
+    if rt.heap_limit_bytes > 0 && next_thresh > rt.heap_limit_bytes { next_thresh = rt.heap_limit_bytes }
     rt.gc_threshold = next_thresh
 
     // 10. In stress mode, verify no live object references a freed object/env/string/symbol.

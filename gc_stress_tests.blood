@@ -1,0 +1,270 @@
+namespace sangre_js
+
+// Stress-mode (GC at every quiescent safepoint + post-sweep integrity verifier)
+// reruns of the DOM corpus, the run corpus through a Realm, and the
+// click-counter acceptance page.
+
+priv fn stress_dom_matches(got: str, want: str) -> bool {
+    let g: Vec<str> = []
+    let gd: Vec<str> = []
+    for l in got.split("\n") {
+        if l.starts_with("dom: ") { gd.push(l.clone()) } else if l != "" { g.push(l.clone()) }
+    }
+    let w: Vec<str> = []
+    let wd: Vec<str> = []
+    for l in want.split("\n") {
+        if l.starts_with("dom: ") { wd.push(l.clone()) } else if l != "" { w.push(l.clone()) }
+    }
+    if g.len() != w.len() { return false }
+    for i in 0..g.len() { if g[i] != w[i] { return false } }
+    for d in wd {
+        if !gd.contains(d) { return false }
+    }
+    true
+}
+
+priv fn stress_between(s: str, open: str, close: str) -> str {
+    let a: u64 = 0
+    if open != "" {
+        if try { std.text.find(s, open)? } is .Ok(i) { a = i + open.len() } else { return "" }
+    }
+    let rest = s[a..s.len()].clone()
+    if try { std.text.find(rest, close)? } is .Ok(j) { return rest[0..j].clone() }
+    ""
+}
+
+priv fn stress_text_by_id(h: FakeHost, id: str) -> str {
+    if h.by_id(id) is .Some(n) { return h.text_of(n.index) }
+    "<missing>"
+}
+
+test "gc stress: corpus dom with collection at every safepoint" {
+    provide { std.sys.Host } {
+        let names = std.sys.Fs.list("corpus/dom")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let collections: u64 = 0
+        for f in files {
+            let path = "corpus/dom/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let epath = path[0..path.len() - 3].clone()
+            epath.push(".expected")
+            let etext = std.sys.Fs.read_text(epath)?
+            let h = FakeHost.new_page()
+            let body = h.body_index()
+            let _ = h.add_element(body, "button", "btn", "Count")
+            let _ = h.add_element(body, "p", "out", "")
+            let _ = h.add_element(body, "ul", "list", "")
+            let inp = h.add_element(body, "input", "name", "")
+            h.nodes[inp.to_u64()].attrs.push(("value", "Ada"))
+            let _ = h.add_element(body, "button", "add", "Add")
+            let _ = h.add_element(body, "button", "greet", "Greet")
+            h.canned.push(("/todos.json", 200, "[\"one\", \"two\"]"))
+            let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+            r.set_gc_mode(2)
+            let c = r.eval(mut h, text, f)
+            let got = ""
+            if c is .Thrown(e) {
+                got.push("throws: ")
+                got.push(e.name)
+                got.push(": ")
+                got.push(e.message)
+                got.push("\n")
+            }
+            let _ = r.run_microtasks(mut h)
+            for line in text.split("\n") {
+                let l = line.trim()
+                if l.starts_with("// click: ") {
+                    let id = l[10..l.len()].trim().clone()
+                    if h.by_id(id) is .Some(t) {
+                        let d = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+                        let _ = d
+                    }
+                    let _ = r.run_microtasks(mut h)
+                } else if l.starts_with("// input: ") {
+                    let spec = l[10..l.len()].trim().clone()
+                    let eq = 0
+                    for i in 0..spec.len() { if spec[i..i + 1] == "=" { eq = i; break } }
+                    let id = spec[0..eq].clone()
+                    let v = spec[eq + 1..spec.len()].clone()
+                    if h.by_id(id) is .Some(t) { h.nodes[t.index.to_u64()].value = .Some(v) }
+                } else if l == "// drive" {
+                    let _ = drive(mut r, mut h, 50)
+                }
+            }
+            let _ = r.run_microtasks(mut h)
+            for o in r.output() { got.push(o); got.push("\n") }
+            for child in h.nodes[body.to_u64()].children {
+                if h.nodes[child.to_u64()].kind is .Element {
+                    got.push("dom: ")
+                    got.push(h.serialize_node(child, true))
+                    got.push("\n")
+                }
+            }
+            collections = collections + r.heap_stats().collections
+            let ok = stress_dom_matches(got, etext) && r.heap_stats().collections > 0
+            if ok { passed = passed + 1 } else { failed = failed + 1; dbg("stress corpus/dom FAIL ${f}") }
+        }
+        dbg("stress corpus/dom: ${passed} passed, ${failed} failed, ${collections} collections")
+        assert files.len() > 0
+        assert failed == 0
+    }
+}
+
+test "gc stress: corpus run through a Realm with collection at every safepoint" {
+    provide { std.sys.Host } {
+        let names = std.sys.Fs.list("corpus/run")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let collections: u64 = 0
+        for f in files {
+            let path = "corpus/run/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let epath = path[0..path.len() - 3].clone()
+            epath.push(".expected")
+            let etext = std.sys.Fs.read_text(epath)?
+            let want_throw = etext.starts_with("throws:")
+            let throws = ""
+            if want_throw { throws = etext[7..etext.len()].trim().clone() }
+            let h = FakeHost.new_page()
+            let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+            r.set_gc_mode(2)
+            let c = r.eval(mut h, text, f)
+            let errs = r.run_microtasks(mut h)
+            let turns: u64 = 0
+            while turns < 50 && h.timers.len() > 0 {
+                let before_q = r.it.rt.dom.tasks.len()
+                let _ = drive(mut r, mut h, 1)
+                turns = turns + 1
+                if r.it.rt.dom.tasks.len() == before_q && turns > 2 { break }
+            }
+            for e2 in r.run_microtasks(mut h) { errs.push(e2.clone()) }
+            let got = ""
+            for l in r.output() { got.push(l); got.push("\n") }
+            let ok = false
+            if want_throw {
+                if c is .Thrown(e) { ok = e.message.contains(throws) || e.name.contains(throws) || throws.contains(e.message) }
+                if !ok && errs.len() > 0 { ok = errs[0].message.contains(throws) || errs[0].name.contains(throws) || throws.contains(errs[0].message) }
+            } else {
+                ok = c is .Value(_) && errs.len() == 0 && got == etext
+            }
+            collections = collections + r.heap_stats().collections
+            if ok && r.heap_stats().collections > 0 { passed = passed + 1 } else { failed = failed + 1; dbg("stress corpus/run FAIL ${f}") }
+        }
+        dbg("stress corpus/run: ${passed} passed, ${failed} failed, ${collections} collections")
+        assert files.len() > 0
+        assert failed == 0
+    }
+}
+
+test "gc stress: click counter acceptance page with collection at every safepoint" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("tests/pages/click-counter.html")?
+        let expected = std.sys.Fs.read_text("tests/pages/click-counter.expected.md")?
+        let body = stress_between(page, "<body>", "</body>")
+        let script = stress_between(body, "<script>", "</script>")
+        let markup = stress_between(body, "", "<script>")
+        let h = FakeHost.new_page()
+        let b = h.body_index()
+        for root in h.parse_fragment(markup) { h.attach(b, root) }
+        let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/click-counter.html" })
+        r.set_gc_mode(2)
+        let c = r.eval(mut h, script, "click-counter.html")
+        assert c is .Value(_)
+        let micro = r.run_microtasks(mut h)
+        assert micro.len() == 0
+
+        let rows: Vec<(str, str, str)> = []
+        for line in expected.split("\n") {
+            let l = line.trim()
+            if !l.starts_with("|") { continue }
+            let cells: Vec<str> = []
+            for cell in l.split("|") { cells.push(cell.trim().replace("`", "")) }
+            if cells.len() < 6 { continue }
+            if cells[1] == "Step" || cells[1].starts_with("---") { continue }
+            rows.push((cells[3].clone(), cells[4].clone(), cells[5].clone()))
+        }
+        assert rows.len() == 9
+        assert stress_text_by_id(h, "count") == rows[0].0
+        assert stress_text_by_id(h, "total") == rows[0].1
+
+        let clicks = ["inc", "inc", "inc", "plus10", "inc", "inc", "reset", "inc"]
+        for step in 0..clicks.len() {
+            let target = h.by_id(clicks[step])
+            let assert .Some(t) = target
+            let d = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+            assert d.errors.len() == 0
+            let m = r.run_microtasks(mut h)
+            assert m.len() == 0
+            let row = rows[step + 1]
+            assert stress_text_by_id(h, "count") == row.0
+            assert stress_text_by_id(h, "total") == row.1
+            let prevented = if d.default_prevented { "true" } else { "false" }
+            assert prevented == row.2
+        }
+        assert stress_text_by_id(h, "count") == "1"
+        assert stress_text_by_id(h, "total") == "8"
+        assert r.output().len() == 0
+        dbg("stress click-counter: collections ${r.heap_stats().collections}")
+        assert r.heap_stats().collections >= 18
+    }
+}
+
+test "gc stress: DOM unit scenarios (events, inline handlers, timers, fetch, stale nodes)" {
+    let h = page_with_button()
+    h.canned.push(("/data.json", 200, "{\"name\":\"sangre\"}"))
+    let btn = h.by_id("btn")
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    r.set_gc_mode(2)
+    let c = r.eval(mut h, "
+        var count = 0;
+        var button = document.getElementById('btn');
+        button.addEventListener('click', function () { count++; document.getElementById('out').textContent = 'Count ' + count; });
+        document.getElementById('out').textContent = 'start';
+        setTimeout(function () { console.log('timer', count); }, 5);
+        fetch('/data.json').then(function (r) { return r.json() }).then(function (j) { console.log('fetch', j.name) });
+        (function () { var gone = document.createElement('div'); gone.x = 1; })();
+        console.log(document.getElementById('out').textContent);
+    ", "t")
+    assert c is .Value(_)
+    let _ = r.run_microtasks(mut h)
+    if btn is .Some(t) {
+        for _ in 0..3 {
+            let d = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+            assert d.errors.len() == 0
+            let _ = r.run_microtasks(mut h)
+        }
+    }
+    let errs = drive(mut r, mut h, 20)
+    assert errs.len() == 0
+    // The detached <div> was already collected (and released) at an earlier stress safepoint.
+    let wrappers_before = r.wrapper_nodes().len()
+    let col = r.collect(h)
+    assert col.released.len() == 0
+    assert r.wrapper_nodes().len() == wrappers_before
+    assert output_of(r) == "start\nfetch sangre\ntimer 3\n"
+    let n = h.by_id("out")
+    if n is .Some(id) { assert h.text_of(id.index) == "Count 3" }
+    // Stale node after host destruction still throws InvalidStateError under stress.
+    let _ = r.eval(mut h, "var b = document.getElementById('btn')", "t")
+    if btn is .Some(id) {
+        h.destroy(id.index)
+        r.nodes_destroyed([id])
+    }
+    let c2 = r.eval(mut h, "try { b.textContent } catch (e) { console.log('caught', e.name) }", "t")
+    assert c2 is .Value(_)
+    assert output_of(r) == "start\nfetch sangre\ntimer 3\ncaught InvalidStateError\n"
+    assert r.heap_stats().collections >= 8
+}

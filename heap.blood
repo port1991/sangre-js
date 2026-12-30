@@ -92,8 +92,9 @@ pub struct Rt {
     /// Per-class instance field/brand initializers (1-based index stored on constructor Obj).
     pub class_inits: Vec<ClassInitData> = [],
     pub dom: Dom = Dom {},
-    // GC prototype state (flag-gated; off by default until reviewed)
-    pub gc_enabled: bool = false,
+    // GC state: automatic collection is on by default and runs only at quiescent
+    // safepoints when heap_bytes >= gc_threshold (docs/gc.md section 7).
+    pub gc_enabled: bool = true,
     pub gc_stress: bool = false,
     pub gc_threshold: u64 = 4194304,
     pub gc_collections: u64 = 0,

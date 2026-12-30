@@ -1,6 +1,6 @@
 # Garbage Collector Design for `sangre-js`
 
-**Status:** Design + Prototype (branch `feat/gc`, pending review by JS Engine · Tek)
+**Status:** Design approved by JS Engine · Tek; implementation on branch `feat/gc`. Automatic collection is on by default and uses the §7 threshold heuristic.
 **Scope:** Precise tracing garbage collection over `Rt`'s index arenas, conforming to the DOM binding lifetime rules in `sangre/docs/dom-binding-interface.md`.
 
 ---
@@ -86,7 +86,7 @@ At a quiescent safepoint, the complete root set is:
 2. **Pending microtasks**:
    - Every `Job` in `rt.jobs`: `Job.Call { f, args }` and `Job.React { promise, reaction }`.
 3. **DOM binding roots** (strictly following `sangre/docs/dom-binding-interface.md`):
-   - **Connected wrappers**: For each `(node_id, obj_id)` in `rt.dom.wrappers`, query `host.is_alive(node_id)` and `host.is_connected(node_id)`. If connected, root `obj_id`.
+   - **Connected wrappers**: For each `(node_id, obj_id)` in `rt.dom.wrappers`, query `host.is_alive(node_id)` and `host.is_connected(node_id)`. If connected, root `obj_id`. If `host.is_connected` fails with `HostError.Stale` (the node was destroyed), the node is treated as disconnected, so the wrapper is not rooted by this rule.
    - **Listened-to wrappers & listener callbacks**: For each `l` in `rt.dom.listeners` with `!l.removed`:
      - Root `l.cb`.
      - Root the wrapper object for `l.node` (if present in `rt.dom.wrappers`).
@@ -94,10 +94,19 @@ At a quiescent safepoint, the complete root set is:
      - For each `slot` in `rt.dom.callbacks` with `slot.live`, root `slot.func`. (Sangre calls `Realm.release_callback(cb)` when a timer/frame is cancelled or completes; cleared/fired one-shot timers also clear `slot.live`.)
    - **Pending fetches**:
      - For each `f` in `rt.dom.fetches`, root `f.promise`.
+   - **Async-function await reactions**: the fulfilled/rejected callbacks of an `await` in an async function (`N_ASYNC_FULFILLED` / `N_ASYNC_REJECTED`) store the generator state id as a `Number` in `bound.0`. When such a callback is live, that `GenState` (its stack, environments and async promise) is marked. Without this, stress mode dropped async-function continuations (found by the stress rerun of `corpus/run`).
+4. **Audited roots that need no extra handling**:
+   - **`on*` attribute handlers**: not cached. `Interp.run_inline_handler` recompiles the attribute source on every dispatch and the compiled function is only a local while it runs, so there is no stored handler to root. The `Listener.inline` flag exists but no listener is ever stored with it set. Covered by a stress test that dispatches clicks on an `onclick` attribute.
+   - **Realm intrinsics outside globals**: every `u32` handle field of `Rt` and `Dom` was audited. All prototypes and constructors listed above are rooted explicitly, including `dom.promise_proto`, `event_target_proto`, `node_proto`, `element_proto`, `document_proto`, `text_proto`, `style_proto`, `class_list_proto`, `event_proto`, `response_proto` and `node_list_proto`. There are no per-event-type cached prototypes; every event object uses `dom.event_proto`. `document` and `window` have no separate handle: `window` is the global object and `document` is its wrapper, which is also rooted as a connected node. A stress test deletes the global bindings of the constructors, `document` and `window` and then uses saved references.
+   - **Realm task queue**: `dom.tasks` holds `Task` values made only of strings, ids and host data (`Script` source, `Timer`/`Frame` `CallbackId`, `FetchDone` `Response`, `Event` with string `data`). None of them holds a heap handle. Timer and frame callbacks live in `dom.callbacks` (rooted while `live`), and fetch promises live in `dom.fetches`. Covered by a stress test that queues timer, fetch and event tasks, collects twice, then runs them.
+   - **Pending fetches**: `FetchRec` stores only `id` and `promise`. Resolve/reject reactions are stored on the promise object itself (`reactions`), so rooting `f.promise` keeps them. Covered by a stress test where JS drops the fetch promise and it is settled later.
+   - **Console output**: `rt.output` stores plain `str` copies, not interned heap string ids, so it holds no heap handles.
+
 4. **Detached wrappers & `Collected.released`**:
    - A wrapper in `rt.dom.wrappers` whose node is NOT connected and has NO active listeners is **not** added to the root set.
    - If JS still references that wrapper (e.g. a variable, closure, array, or Map), normal tracing marks it alive and it stays in `rt.dom.wrappers`.
    - If it is unmarked after the mark + ephemeron phase, sweep removes `(node_id, obj_id)` from `rt.dom.wrappers` and appends `node_id` to `Collected.released`, then sweeps `obj_id` onto `free_objects`.
+   - `Collected.released` carries one `NodeId` per collected wrapper (per node, not per subtree). Sangre decides whether to destroy a subtree. A later `Realm.nodes_destroyed` for an already released node is a no-op, because the wrapper entry is already gone.
    - Note: `Realm.wrapper_nodes()` therefore immediately stops returning collected detached nodes, matching the host contract in `dom-binding-interface.md`.
 
 ---
@@ -145,11 +154,11 @@ Per ECMAScript, a `WeakMap` entry `(k -> v)` keeps `v` alive **if and only if** 
 ## 7. Trigger Heuristics & Debug Stress Mode
 
 - **Explicit collection**: `Realm.collect(host)` always runs a full collection immediately and returns `Collected { freed_bytes, released }`.
-- **Automatic collection** (when `rt.gc_enabled` is true): at each quiescent safepoint (after `Realm.run_microtasks`, `Realm.run_task`, `Realm.dispatch_event`, `Realm.eval`), if `rt.heap_bytes >= rt.gc_threshold`, run a collection and update:
+- **Automatic collection** (`rt.gc_enabled` is true by default; `Realm.set_gc_mode(0)` turns it off): at each quiescent safepoint (after `Realm.run_microtasks`, `Realm.run_task`, `Realm.dispatch_event`, `Realm.eval`), if `rt.heap_bytes >= rt.gc_threshold`, run a collection and update:
   ```
   rt.gc_threshold = max(4 * 1024 * 1024, rt.heap_bytes * 2)
   ```
-  (clamped to `rt.heap_limit_bytes` when non-zero).
+  (clamped to `rt.heap_limit_bytes` when non-zero). It does not collect at every exit; exits below the threshold do nothing.
 - **Debug stress mode** (`rt.gc_stress = true`):
   - Collects at **every** quiescent safepoint regardless of threshold.
   - Runs a post-sweep integrity verifier asserting that every live `Obj` and `Env` only references marked `Obj`/`Env`/`Str`/`Sym`/`Gen` slots (fails an assertion immediately if any root was missed).
@@ -169,8 +178,15 @@ Per ECMAScript, a `WeakMap` entry `(k -> v)` keeps `v` alive **if and only if** 
 3. **`gc.blood`** (new, owned by JS Runtime · Tek):
    - Entire mark-sweep, ephemeron loop, DOM wrapper rooting/release, free-list sweeping, and stress verifier.
 
-### Open Questions for JS Engine · Tek
-1. **Enabling automatic GC by default**: Should `gc_enabled` default to `true` in `Realm.create_realm` once reviewed, or stay opt-in until Sangre's `nodes_destroyed` loop is tested against `Collected.released`?
-2. **`Host.is_connected` errors**: If `host.is_connected(node)` returns `Err(HostError.DeadNode)` for a node Sangre already destroyed before calling `nodes_destroyed`, treating `Err` as disconnected (not rooted, reported in `Collected.released`) is safe — confirm that matches Sangre's expectation.
-3. **`dom.callbacks` lifetime for repeating vs one-shot timers**: Right now `Realm.run_task` runs one-shot timers without clearing `slot.live` until Sangre calls `Realm.release_callback(cb)`. Should `run_task` also clear `slot.live` for non-repeating timers/frames automatically, or rely solely on `release_callback`?
-4. **`HeapStats.objects` meaning**: With free lists, `rt.objects.len()` is arena high-water mark while `rt.objects.len() - rt.free_objects.len()` is live object count. Should `HeapStats.objects` report live objects (`len - free_len`)? (Prototype does `len - free_len`.)
+### Review Decisions (JS Engine · Tek approved the design)
+1. Automatic GC is on by default, driven only by the §7 threshold heuristic at quiescent safepoints.
+2. The host error variant is `HostError.Stale`. An `is_connected` error is treated as disconnected.
+3. `Collected.released` carries per-node `NodeId`s; Sangre decides subtree destruction.
+
+---
+
+## 9. Future Work
+
+- **Detached nodes with listeners**: a detached node that still has active listeners stays rooted even when JS can no longer reach its wrapper, because the listener keeps the wrapper (and its node) alive. Such a node is never collected. This is an accepted leak for now; a later cycle collector could treat listener-only reachability from detached nodes as weak when neither the node nor its listeners are reachable from JS.
+- Sweep `afsi`, `ag_cbs` and `regexp_iters` entries (currently marked but not freed), and reuse freed `gens` slots.
+- Mid-execution collection once the bytecode VM provides explicit safepoints (§4, option C).
