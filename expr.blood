@@ -164,35 +164,19 @@ pub fn Interp.eval_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     .Obj(o)
 }
 
-/// Values of an iterable or array-like, for spread and for-of.
+/// Values of an iterable via the iterator protocol (for spread).
 pub fn Interp.iterate<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> Vec<Value> fails { Thrown } {
+    let rec = it.get_iterator(mut host, v)?
     let out: Vec<Value> = []
-    if v is .Str(s) {
-        // iterate by code points
-        let text = it.rt.s(s)
-        let i: u64 = 0
-        while i < text.len() {
-            let d = std.text.decode_char(text, i)
-            out.push(it.rt.intern(text[i..i + d.len].clone()))
-            i = i + d.len
+    loop {
+        it.tick(mut host)?
+        if it.iterator_step(mut host, mut rec)? is .Some(x) {
+            out.push(x)
+        } else {
+            break
         }
-        return out
     }
-    if v is .Obj(o) {
-        let lenv = it.get_property(mut host, v, "length")?
-        let n = it.to_length(mut host, lenv)?
-        let _ = o
-        for i in 0..n {
-            let k = ""
-            std.text.push_u64(mut k, i)
-            out.push(it.get_property(mut host, v, k)?)
-        }
-        return out
-    }
-    let d = it.describe(mut host, v)
-    let msg = d
-    msg.push(" is not iterable")
-    fail it.type_error(mut host, msg)
+    out
 }
 
 pub fn Interp.to_length<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u64 fails { Thrown } {

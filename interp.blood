@@ -596,6 +596,7 @@ pub fn Interp.make_arguments<H: sangre_js.binding.Host>(mut it: Interp, mut host
         it.rt.put_own(o, k, args[i])
     }
     it.rt.define(o, "length", Property { value: .Num(args.len().to_f64()), enumerable: false })
+    it.rt.define_key(o, .Sym(it.rt.sym_iterator), Property { value: .Obj(it.rt.array_values_fn), writable: true, enumerable: false, configurable: true })
     .Obj(o)
 }
 

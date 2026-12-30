@@ -80,39 +80,54 @@ priv fn Interp.default_value<H: sangre_js.binding.Host>(mut it: Interp, mut host
 }
 
 priv fn Interp.bind_array_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, elems: Vec<Option<ArrayElem>>, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
-    let items = it.pattern_values(mut host, value)?
-    let i: u64 = 0
-    for e in elems {
-        if e is .Some(el) {
-            if el.rest {
-                let rest = it.new_array(mut host)
-                let n: u64 = 0
-                while i < items.len() {
-                    let k = ""
-                    std.text.push_u64(mut k, n)
-                    it.rt.put_own(rest, k, items[i])
-                    n = n + 1
-                    i = i + 1
+    let rec = it.get_iterator(mut host, value)?
+    let res = try {
+        for e in elems {
+            if e is .Some(el) {
+                if el.rest {
+                    // Evaluate member target before draining iterator per spec.
+                    let mref: Option<Ref> = if it.node(mut host, el.target) is .Member { .. } { .Some(it.eval_ref(mut host, el.target, env)?) } else { .None }
+                    let rest = it.new_array(mut host)
+                    let n: u64 = 0
+                    while !rec.done {
+                        it.tick(mut host)?
+                        if it.iterator_step(mut host, mut rec)? is .Some(x) {
+                            let k = ""
+                            std.text.push_u64(mut k, n)
+                            it.rt.put_own(rest, k, x)
+                            n = n + 1
+                        } else {
+                            break
+                        }
+                    }
+                    it.set_array_length(mut host, rest, n)
+                    if mref is .Some(rf) {
+                        it.put_ref(mut host, rf, .Obj(rest))?
+                    } else {
+                        it.bind_pattern(mut host, el.target, .Obj(rest), env, kind)?
+                    }
+                    continue
                 }
-                it.set_array_length(mut host, rest, n)
-                it.bind_pattern(mut host, el.target, .Obj(rest), env, kind)?
-                continue
+                // Member targets are evaluated before IteratorStep per spec.
+                let mref: Option<Ref> = if it.node(mut host, el.target) is .Member { .. } { .Some(it.eval_ref(mut host, el.target, env)?) } else { .None }
+                let v = if !rec.done { (it.iterator_step(mut host, mut rec)?) ?? Value.Undefined } else { Value.Undefined }
+                if mref is .Some(rf) {
+                    let w = it.default_value(mut host, v, el.default, el.target, env)?
+                    it.put_ref(mut host, rf, w)?
+                } else {
+                    let w = it.default_value(mut host, v, el.default, el.target, env)?
+                    it.bind_pattern(mut host, el.target, w, env, kind)?
+                }
+            } else if !rec.done {
+                let _ = it.iterator_step(mut host, mut rec)?
             }
-            let v = if i < items.len() { items[i] } else { Value.Undefined }
-            i = i + 1
-            // Member targets are evaluated before the default, per spec.
-            if el.default is .Some(d) && v is .Undefined && it.node(mut host, el.target) is .Member { .. } {
-                let rf = it.eval_ref(mut host, el.target, env)?
-                let dv = it.eval_expr(mut host, d, env)?
-                it.put_ref(mut host, rf, dv)?
-                continue
-            }
-            let w = it.default_value(mut host, v, el.default, el.target, env)?
-            it.bind_pattern(mut host, el.target, w, env, kind)?
-        } else {
-            i = i + 1
         }
     }
+    if res is .Err(t) {
+        if !rec.done { it.iterator_close(mut host, rec, .Some(t.clone()))? }
+        fail t
+    }
+    if !rec.done { it.iterator_close(mut host, rec, .None)? }
 }
 
 /// RequireObjectCoercible for object destructuring.

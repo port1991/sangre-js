@@ -272,7 +272,7 @@ pub fn Interp.eval_for_in<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     let rv = it.eval_expr(mut host, right, env)?
     let items: Vec<Value> = []
     if of_loop {
-        items = it.iterate(mut host, rv)?
+        return it.eval_for_of(mut host, left, rv, body, env, label)?
     } else {
         if rv is .Undefined || rv is .Null { return normal(.Undefined) }
         let keys = it.enum_keys(mut host, rv)

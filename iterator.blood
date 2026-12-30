@@ -1,0 +1,324 @@
+namespace sangre_js
+
+// Native IDs for iterators (160..169).
+pub const N_ITER_SELF: u32 = 160
+pub const N_ARRAY_VALUES: u32 = 161
+pub const N_ARRAY_KEYS: u32 = 162
+pub const N_ARRAY_ENTRIES: u32 = 163
+pub const N_ARRAY_ITER_NEXT: u32 = 164
+pub const N_STRING_ITER: u32 = 165
+pub const N_STRING_ITER_NEXT: u32 = 166
+pub const N_ARRAY_FROM: u32 = 167
+
+/// Active iterator record for GetIterator / IteratorStep / IteratorClose.
+@derive(Copy)
+pub struct IteratorRecord {
+    pub iter: u32,
+    pub next_method: Value,
+    pub done: bool = false,
+}
+
+/// Initializes %IteratorPrototype%, Array iterators, String iterator, and Array.from.
+pub fn Rt.init_iterators(mut rt: Rt) {
+    rt.iter_proto = rt.new_object(.Some(rt.object_proto))
+    let self_fn = rt.native("[Symbol.iterator]", N_ITER_SELF, 0, false)
+    rt.define_key(rt.iter_proto, .Sym(rt.sym_iterator), Property { value: .Obj(self_fn), writable: true, enumerable: false, configurable: true })
+
+    // %ArrayIteratorPrototype%
+    rt.array_iter_proto = rt.new_object(.Some(rt.iter_proto))
+    let _ = rt.method(rt.array_iter_proto, "next", N_ARRAY_ITER_NEXT, 0)
+    rt.define_key(rt.array_iter_proto, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("Array Iterator"), writable: false, enumerable: false, configurable: true })
+
+    // Array.prototype.values / keys / entries / [Symbol.iterator]
+    let ap = rt.array_proto
+    rt.array_values_fn = rt.method(ap, "values", N_ARRAY_VALUES, 0)
+    let _ = rt.method(ap, "keys", N_ARRAY_KEYS, 0)
+    let _ = rt.method(ap, "entries", N_ARRAY_ENTRIES, 0)
+    rt.define_key(ap, .Sym(rt.sym_iterator), Property { value: .Obj(rt.array_values_fn), writable: true, enumerable: false, configurable: true })
+
+    // Array.from
+    if rt.own(rt.global, "Array") is .Some(arr_prop) {
+        if arr_prop.value is .Obj(arr_ctor) {
+            let _ = rt.method(arr_ctor, "from", N_ARRAY_FROM, 1)
+        }
+    }
+
+    // %StringIteratorPrototype% and String.prototype[Symbol.iterator]
+    rt.string_iter_proto = rt.new_object(.Some(rt.iter_proto))
+    let _ = rt.method(rt.string_iter_proto, "next", N_STRING_ITER_NEXT, 0)
+    rt.define_key(rt.string_iter_proto, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("String Iterator"), writable: false, enumerable: false, configurable: true })
+    let str_iter = rt.native("[Symbol.iterator]", N_STRING_ITER, 0, false)
+    rt.define_key(rt.string_proto, .Sym(rt.sym_iterator), Property { value: .Obj(str_iter), writable: true, enumerable: false, configurable: true })
+}
+
+priv fn Interp.iter_result<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, value: Value, done: bool) -> Value {
+    let o = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.put_own(o, "value", value)
+    it.rt.put_own(o, "done", .Bool(done))
+    .Obj(o)
+}
+
+pub fn Interp.iterator_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    if id == N_ITER_SELF { return this_val }
+    if id == N_ARRAY_VALUES || id == N_ARRAY_KEYS || id == N_ARRAY_ENTRIES {
+        let _ = it.check_receiver(mut host, this_val)?
+        let target = it.to_object(mut host, this_val)?
+        let io = it.rt.new_object(.Some(it.rt.array_iter_proto))
+        it.rt.objects[io.to_u64()].iter_kind = if id == N_ARRAY_VALUES { 1 } else if id == N_ARRAY_KEYS { 2 } else { 3 }
+        it.rt.objects[io.to_u64()].iter_target = .Obj(target)
+        it.rt.objects[io.to_u64()].iter_pos = 0
+        return .Obj(io)
+    }
+    if id == N_ARRAY_ITER_NEXT {
+        let io = it.require_object(mut host, this_val, "Array Iterator.prototype.next")?
+        let kind = it.rt.objects[io.to_u64()].iter_kind
+        if kind == 0 || kind == 4 {
+            fail it.type_error(mut host, "Array Iterator.prototype.next called on incompatible receiver")
+        }
+        let target = it.rt.objects[io.to_u64()].iter_target
+        if target is .Undefined { return it.iter_result(mut host, .Undefined, true) }
+        let pos = it.rt.objects[io.to_u64()].iter_pos
+        let lenv = it.get_property(mut host, target, "length")?
+        let len = it.to_length(mut host, lenv)?
+        if pos >= len {
+            it.rt.objects[io.to_u64()].iter_target = .Undefined
+            return it.iter_result(mut host, .Undefined, true)
+        }
+        it.rt.objects[io.to_u64()].iter_pos = pos + 1
+        if kind == 2 { return it.iter_result(mut host, .Num(pos.to_f64()), false) }
+        let k = ""
+        std.text.push_u64(mut k, pos)
+        let elem = it.get_property(mut host, target, k)?
+        if kind == 1 { return it.iter_result(mut host, elem, false) }
+        let pair = it.new_array(mut host)
+        it.rt.put_own(pair, "0", .Num(pos.to_f64()))
+        it.rt.put_own(pair, "1", elem)
+        it.set_array_length(mut host, pair, 2)
+        return it.iter_result(mut host, .Obj(pair), false)
+    }
+    if id == N_STRING_ITER {
+        let s = it.this_string(mut host, this_val)?
+        let io = it.rt.new_object(.Some(it.rt.string_iter_proto))
+        it.rt.objects[io.to_u64()].iter_kind = 4
+        it.rt.objects[io.to_u64()].iter_target = it.rt.intern(s)
+        it.rt.objects[io.to_u64()].iter_pos = 0
+        return .Obj(io)
+    }
+    if id == N_STRING_ITER_NEXT {
+        let io = it.require_object(mut host, this_val, "String Iterator.prototype.next")?
+        if it.rt.objects[io.to_u64()].iter_kind != 4 {
+            fail it.type_error(mut host, "String Iterator.prototype.next called on incompatible receiver")
+        }
+        let target = it.rt.objects[io.to_u64()].iter_target
+        if target is .Str(sid) {
+            let text = it.rt.s(sid)
+            let pos = it.rt.objects[io.to_u64()].iter_pos
+            if pos >= text.len() {
+                it.rt.objects[io.to_u64()].iter_target = .Undefined
+                return it.iter_result(mut host, .Undefined, true)
+            }
+            let d = std.text.decode_char(text, pos)
+            let ch = text[pos..pos + d.len].clone()
+            it.rt.objects[io.to_u64()].iter_pos = pos + d.len
+            return it.iter_result(mut host, it.rt.intern(ch), false)
+        }
+        return it.iter_result(mut host, .Undefined, true)
+    }
+    if id == N_ARRAY_FROM {
+        let items = Interp.arg(args, 0)
+        let map_fn = Interp.arg(args, 1)
+        let this_arg = Interp.arg(args, 2)
+        let mapping = !(map_fn is .Undefined)
+        if mapping && !it.rt.is_callable(map_fn) {
+            fail it.type_error(mut host, "Array.from mapFn is not a function")
+        }
+        let _ = it.check_receiver(mut host, items)?
+        let using_iter = it.get_prop_key(mut host, items, .Sym(it.rt.sym_iterator))?
+        let arr = it.new_array(mut host)
+        if !(using_iter is .Undefined || using_iter is .Null) {
+            let rec = it.get_iterator_with(mut host, items, using_iter)?
+            let k: u64 = 0
+            loop {
+                let step = it.iterator_step(mut host, mut rec)?
+                if step is .Some(v) {
+                    let mapped = if mapping {
+                        let r = try { it.call_value(mut host, map_fn, this_arg, [v, .Num(k.to_f64())])? }
+                        match r {
+                            .Ok(mv) => mv,
+                            .Err(t) => {
+                                it.iterator_close(mut host, rec, .Some(t))?
+                                Value.Undefined
+                            },
+                        }
+                    } else { v }
+                    let ks = ""
+                    std.text.push_u64(mut ks, k)
+                    it.rt.put_own(arr, ks, mapped)
+                    k = k + 1
+                } else {
+                    break
+                }
+            }
+            it.set_array_length(mut host, arr, k)
+            return .Obj(arr)
+        }
+        let lenv = it.get_property(mut host, items, "length")?
+        let len = it.to_length(mut host, lenv)?
+        for k in 0..len {
+            let ks = ""
+            std.text.push_u64(mut ks, k)
+            let v = it.get_property(mut host, items, ks)?
+            let mapped = if mapping { it.call_value(mut host, map_fn, this_arg, [v, .Num(k.to_f64())])? } else { v }
+            it.rt.put_own(arr, ks, mapped)
+        }
+        it.set_array_length(mut host, arr, len)
+        return .Obj(arr)
+    }
+    .Undefined
+}
+
+// ------------------------------------------------------------ iterator protocol
+
+/// GetIterator(obj) using obj[Symbol.iterator].
+pub fn Interp.get_iterator<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, obj: Value) -> IteratorRecord fails { Thrown } {
+    if obj is .Undefined || obj is .Null {
+        let d = it.describe(mut host, obj)
+        let msg = d
+        msg.push(" is not iterable")
+        fail it.type_error(mut host, msg)
+    }
+    let method = it.get_prop_key(mut host, obj, .Sym(it.rt.sym_iterator))?
+    it.get_iterator_with(mut host, obj, method)?
+}
+
+pub fn Interp.get_iterator_with<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, obj: Value, method: Value) -> IteratorRecord fails { Thrown } {
+    if !it.rt.is_callable(method) {
+        let d = it.describe(mut host, obj)
+        let msg = d
+        msg.push(" is not iterable")
+        fail it.type_error(mut host, msg)
+    }
+    let iv = it.call_value(mut host, method, obj, [])?
+    let iter = match iv {
+        .Obj(o) => o,
+        _ => fail it.type_error(mut host, "iterator result is not an object"),
+    }
+    let next_method = it.get_property(mut host, .Obj(iter), "next")?
+    IteratorRecord { iter, next_method, done: false }
+}
+
+/// IteratorStep + IteratorValue: returns .Some(value) or .None when done.
+pub fn Interp.iterator_step<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, mut rec: IteratorRecord) -> Option<Value> fails { Thrown } {
+    if rec.done { return .None }
+    rec.done = true
+    let res = it.call_value(mut host, rec.next_method, .Obj(rec.iter), [])?
+    if res is .Obj(_) {} else {
+        fail it.type_error(mut host, "iterator result is not an object")
+    }
+    let done_v = it.get_property(mut host, res, "done")?
+    if to_boolean(it.rt, done_v) {
+        return .None
+    }
+    let val = it.get_property(mut host, res, "value")?
+    rec.done = false
+    .Some(val)
+}
+
+/// IteratorClose(iteratorRecord, completion).
+/// When `abrupt` is .Some(t), preserves and rethrows `t` even if `return()` throws.
+pub fn Interp.iterator_close<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rec: IteratorRecord, abrupt: Option<Thrown>) -> () fails { Thrown } {
+    let ret_res = try { it.get_property(mut host, .Obj(rec.iter), "return")? }
+    let ret_fn = match ret_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if abrupt is .Some(orig) { fail orig.clone() }
+            fail e
+        },
+    }
+    if ret_fn is .Undefined || ret_fn is .Null {
+        if abrupt is .Some(orig) { fail orig.clone() }
+        return
+    }
+    if !it.rt.is_callable(ret_fn) {
+        if abrupt is .Some(orig) { fail orig.clone() }
+        fail it.type_error(mut host, "iterator return property is not callable")
+    }
+    let call_res = try { it.call_value(mut host, ret_fn, .Obj(rec.iter), [])? }
+    if abrupt is .Some(orig) { fail orig.clone() }
+    match call_res {
+        .Ok(rv) => {
+            if rv is .Obj(_) {} else { fail it.type_error(mut host, "iterator return() did not return an object") }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+/// Evaluates a for-of loop using the iterator protocol with IteratorClose.
+pub fn Interp.eval_for_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, left: u32, rv: Value, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let rec = it.get_iterator(mut host, rv)?
+    let decl_kind: Option<DeclKind> = .None
+    if it.node(mut host, left) is .VarDecl { kind, .. } { decl_kind = .Some(kind) }
+    let lexical = decl_kind is .Some(.Let) || decl_kind is .Some(.Const)
+    let last = Value.Undefined
+    loop {
+        it.tick(mut host)?
+        let step = it.iterator_step(mut host, mut rec)?
+        let item = match step {
+            .Some(v) => v,
+            .None => return normal(last),
+        }
+        let iter_env = if lexical { it.rt.new_env(.Some(env), false) } else { env }
+        let bind_res = try {
+            if it.node(mut host, left) is .VarDecl { kind, decls } {
+                let dtarget = decls[0].target
+                if it.is_destructuring_pattern(mut host, dtarget) {
+                    let bk = if kind == .Var { BindKind.Var } else if kind == .Const { BindKind.ConstInit } else { BindKind.LexInit }
+                    if kind != .Var {
+                        let names: Vec<str> = []
+                        pattern_bound_names(it.rt.progs[it.src.to_u64()], dtarget, mut names)
+                        for n in names {
+                            it.create_binding(mut host, iter_env, n, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+                        }
+                    }
+                    it.bind_pattern(mut host, dtarget, item, if kind == .Var { env } else { iter_env }, bk)?
+                } else {
+                    let name = decls[0].name.clone()
+                    if kind == .Var {
+                        it.set_ident(mut host, env, name, item)?
+                    } else {
+                        it.create_binding(mut host, iter_env, name, if kind == .Const { .Constant } else { .Mutable }, item)
+                    }
+                }
+            } else if it.is_destructuring_pattern(mut host, left) {
+                it.bind_pattern(mut host, left, item, iter_env, .Assign)?
+            } else {
+                let rf = it.eval_ref(mut host, left, iter_env)?
+                it.put_ref(mut host, rf, item)?
+            }
+            it.eval_stmt(mut host, body, iter_env)?
+        }
+        let r = match bind_res {
+            .Ok(c) => c,
+            .Err(t) => {
+                it.iterator_close(mut host, rec, .Some(t))?
+                normal(.Undefined)
+            },
+        }
+        if r.kind == .Return {
+            it.iterator_close(mut host, rec, .None)?
+            return r
+        }
+        if r.kind == .Break {
+            it.iterator_close(mut host, rec, .None)?
+            if r.label.is_empty() || r.label == label { return normal(last) }
+            return r
+        }
+        if r.kind == .Continue {
+            if !(r.label.is_empty() || r.label == label) {
+                it.iterator_close(mut host, rec, .None)?
+                return r
+            }
+        }
+        if !(r.value is .Undefined) { last = r.value }
+    }
+}

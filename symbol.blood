@@ -8,6 +8,7 @@ pub const N_SYMBOL_TOSTRING: u32 = 153
 pub const N_SYMBOL_VALUEOF: u32 = 154
 pub const N_SYMBOL_DESC: u32 = 155
 pub const N_SYMBOL_TOPRIMITIVE: u32 = 156
+pub const N_FN_HASINSTANCE: u32 = 157
 
 /// Creates a new unique symbol on the runtime heap.
 pub fn Rt.new_symbol(mut rt: Rt, desc: Option<str>) -> u32 {
@@ -98,6 +99,8 @@ pub fn Rt.init_symbols(mut rt: Rt) {
     rt.define_key(sp, .Sym(rt.sym_to_primitive), Property { value: .Obj(to_prim), writable: false, enumerable: false, configurable: true })
     rt.define_key(sp, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("Symbol"), writable: false, enumerable: false, configurable: true })
 
+    let hi = rt.native("[Symbol.hasInstance]", N_FN_HASINSTANCE, 1, false)
+    rt.define_key(rt.function_proto, .Sym(rt.sym_has_instance), Property { value: .Obj(hi), writable: false, enumerable: false, configurable: false })
     rt.global_var("Symbol", .Obj(sym_ctor))
 }
 
@@ -144,5 +147,32 @@ pub fn Interp.symbol_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         if it.rt.symbols[sid.to_u64()].desc is .Some(d) { return it.rt.intern(d) }
         return .Undefined
     }
+    if id == N_FN_HASINSTANCE {
+        return .Bool(it.ordinary_has_instance(mut host, this_val, a0)?)
+    }
     .Undefined
+}
+
+/// OrdinaryHasInstance(C, O), unwrapping bound functions.
+pub fn Interp.ordinary_has_instance<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, c: Value, o: Value) -> bool fails { Thrown } {
+    if !it.rt.is_callable(c) { return false }
+    if c is .Obj(co) {
+        if it.rt.objects[co.to_u64()].bound is .Some((target, _, _)) {
+            return it.instance_of(mut host, o, target)?
+        }
+    }
+    let oo = match o { .Obj(x) => x, _ => return false }
+    let proto = it.get_property(mut host, c, "prototype")?
+    if proto is .Obj(p) {
+        let cur = it.rt.objects[oo.to_u64()].proto
+        let guard: u64 = 0
+        while cur is .Some(cp) {
+            if cp == p { return true }
+            cur = it.rt.objects[cp.to_u64()].proto
+            guard = guard + 1
+            if guard > 100000 { break }
+        }
+        return false
+    }
+    fail it.type_error(mut host, "function has non-object prototype in instanceof check")
 }

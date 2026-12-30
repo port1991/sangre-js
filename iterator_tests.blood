@@ -1,0 +1,24 @@
+namespace sangre_js
+
+test "iterator protocol array string arguments and custom" {
+    let src = "const a = [10, 20, 30];\n"
+    src.push("console.log([...a.values()].join(','), [...a.keys()].join(','), a.entries().next().value.join(':'))\n")
+    src.push("console.log(Array.prototype[Symbol.iterator] === Array.prototype.values)\n")
+    src.push("console.log([...'ab\u{1F600}c'].length, [...'hi'].join('-'))\n")
+    src.push("function f() { return [...arguments].join('+'); } console.log(f(1, 2, 3))\n")
+    src.push("const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 3 ? { value: i++, done: false } : { value: undefined, done: true }; } }; } };\n")
+    src.push("let out = []; for (const x of range) out.push(x);\n")
+    src.push("const [p, q, r] = range; console.log(out.join(','), p, q, r, Array.from(range, x => x * 2).join(','))\n")
+    assert run_out(src) == "10,20,30 0,1,2 0:10\ntrue\n4 h-i\n1+2+3\n1,2,3 1 2 3 2,4,6\n"
+}
+
+test "iterator close on break return throw and destructuring" {
+    let src = "let closed = 0;\n"
+    src.push("function makeIter() { let i = 0; return { [Symbol.iterator]() { return this; }, next() { return { value: ++i, done: false }; }, return() { closed++; return { done: true }; } }; }\n")
+    src.push("for (const x of makeIter()) { if (x === 2) break; }\n")
+    src.push("function g() { for (const x of makeIter()) { return x; } } g();\n")
+    src.push("try { for (const x of makeIter()) { throw new Error('boom'); } } catch (e) {}\n")
+    src.push("const [first] = makeIter();\n")
+    src.push("console.log(first, closed)\n")
+    assert run_out(src) == "1 4\n"
+}

@@ -91,6 +91,10 @@ pub struct Obj {
     pub reactions: Vec<Reaction> = [],
     /// Event state.
     pub ev: Option<EventState> = .None,
+    /// Built-in iterator state: 0 none, 1 array values, 2 array keys, 3 array entries, 4 string.
+    pub iter_kind: u8 = 0,
+    pub iter_target: Value = .Undefined,
+    pub iter_pos: u64 = 0,
 }
 
 pub struct EventState {
