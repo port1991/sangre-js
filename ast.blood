@@ -4,7 +4,10 @@ namespace sangre_js
 pub enum DeclKind { Var, Let, Const }
 
 pub struct Declarator {
-    pub name: str,
+    /// Bound name, when the target is a plain identifier (empty for patterns).
+    pub name: str = "",
+    /// Binding pattern node (PatIdent, PatArray or PatObject); 0 when unset.
+    pub target: u32 = 0,
     pub init: Option<u32> = .None,
 }
 
@@ -18,16 +21,47 @@ pub struct Prop {
     pub computed: bool = false,
     pub shorthand: bool = false,
     pub kind: PropKind = .Init,
+    /// Shorthand with a default, `{a = 1}`: only valid in a destructuring pattern.
+    pub cover: bool = false,
 }
 
 /// A function: declaration, expression, or arrow.
 pub struct Func {
     pub name: str = "",
-    pub params: Vec<str> = [],
+    pub params: Vec<Param> = [],
     /// Body node: a Block, or for arrows also an expression.
     pub body: u32,
     pub arrow: bool = false,
     pub expression_body: bool = false,
+}
+
+/// One formal parameter: a binding pattern, an optional default, and the rest flag.
+@derive(Copy)
+pub struct Param {
+    /// Pattern node (PatIdent, PatArray or PatObject).
+    pub pattern: u32,
+    pub default: Option<u32> = .None,
+    pub rest: bool = false,
+}
+
+/// One element of an array pattern; None is a hole.
+@derive(Copy)
+pub struct ArrayElem {
+    /// Target node: a pattern, or for assignment patterns an identifier or member.
+    pub target: u32,
+    pub default: Option<u32> = .None,
+    pub rest: bool = false,
+}
+
+/// One property of an object pattern.
+pub struct ObjElem {
+    pub key: str,
+    /// Target node: a pattern, or for assignment patterns an identifier or member.
+    pub target: u32,
+    pub default: Option<u32> = .None,
+    pub shorthand: bool = false,
+    /// `...target`.
+    pub rest: bool = false,
 }
 
 pub enum Node {
@@ -47,7 +81,7 @@ pub enum Node {
     Break,
     Continue,
     Throw(u32),
-    Try { block: u32, catch_param: Option<str>, catch_body: Option<u32>, finally_body: Option<u32> },
+    Try { block: u32, catch_param: Option<u32>, catch_body: Option<u32>, finally_body: Option<u32> },
     ExprStmt(u32),
     Debugger,
     /// switch (cond) { case ...: ... default: ... }
@@ -77,6 +111,13 @@ pub enum Node {
     New { callee: u32, args: Vec<u32> },
     Seq(Vec<u32>),
     Spread(u32),
+
+    /// A plain bound name inside a pattern.
+    PatIdent(str),
+    /// Array binding or assignment pattern.
+    PatArray(Vec<Option<ArrayElem>>),
+    /// Object binding or assignment pattern.
+    PatObject(Vec<ObjElem>),
 }
 
 pub struct SwitchCase {

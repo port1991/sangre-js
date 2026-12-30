@@ -74,6 +74,14 @@ pub fn Interp.eval_block<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
 
 pub fn Interp.eval_var_decl<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, kind: DeclKind, decls: Vec<Declarator>, env: u32) -> () fails { Thrown } {
     for d in decls {
+        if it.is_destructuring_pattern(mut host, d.target) {
+            if d.init is .Some(init) {
+                let v = it.eval_expr(mut host, init, env)?
+                let bk = if kind == .Var { BindKind.Var } else if kind == .Const { BindKind.ConstInit } else { BindKind.LexInit }
+                it.bind_pattern(mut host, d.target, v, env, bk)?
+            }
+            continue
+        }
         if d.init is .Some(init) {
             let v = it.eval_expr(mut host, init, env)?
             if kind == .Var {
@@ -168,7 +176,17 @@ pub fn Interp.eval_for<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, i
     if init is .Some(i) {
         if it.node(mut host, i) is .VarDecl { kind, decls } {
             if kind != .Var {
-                for d in decls { it.create_binding(mut host, loop_env, d.name, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined) }
+                for d in decls {
+                    let names: Vec<str> = []
+                    if d.name.is_empty() {
+                        pattern_bound_names(it.rt.progs[it.src.to_u64()], d.target, mut names)
+                    } else {
+                        names.push(d.name.clone())
+                    }
+                    for n in names {
+                        it.create_binding(mut host, loop_env, n, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+                    }
+                }
             }
             it.eval_var_decl(mut host, kind, decls, loop_env)?
         } else {
@@ -233,7 +251,13 @@ pub fn Interp.lexical_names<H: sangre_js.binding.Host>(it: Interp, mut host: H, 
     let out: Vec<str> = []
     if init is .Some(i) {
         if it.node(mut host, i) is .VarDecl { decls, .. } {
-            for d in decls { out.push(d.name.clone()) }
+            for d in decls {
+                if d.name.is_empty() || it.is_destructuring_pattern(mut host, d.target) {
+                    pattern_bound_names(it.rt.progs[it.src.to_u64()], d.target, mut out)
+                } else {
+                    out.push(d.name.clone())
+                }
+            }
         }
     }
     out
@@ -262,12 +286,27 @@ pub fn Interp.eval_for_in<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
         it.tick(mut host)?
         let iter_env = if lexical { it.rt.new_env(.Some(env), false) } else { env }
         if it.node(mut host, left) is .VarDecl { kind, decls } {
-            let name = decls[0].name.clone()
-            if kind == .Var {
-                it.set_ident(mut host, env, name, item)?
+            let dtarget = decls[0].target
+            if it.is_destructuring_pattern(mut host, dtarget) {
+                let bk = if kind == .Var { BindKind.Var } else if kind == .Const { BindKind.ConstInit } else { BindKind.LexInit }
+                if kind != .Var {
+                    let names: Vec<str> = []
+                    pattern_bound_names(it.rt.progs[it.src.to_u64()], dtarget, mut names)
+                    for n in names {
+                        it.create_binding(mut host, iter_env, n, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+                    }
+                }
+                it.bind_pattern(mut host, dtarget, item, if kind == .Var { env } else { iter_env }, bk)?
             } else {
-                it.create_binding(mut host, iter_env, name, if kind == .Const { .Constant } else { .Mutable }, item)
+                let name = decls[0].name.clone()
+                if kind == .Var {
+                    it.set_ident(mut host, env, name, item)?
+                } else {
+                    it.create_binding(mut host, iter_env, name, if kind == .Const { .Constant } else { .Mutable }, item)
+                }
             }
+        } else if it.is_destructuring_pattern(mut host, target) {
+            it.bind_pattern(mut host, target, item, iter_env, .Assign)?
         } else {
             let rf = it.eval_ref(mut host, target, iter_env)?
             it.put_ref(mut host, rf, item)?
@@ -336,7 +375,7 @@ pub fn Interp.eval_labeled<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     r
 }
 
-pub fn Interp.eval_try<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, block: u32, catch_param: Option<str>, catch_body: Option<u32>, finally_body: Option<u32>, env: u32) -> Completion fails { Thrown } {
+pub fn Interp.eval_try<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, block: u32, catch_param: Option<u32>, catch_body: Option<u32>, finally_body: Option<u32>, env: u32) -> Completion fails { Thrown } {
     let failed = false
     let thrown = Value.Undefined
     let result = normal(.Undefined)
@@ -350,8 +389,8 @@ pub fn Interp.eval_try<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, b
     if failed {
         if catch_body is .Some(cb) {
             let cenv = it.rt.new_env(.Some(env), false)
-            if catch_param is .Some(p) {
-                it.create_binding(mut host, cenv, p, .Mutable, thrown)
+            if catch_param is .Some(cp) {
+                it.bind_pattern(mut host, cp, thrown, cenv, .Fresh)?
             }
             failed = false
             match try { it.eval_stmt(mut host, cb, cenv)? } {

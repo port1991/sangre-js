@@ -14,6 +14,10 @@ pub struct Parser {
     labels: Vec<str> = [],
     /// For each label, whether it labels a loop (directly or through nested labels).
     label_on_loop: Vec<bool> = [],
+    /// Array or object literals whose rest element is followed by a comma.
+    rest_comma: Vec<u32> = [],
+    /// True inside a for-in/of head, where a destructuring declaration may lack an initializer.
+    for_head: bool = false,
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -212,6 +216,36 @@ priv fn Parser.assignment(mut p: Parser) -> u32 fails { SyntaxError } {
     r
 }
 
+/// True when the tokens from `start` to just before the assignment operator are one
+/// parenthesized group, as in `([]) = x`.
+priv fn Parser.paren_wrapped(p: Parser, start: u64) -> bool {
+    if !(p.kind_at_abs(start) == .Punct && p.text_at_abs(start) == "(") { return false }
+    let depth: u64 = 0
+    let i = start
+    while i < p.pos {
+        let t = p.toks[i]
+        if t.kind == .Punct {
+            if t.text == "(" || t.text == "[" || t.text == "{" { depth = depth + 1 }
+            if t.text == ")" || t.text == "]" || t.text == "}" {
+                depth = depth - 1
+                if depth == 0 { return i + 2 == p.pos }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn Parser.kind_at_abs(p: Parser, i: u64) -> TokenKind {
+    if i >= p.toks.len() { return .Eof }
+    p.toks[i].kind
+}
+
+priv fn Parser.text_at_abs(p: Parser, i: u64) -> str {
+    if i >= p.toks.len() { return "" }
+    p.toks[i].text.clone()
+}
+
 priv fn Parser.assignment_inner(mut p: Parser) -> u32 fails { SyntaxError } {
     // Arrow functions.
     if p.kind() == .Ident && p.is_punct_at(1, "=>") {
@@ -225,21 +259,25 @@ priv fn Parser.assignment_inner(mut p: Parser) -> u32 fails { SyntaxError } {
             fail p.error("async functions are not supported yet")
         }
     }
+    let start = p.pos
     let left = p.conditional()?
     if p.kind() == .Punct && is_assign_op(p.text()) {
         let op = p.next().text
         if !p.is_assignable(left) {
             fail p.error("invalid assignment target")
         }
-        if op == "=" {
-            // Destructuring assignment is not supported yet.
-            let ln = p.nodes[left.to_u64()].clone()
-            if ln is .Array(_) || ln is .Object(_) {
-                fail p.error("destructuring assignment is not supported yet")
-            }
+        if p.is_literal_pattern(left) && p.paren_wrapped(start) {
+            fail p.error("invalid assignment target")
+        }
+        let target = left
+        if op == "=" && p.is_literal_pattern(left) {
+            p.check_rest_comma(left)?
+            target = p.to_assign_pattern(left)?
+        } else if p.is_literal_pattern(left) {
+            fail p.error("invalid assignment target")
         }
         let value = p.assignment()?
-        return p.add(.Assign { op, target: left, value })
+        return p.add(.Assign { op, target, value })
     }
     left
 }
@@ -249,6 +287,7 @@ priv fn Parser.is_assignable(p: Parser, id: u32) -> bool {
     match n {
         .Ident(_) | .Member { .. } => true,
         .Array(_) | .Object(_) => true,
+        .PatArray(_) | .PatObject(_) => true,
         _ => false,
     }
 }
@@ -528,6 +567,7 @@ priv fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
 
 priv fn Parser.array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
     p.expect_punct("[")?
+    let rest_after_comma = false
     let items: Vec<Option<u32>> = []
     let saved = p.no_in
     p.no_in = false
@@ -536,7 +576,8 @@ priv fn Parser.array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
             items.push(.None)
             continue
         }
-        if p.eat_punct("...") {
+        let is_rest = p.eat_punct("...")
+        if is_rest {
             let a = p.assignment()?
             items.push(.Some(p.add(.Spread(a))))
         } else {
@@ -544,10 +585,13 @@ priv fn Parser.array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
         }
         if p.is_punct("]") { break }
         p.expect_punct(",")?
+        if is_rest && p.is_punct("]") { rest_after_comma = true }
     }
     p.no_in = saved
     p.expect_punct("]")?
-    p.add(.Array(items))
+    let node = p.add(.Array(items))
+    if rest_after_comma { p.rest_comma.push(node) }
+    node
 }
 
 priv fn Parser.property_key(mut p: Parser) -> (str, bool) fails { SyntaxError } {
@@ -577,9 +621,11 @@ priv fn Parser.property_key(mut p: Parser) -> (str, bool) fails { SyntaxError } 
 priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
     p.expect_punct("{")?
     let props: Vec<Prop> = []
+    let rest_after_comma = false
     let saved = p.no_in
     p.no_in = false
     while !p.is_punct("}") {
+        let is_rest = p.is_punct("...")
         if p.eat_punct("...") {
             // Spread property: stored as a property with key "..." whose value is the spread.
             let a = p.assignment()?
@@ -590,6 +636,7 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
                 let _ = p.next()
                 let (gkey, gcomputed) = p.property_key()?
                 let gf = p.method_function()?
+                p.check_accessor_params(ak, gf)?
                 props.push(Prop { key: gkey, value: gf, computed: gcomputed, kind: ak })
                 if p.is_punct("}") { break }
                 p.expect_punct(",")?
@@ -603,19 +650,29 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
                 let f = p.method_function()?
                 props.push(Prop { key, value: f, computed, kind: .Method })
             } else {
-                // Shorthand.
+                // Shorthand, possibly with a default (cover grammar for patterns).
                 let t = p.toks[p.pos - 1]
                 if t.kind != .Ident { fail p.error_here("':' after property name") }
-                let value = p.add(.Ident(key.clone()))
-                props.push(Prop { key, value, shorthand: true })
+                // An escaped reserved word is an IdentifierName, not an identifier.
+                if is_reserved_word(key) { fail p.error("reserved word cannot be a shorthand property") }
+                if p.eat_punct("=") {
+                    let d = p.assignment()?
+                    props.push(Prop { key, value: d, shorthand: true, cover: true })
+                } else {
+                    let value = p.add(.Ident(key.clone()))
+                    props.push(Prop { key, value, shorthand: true })
+                }
             }
         }
         if p.is_punct("}") { break }
         p.expect_punct(",")?
+        if is_rest && p.is_punct("}") { rest_after_comma = true }
     }
     p.no_in = saved
     p.expect_punct("}")?
-    p.add(.Object(props))
+    let node = p.add(.Object(props))
+    if rest_after_comma { p.rest_comma.push(node) }
+    node
 }
 
 // ---------------------------------------------------------------- functions
@@ -643,6 +700,7 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool) -> u32 fails { Syntax
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
     p.functions = p.functions - 1
+    p.check_strict_params(params, body)?
     let f = Func { name, params: move params, body }
     if is_expr { return p.add(.FunctionExpr(f)) }
     p.add(.Function(f))
@@ -662,38 +720,48 @@ priv fn Parser.method_function(mut p: Parser) -> u32 fails { SyntaxError } {
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
     p.functions = p.functions - 1
+    p.check_strict_params(params, body)?
     p.add(.FunctionExpr(Func { name: "", params: move params, body }))
 }
 
-priv fn Parser.params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
+priv fn Parser.params(mut p: Parser) -> Vec<Param> fails { SyntaxError } {
     p.expect_punct("(")?
-    let params: Vec<str> = []
+    let params: Vec<Param> = []
     while !p.is_punct(")") {
         let rest = p.eat_punct("...")
-        if p.kind() != .Ident {
-            if p.is_punct("{") || p.is_punct("[") { fail p.error("destructuring parameters are not supported yet") }
-            fail p.error_here("a parameter name")
+        let pattern = p.binding_pattern()?
+        let default: Option<u32> = .None
+        if !rest && p.eat_punct("=") {
+            default = .Some(p.assignment()?)
         }
-        let name = p.next().text
-        if p.is_punct("=") { fail p.error("default parameters are not supported yet") }
+        params.push(Param { pattern, default: move default, rest })
         if rest {
-            let r = "..."
-            r.push(name)
-            params.push(r)
             if !p.is_punct(")") { fail p.error("rest parameter must be last") }
             break
         }
-        params.push(name)
         if !p.eat_punct(",") { break }
     }
     p.expect_punct(")")?
+    p.check_params(params)?
     params
 }
 
+/// Early errors for parameter lists: duplicates in non-simple lists.
+priv fn Parser.check_params(p: Parser, params: Vec<Param>) -> () fails { SyntaxError } {
+    let simple = true
+    let names: Vec<str> = []
+    for prm in params {
+        if prm.rest || prm.default is .Some(_) || p.is_pattern_node(prm.pattern) { simple = false }
+        p.pattern_names(prm.pattern, mut names)
+    }
+    if !simple { p.check_duplicate_names(names)? }
+}
+
 priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
-    let params: Vec<str> = []
+    let params: Vec<Param> = []
     if p.kind() == .Ident {
-        params.push(p.next().text.clone())
+        let nm = p.next().text.clone()
+        params.push(Param { pattern: p.add(.PatIdent(nm)) })
     } else {
         params = p.params()?
     }
@@ -712,6 +780,7 @@ priv fn Parser.arrow_function(mut p: Parser) -> u32 fails { SyntaxError } {
     p.labels = saved_labels
     p.label_on_loop = saved_label_loops
     p.functions = p.functions - 1
+    if !expression_body { p.check_strict_params(params, body)? }
     p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body }))
 }
 
@@ -824,21 +893,25 @@ priv fn Parser.var_statement(mut p: Parser, kind: DeclKind) -> u32 fails { Synta
 priv fn Parser.declaration(mut p: Parser, kind: DeclKind) -> u32 fails { SyntaxError } {
     let _ = p.next()
     let decls: Vec<Declarator> = []
+    let names: Vec<str> = []
     loop {
-        if p.kind() != .Ident {
-            if p.is_punct("{") || p.is_punct("[") { fail p.error("destructuring declarations are not supported yet") }
-            fail p.error_here("a variable name")
-        }
-        let name = p.next().text
+        let pattern = p.is_punct("{") || p.is_punct("[")
+        if !pattern && !p.at_binding_name() { fail p.error_here("a variable name") }
+        let target = p.binding_pattern()?
+        let name = if pattern { "" } else { match p.nodes[target.to_u64()].clone() { .PatIdent(n) => n, _ => "" } }
+        p.pattern_names(target, mut names)
         let init: Option<u32> = .None
         if p.eat_punct("=") {
             init = .Some(p.assignment()?)
+        } else if pattern && !p.for_head {
+            fail p.error("missing initializer in destructuring declaration")
         } else if kind == .Const && !p.no_in {
             fail p.error_here("'=' in const declaration")
         }
-        decls.push(Declarator { name, init: move init })
+        decls.push(Declarator { name, target, init: move init })
         if !p.eat_punct(",") { break }
     }
+    if kind != .Var { p.check_duplicate_names(names)? }
     p.add(.VarDecl { kind, decls: move decls })
 }
 
@@ -888,6 +961,7 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     p.expect_punct("(")?
     let init: Option<u32> = .None
     let decl_kind: Option<DeclKind> = .None
+    let lhs_paren = false
     if p.eat_punct(";") {
         return p.for_classic(.None)?
     }
@@ -895,11 +969,15 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_ident_named("let") && p.let_starts_declaration() { decl_kind = .Some(.Let) }
     if p.is_kw("const") { decl_kind = .Some(.Const) }
     p.no_in = true
+    p.for_head = true
     if decl_kind is .Some(k) {
         init = .Some(p.declaration(k)?)
     } else {
+        let lhs_start = p.pos
         init = .Some(p.expression()?)
+        lhs_paren = p.paren_wrapped_here(lhs_start)
     }
+    p.for_head = false
     p.no_in = false
     // for-in / for-of
     let is_in = p.is_kw("in")
@@ -915,6 +993,10 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
                     fail p.error("for-in/of loop variable cannot have an initializer")
                 }
             }
+        } else if p.is_literal_pattern(left) {
+            if lhs_paren { fail p.error("invalid left-hand side in for-in/of loop") }
+            p.check_rest_comma(left)?
+            left = p.to_assign_pattern(left)?
         } else if !p.is_assignable(left) {
             fail p.error("invalid left-hand side in for-in/of loop")
         }
@@ -930,6 +1012,15 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 priv fn Parser.for_classic(mut p: Parser, init: Option<u32>) -> u32 fails { SyntaxError } {
+    if init is .Some(i) {
+        if p.nodes[i.to_u64()].clone() is .VarDecl { decls, .. } {
+            for d in decls {
+                if d.init is .None && p.is_pattern_node(d.target) {
+                    fail p.error("missing initializer in destructuring declaration")
+                }
+            }
+        }
+    }
     let cond: Option<u32> = .None
     if !p.is_punct(";") { cond = .Some(p.expression()?) }
     p.expect_punct(";")?
@@ -991,17 +1082,17 @@ priv fn Parser.try_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     let _ = p.next()
     if !p.is_punct("{") { fail p.error_here("'{'") }
     let block = p.block()?
-    let catch_param: Option<str> = .None
+    let catch_param: Option<u32> = .None
     let catch_body: Option<u32> = .None
     let finally_body: Option<u32> = .None
     if p.is_kw("catch") {
         let _ = p.next()
         if p.eat_punct("(") {
-            if p.kind() != .Ident {
-                if p.is_punct("{") || p.is_punct("[") { fail p.error("destructuring catch parameters are not supported yet") }
-                fail p.error_here("a catch parameter name")
-            }
-            catch_param = .Some(p.next().text)
+            let cp = p.binding_pattern()?
+            let names: Vec<str> = []
+            p.pattern_names(cp, mut names)
+            p.check_duplicate_names(names)?
+            catch_param = .Some(cp)
             p.expect_punct(")")?
         }
         if !p.is_punct("{") { fail p.error_here("'{'") }
@@ -1027,6 +1118,7 @@ pub fn parse(src: str) -> Program fails { SyntaxError } {
         body.push(p.statement()?)
     }
     let root = p.add(.Program(body))
+    if p.has_cover(root) { fail p.error("invalid shorthand property initializer") }
     Program { nodes: move p.nodes, root }
 }
 
@@ -1074,4 +1166,376 @@ priv fn Parser.accessor_kind(p: Parser) -> Option<PropKind> {
     let n = p.toks[p.pos + 1]
     if n.kind == .Ident || n.kind == .Str || n.kind == .Number || n.kind == .Keyword || n.text == "[" { return .Some(if t.text == "get" { PropKind.Get } else { PropKind.Set }) }
     .None
+}
+// Parsing of binding patterns and conversion of assignment targets to patterns.
+
+/// True when the token can be a binding identifier (identifier or non-reserved word).
+priv fn Parser.at_binding_name(p: Parser) -> bool {
+    if p.kind() == .Ident { return true }
+    if p.kind() == .Keyword {
+        let t = p.text()
+        return t == "let" || t == "yield"
+    }
+    false
+}
+
+/// Parses a binding pattern or binding identifier. Returns a PatIdent, PatArray or PatObject node.
+priv fn Parser.binding_pattern(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.enter()?
+    let r = p.binding_pattern_inner()?
+    p.leave()
+    r
+}
+
+priv fn Parser.binding_pattern_inner(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.is_punct("[") { return p.array_binding_pattern()? }
+    if p.is_punct("{") { return p.object_binding_pattern()? }
+    if !p.at_binding_name() { fail p.error_here("a binding name") }
+    let name = p.next().text
+    p.add(.PatIdent(name))
+}
+
+priv fn Parser.array_binding_pattern(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect_punct("[")?
+    let elems: Vec<Option<ArrayElem>> = []
+    while !p.is_punct("]") {
+        if p.eat_punct(",") {
+            elems.push(.None)
+            continue
+        }
+        if p.eat_punct("...") {
+            let target = p.binding_pattern()?
+            elems.push(.Some(ArrayElem { target, rest: true }))
+            if p.is_punct(",") { fail p.error("rest element must be last in an array pattern") }
+            break
+        }
+        let target = p.binding_pattern()?
+        let default: Option<u32> = .None
+        if p.eat_punct("=") {
+            let saved = p.no_in
+            p.no_in = false
+            default = .Some(p.assignment()?)
+            p.no_in = saved
+        }
+        elems.push(.Some(ArrayElem { target, default: move default }))
+        if p.is_punct("]") { break }
+        p.expect_punct(",")?
+    }
+    p.expect_punct("]")?
+    p.add(.PatArray(elems))
+}
+
+priv fn Parser.object_binding_pattern(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect_punct("{")?
+    let elems: Vec<ObjElem> = []
+    while !p.is_punct("}") {
+        if p.eat_punct("...") {
+            if !p.at_binding_name() { fail p.error_here("a binding name after '...'") }
+            let name = p.next().text
+            let target = p.add(.PatIdent(name))
+            elems.push(ObjElem { key: "", target, rest: true })
+            if p.is_punct(",") { fail p.error("rest property must be last in an object pattern") }
+            break
+        }
+        let key = ""
+        let shorthand = false
+        let target: u32 = 0
+        if p.is_punct("[") { fail p.error("computed property names are not supported yet") }
+        if p.at_binding_name() && (p.is_punct_at(1, ",") || p.is_punct_at(1, "}") || p.is_punct_at(1, "=")) {
+            shorthand = true
+            key = p.next().text
+            target = p.add(.PatIdent(key.clone()))
+        } else {
+            let (k, _) = p.property_key()?
+            key = k
+            p.expect_punct(":")?
+            target = p.binding_pattern()?
+        }
+        let default: Option<u32> = .None
+        if p.eat_punct("=") {
+            let saved = p.no_in
+            p.no_in = false
+            default = .Some(p.assignment()?)
+            p.no_in = saved
+        }
+        elems.push(ObjElem { key, target, default: move default, shorthand })
+        if p.is_punct("}") { break }
+        p.expect_punct(",")?
+    }
+    p.expect_punct("}")?
+    p.add(.PatObject(elems))
+}
+
+/// Collects the names bound by a binding pattern.
+priv fn Parser.pattern_names(p: Parser, id: u32, mut out: Vec<str>) {
+    match p.nodes[id.to_u64()].clone() {
+        .PatIdent(n) => out.push(n),
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) { p.pattern_names(el.target, mut out) }
+            }
+        },
+        .PatObject(elems) => {
+            for e in elems { p.pattern_names(e.target, mut out) }
+        },
+        _ => {},
+    }
+}
+
+/// Early error: lexical declarations, catch clauses and non-simple parameters
+/// may not bind the same name twice.
+priv fn Parser.check_duplicate_names(p: Parser, names: Vec<str>) -> () fails { SyntaxError } {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                let msg = "duplicate binding name '"
+                msg.push(names[i])
+                msg.push("'")
+                fail p.error(msg)
+            }
+        }
+    }
+}
+
+/// True when a declarator target is a pattern rather than a plain name.
+priv fn Parser.is_pattern_node(p: Parser, id: u32) -> bool {
+    let n = p.nodes[id.to_u64()].clone()
+    match n {
+        .PatArray(_) | .PatObject(_) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- assignment patterns
+
+/// True when the node is an array or object literal (a candidate assignment pattern).
+priv fn Parser.is_literal_pattern(p: Parser, id: u32) -> bool {
+    let n = p.nodes[id.to_u64()].clone()
+    match n {
+        .Array(_) | .Object(_) => true,
+        _ => false,
+    }
+}
+
+/// Converts an assignment target expression into a pattern node, checking that
+/// it is a valid destructuring assignment target. Identifiers and member
+/// expressions are returned unchanged.
+priv fn Parser.to_assign_pattern(mut p: Parser, id: u32) -> u32 fails { SyntaxError } {
+    let n = p.nodes[id.to_u64()].clone()
+    match n {
+        .Ident(_) | .Member { .. } => id,
+        .Array(items) => p.array_assign_pattern(items)?,
+        .Object(props) => p.object_assign_pattern(props)?,
+        _ => fail p.error("invalid destructuring assignment target"),
+    }
+}
+
+/// Splits "target = default" into its parts; other nodes have no default.
+priv fn Parser.split_default(p: Parser, id: u32) -> (u32, Option<u32>) {
+    let n = p.nodes[id.to_u64()].clone()
+    if n is .Assign { op, target, value } {
+        if op == "=" { return (target, .Some(value)) }
+    }
+    (id, .None)
+}
+
+priv fn Parser.array_assign_pattern(mut p: Parser, items: Vec<Option<u32>>) -> u32 fails { SyntaxError } {
+    let elems: Vec<Option<ArrayElem>> = []
+    for i in 0..items.len() {
+        if items[i] is .Some(e) {
+            let en = p.nodes[e.to_u64()].clone()
+            if en is .Spread(inner) {
+                if i + 1 != items.len() { fail p.error("rest element must be last in an array pattern") }
+                let target = p.to_assign_pattern(inner)?
+                elems.push(.Some(ArrayElem { target, rest: true }))
+                continue
+            }
+            let (t, d) = p.split_default(e)
+            let target = p.to_assign_pattern(t)?
+            elems.push(.Some(ArrayElem { target, default: d }))
+        } else {
+            elems.push(.None)
+        }
+    }
+    p.add(.PatArray(elems))
+}
+
+priv fn Parser.object_assign_pattern(mut p: Parser, props: Vec<Prop>) -> u32 fails { SyntaxError } {
+    let elems: Vec<ObjElem> = []
+    for i in 0..props.len() {
+        let pr = props[i]
+        if !pr.computed && pr.key == "..." && !pr.shorthand {
+            if i + 1 != props.len() { fail p.error("rest property must be last in an object pattern") }
+            let sn = p.nodes[pr.value.to_u64()].clone()
+            if sn is .Spread(inner) {
+                let int = p.nodes[inner.to_u64()].clone()
+                match int {
+                    .Ident(_) | .Member { .. } => {},
+                    _ => fail p.error("invalid rest target in object pattern"),
+                }
+                elems.push(ObjElem { key: "", target: inner, rest: true })
+                continue
+            }
+        }
+        if pr.kind != .Init { fail p.error("invalid destructuring assignment target") }
+        if pr.cover {
+            elems.push(ObjElem { key: pr.key.clone(), target: p.add(.PatIdent(pr.key.clone())), default: .Some(pr.value), shorthand: true })
+            continue
+        }
+        let (t, d) = p.split_default(pr.value)
+        let target = p.to_assign_pattern(t)?
+        elems.push(ObjElem { key: pr.key.clone(), target, default: d, shorthand: pr.shorthand })
+    }
+    p.add(.PatObject(elems))
+}
+
+/// Finds a shorthand with a default that was not turned into a pattern.
+priv fn Parser.has_cover(p: Parser, id: u32) -> bool {
+    match p.nodes[id.to_u64()].clone() {
+        .Object(props) => {
+            for pr in props {
+                if pr.cover { return true }
+                if p.has_cover(pr.value) { return true }
+            }
+            false
+        },
+        .Array(items) => {
+            for it in items {
+                if it is .Some(e) { if p.has_cover(e) { return true } }
+            }
+            false
+        },
+        .Program(s) | .Block(s) => {
+            for x in s { if p.has_cover(x) { return true } }
+            false
+        },
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                if d.init is .Some(i) { if p.has_cover(i) { return true } }
+                if p.has_cover(d.target) { return true }
+            }
+            false
+        },
+        .Function(f) | .FunctionExpr(f) => {
+            for prm in f.params {
+                if prm.default is .Some(d) { if p.has_cover(d) { return true } }
+            }
+            p.has_cover(f.body)
+        },
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) {
+                    if el.default is .Some(d) { if p.has_cover(d) { return true } }
+                    if p.has_cover(el.target) { return true }
+                }
+            }
+            false
+        },
+        .PatObject(elems) => {
+            for e in elems {
+                if e.default is .Some(d) { if p.has_cover(d) { return true } }
+                if p.has_cover(e.target) { return true }
+            }
+            false
+        },
+        .Return(v) => v is .Some(x) && p.has_cover(x),
+        .If { cond, cons, alt } => p.has_cover(cond) || p.has_cover(cons) || (alt is .Some(a) && p.has_cover(a)),
+        .While { cond, body } | .DoWhile { body, cond } => p.has_cover(cond) || p.has_cover(body),
+        .For { init, cond, update, body } => (init is .Some(i) && p.has_cover(i)) || (cond is .Some(c) && p.has_cover(c)) || (update is .Some(u) && p.has_cover(u)) || p.has_cover(body),
+        .ForIn { left, right, body, .. } => p.has_cover(left) || p.has_cover(right) || p.has_cover(body),
+        .Throw(e) | .ExprStmt(e) | .Spread(e) | .Unary { arg: e, .. } | .Update { arg: e, .. } => p.has_cover(e),
+        .Try { block, catch_param, catch_body, finally_body } => p.has_cover(block) || (catch_param is .Some(c) && p.has_cover(c)) || (catch_body is .Some(c) && p.has_cover(c)) || (finally_body is .Some(f) && p.has_cover(f)),
+        .Switch { cond, cases } => {
+            if p.has_cover(cond) { return true }
+            for c in cases {
+                if c.cond is .Some(t) { if p.has_cover(t) { return true } }
+                for s in c.body { if p.has_cover(s) { return true } }
+            }
+            false
+        },
+        .Labeled { body, .. } => p.has_cover(body),
+        .Template { exprs, .. } | .Seq(exprs) => {
+            for e in exprs { if p.has_cover(e) { return true } }
+            false
+        },
+        .Binary { left, right, .. } | .Assign { target: left, value: right, .. } | .Member { object: left, property: right, .. } => p.has_cover(left) || p.has_cover(right),
+        .Cond { cond, cons, alt } => p.has_cover(cond) || p.has_cover(cons) || p.has_cover(alt),
+        .Call { callee, args } | .New { callee, args } => {
+            if p.has_cover(callee) { return true }
+            for a in args { if p.has_cover(a) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Early error: a rest element followed by a comma is not allowed in a pattern.
+priv fn Parser.check_rest_comma(p: Parser, id: u32) -> () fails { SyntaxError } {
+    for n in p.rest_comma {
+        if n == id { fail p.error("rest element must be last in a pattern") }
+    }
+}
+
+/// True when the function body starts with a "use strict" directive.
+priv fn Parser.body_use_strict(p: Parser, body: u32) -> bool {
+    let stmts = match p.nodes[body.to_u64()].clone() {
+        .Block(s) => s,
+        _ => {
+            let none: Vec<u32> = []
+            none
+        },
+    }
+    if stmts.is_empty() { return false }
+    let first = p.nodes[stmts[0].to_u64()].clone()
+    if first is .ExprStmt(e) {
+        let n = p.nodes[e.to_u64()].clone()
+        if n is .Str(v) { return v == "use strict" }
+    }
+    false
+}
+
+/// Early error: a "use strict" directive with a non-simple parameter list.
+priv fn Parser.check_strict_params(p: Parser, params: Vec<Param>, body: u32) -> () fails { SyntaxError } {
+    let simple = true
+    for prm in params {
+        if prm.rest || prm.default is .Some(_) || p.is_pattern_node(prm.pattern) { simple = false }
+    }
+    if !simple && p.body_use_strict(body) {
+        fail p.error("'use strict' is not allowed in a function with non-simple parameters")
+    }
+}
+
+/// Like paren_wrapped, but the current token is the one after the group.
+priv fn Parser.paren_wrapped_here(p: Parser, start: u64) -> bool {
+    if !(p.kind_at_abs(start) == .Punct && p.text_at_abs(start) == "(") { return false }
+    let depth: u64 = 0
+    let i = start
+    while i < p.pos {
+        let t = p.toks[i]
+        if t.kind == .Punct {
+            if t.text == "(" || t.text == "[" || t.text == "{" { depth = depth + 1 }
+            if t.text == ")" || t.text == "]" || t.text == "}" {
+                depth = depth - 1
+                if depth == 0 { return i + 1 == p.pos }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Early errors for getter and setter parameter lists.
+priv fn Parser.check_accessor_params(p: Parser, kind: PropKind, f: u32) -> () fails { SyntaxError } {
+    let params = match p.nodes[f.to_u64()].clone() {
+        .FunctionExpr(g) => g.params,
+        _ => {
+            let none: Vec<Param> = []
+            none
+        },
+    }
+    if kind == .Get && !params.is_empty() { fail p.error("getter must not have parameters") }
+    if kind == .Set {
+        if params.len() != 1 { fail p.error("setter must have exactly one parameter") }
+        if params[0].rest { fail p.error("setter parameter cannot be a rest parameter") }
+    }
 }

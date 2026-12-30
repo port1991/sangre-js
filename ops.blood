@@ -286,6 +286,11 @@ pub fn Interp.eval_update<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
 }
 
 pub fn Interp.eval_assign<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, target: u32, value: u32, env: u32) -> Value fails { Thrown } {
+    if op == "=" && it.is_destructuring_pattern(mut host, target) {
+        let v = it.eval_expr(mut host, value, env)?
+        it.bind_pattern(mut host, target, v, env, .Assign)?
+        return v
+    }
     let rf = it.eval_ref(mut host, target, env)?
     if op == "=" {
         let v = it.eval_expr(mut host, value, env)?

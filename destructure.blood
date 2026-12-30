@@ -1,0 +1,265 @@
+namespace sangre_js
+
+/// How names bound by a pattern are created.
+@derive(Copy, Eq)
+pub enum BindKind {
+    /// Assignment to an existing binding (or a global in sloppy mode).
+    Assign,
+    /// var declaration.
+    Var,
+    /// let declaration; the binding already exists in the temporal dead zone.
+    LexInit,
+    /// const declaration.
+    ConstInit,
+    /// Fresh mutable binding in this environment (parameters, catch).
+    Fresh,
+}
+
+/// Binds or assigns every name in a binding or assignment pattern from the value.
+/// The target is a pattern node, or an identifier or member expression for
+/// assignment targets inside assignment patterns.
+pub fn Interp.bind_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: u32, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
+    match it.node(mut host, target) {
+        .PatArray(elems) => it.bind_array_pattern(mut host, elems, value, env, kind)?,
+        .PatObject(elems) => it.bind_object_pattern(mut host, elems, value, env, kind)?,
+        .PatIdent(name) => it.bind_name(mut host, name, value, env, kind)?,
+        .Ident(name) => it.bind_name(mut host, name, value, env, kind)?,
+        .Member { .. } => {
+            let rf = it.eval_ref(mut host, target, env)?
+            it.put_ref(mut host, rf, value)?
+        },
+        _ => fail it.throw_error(mut host, 3, "invalid destructuring target"),
+    }
+}
+
+priv fn Interp.bind_name<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, name: str, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
+    match kind {
+        .Assign | .Var => it.set_ident(mut host, env, name, value)?,
+        .LexInit => it.init_pattern_lexical(mut host, env, name, value, true),
+        .ConstInit => it.init_pattern_lexical(mut host, env, name, value, false),
+        .Fresh => it.create_binding(mut host, env, name, .Mutable, value),
+    }
+}
+
+/// Initializes a lexical binding created earlier in the temporal dead zone.
+priv fn Interp.init_pattern_lexical<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, env: u32, name: str, v: Value, mutable: bool) {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].vars.contains(name) {
+            let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value: v, mutable, initialized: true })
+            return
+        }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    it.create_binding(mut host, env, name, if mutable { .Mutable } else { .Constant }, v)
+}
+
+/// Values of an iterable, for array destructuring.
+/// This uses the engine's existing array-like iteration (indexed access by
+/// length, strings by code point). When Symbol.iterator and the iterator
+/// protocol land, only this helper needs to switch to them.
+priv fn Interp.pattern_values<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> Vec<Value> fails { Thrown } {
+    it.iterate(mut host, v)?
+}
+
+/// Applies a default initializer when the value is undefined.
+priv fn Interp.default_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, default: Option<u32>, env: u32) -> Value fails { Thrown } {
+    if v is .Undefined {
+        if default is .Some(d) { return it.eval_expr(mut host, d, env)? }
+    }
+    v
+}
+
+priv fn Interp.bind_array_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, elems: Vec<Option<ArrayElem>>, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
+    let items = it.pattern_values(mut host, value)?
+    let i: u64 = 0
+    for e in elems {
+        if e is .Some(el) {
+            if el.rest {
+                let rest = it.new_array(mut host)
+                let n: u64 = 0
+                while i < items.len() {
+                    let k = ""
+                    std.text.push_u64(mut k, n)
+                    it.rt.put_own(rest, k, items[i])
+                    n = n + 1
+                    i = i + 1
+                }
+                it.set_array_length(mut host, rest, n)
+                it.bind_pattern(mut host, el.target, .Obj(rest), env, kind)?
+                continue
+            }
+            let v = if i < items.len() { items[i] } else { Value.Undefined }
+            i = i + 1
+            // Member targets are evaluated before the default, per spec.
+            if el.default is .Some(d) && v is .Undefined && it.node(mut host, el.target) is .Member { .. } {
+                let rf = it.eval_ref(mut host, el.target, env)?
+                let dv = it.eval_expr(mut host, d, env)?
+                it.put_ref(mut host, rf, dv)?
+                continue
+            }
+            let w = it.default_value(mut host, v, el.default, env)?
+            it.bind_pattern(mut host, el.target, w, env, kind)?
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+/// RequireObjectCoercible for object destructuring.
+priv fn Interp.check_coercible<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> () fails { Thrown } {
+    if v is .Undefined || v is .Null {
+        let d = it.describe(mut host, v)
+        let msg = "cannot destructure "
+        msg.push(d)
+        fail it.type_error(mut host, msg)
+    }
+}
+
+priv fn Interp.bind_object_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, elems: Vec<ObjElem>, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
+    it.check_coercible(mut host, value)?
+    let used: Vec<str> = []
+    for e in elems {
+        if e.rest {
+            let obj = it.rt.new_object(.Some(it.rt.object_proto))
+            let src = if value is .Obj(o) { o } else { it.box_primitive(mut host, value)? }
+            for k in it.rt.enumerable_keys(src) {
+                if used.contains(k) { continue }
+                let v = it.get_property(mut host, value, k)?
+                it.rt.put_own(obj, k, v)
+            }
+            it.bind_pattern(mut host, e.target, .Obj(obj), env, kind)?
+            continue
+        }
+        used.push(e.key.clone())
+        let v = it.get_property(mut host, value, e.key)?
+        if e.default is .Some(d) && v is .Undefined && it.node(mut host, e.target) is .Member { .. } {
+            let rf = it.eval_ref(mut host, e.target, env)?
+            let dv = it.eval_expr(mut host, d, env)?
+            it.put_ref(mut host, rf, dv)?
+            continue
+        }
+        let w = it.default_value(mut host, v, e.default, env)?
+        it.bind_pattern(mut host, e.target, w, env, kind)?
+    }
+}
+
+/// Names bound by a pattern (not names of member targets).
+pub fn pattern_bound_names(prog: Program, id: u32, mut out: Vec<str>) {
+    match prog.node(id) {
+        .PatIdent(n) => out.push(n),
+        .Ident(n) => out.push(n),
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) { pattern_bound_names(prog, el.target, mut out) }
+            }
+        },
+        .PatObject(elems) => {
+            for e in elems { pattern_bound_names(prog, e.target, mut out) }
+        },
+        _ => {},
+    }
+}
+
+pub fn Interp.is_destructuring_pattern<H: sangre_js.binding.Host>(it: Interp, mut host: H, id: u32) -> bool {
+    let n = it.node(mut host, id)
+    match n {
+        .PatArray(_) | .PatObject(_) => true,
+        _ => false,
+    }
+}
+
+/// Binds function parameters, applying defaults and rest.
+/// The environment receives the parameter bindings.
+pub fn Interp.bind_params<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, params: Vec<Param>, args: Vec<Value>, env: u32) -> () fails { Thrown } {
+    // Simple parameter lists may repeat a name; the last one wins, and a later
+    // missing argument must not overwrite an earlier value.
+    for i in 0..params.len() {
+        let prm = params[i]
+        if prm.rest {
+            let rest = it.new_array(mut host)
+            let n: u64 = 0
+            let j = i
+            while j < args.len() {
+                let k = ""
+                std.text.push_u64(mut k, n)
+                it.rt.put_own(rest, k, args[j])
+                n = n + 1
+                j = j + 1
+            }
+            it.set_array_length(mut host, rest, n)
+            it.bind_fresh(mut host, prm.pattern, .Obj(rest), env)?
+            continue
+        }
+        let v = if i < args.len() { args[i] } else { Value.Undefined }
+        let w = it.default_value(mut host, v, prm.default, env)?
+        it.bind_fresh(mut host, prm.pattern, w, env)?
+    }
+}
+
+/// Binds a parameter pattern into fresh bindings, replacing predeclared ones.
+priv fn Interp.bind_fresh<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, pattern: u32, value: Value, env: u32) -> () fails { Thrown } {
+    if it.node(mut host, pattern) is .PatIdent(nm) {
+        it.create_binding(mut host, env, nm, .Mutable, value)
+        return
+    }
+    it.bind_pattern(mut host, pattern, value, env, .Fresh)?
+}
+
+/// True when any parameter has a default initializer.
+pub fn params_have_default(params: Vec<Param>) -> bool {
+    for p in params {
+        if p.default is .Some(_) { return true }
+    }
+    false
+}
+
+/// Expected argument count: parameters before the first default or rest.
+pub fn params_length(params: Vec<Param>) -> u64 {
+    let n: u64 = 0
+    for p in params {
+        if p.rest || p.default is .Some(_) { break }
+        n = n + 1
+    }
+    n
+}
+
+/// Creates uninitialized parameter bindings so defaults observe the
+/// temporal dead zone of later parameters.
+pub fn Interp.predeclare_params<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, params: Vec<Param>, env: u32) {
+    for prm in params {
+        let names: Vec<str> = []
+        pattern_bound_names(it.rt.progs[it.src.to_u64()], prm.pattern, mut names)
+        for n in names {
+            it.create_binding(mut host, env, n, .LexicalUninit, .Undefined)
+        }
+    }
+}
+
+/// Runs a function body that has a separate parameter scope.
+/// Body var declarations that share a name with a parameter start with the
+/// parameter's value.
+pub fn Interp.run_function_body_params<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, body: u32, env: u32, penv: u32) -> Value fails { Thrown } {
+    let stmts = match it.node(mut host, body) {
+        .Block(s) => s,
+        _ => {
+            let one: Vec<u32> = [body]
+            one
+        },
+    }
+    it.hoist(mut host, stmts, env, env)
+    let vars: Vec<str> = []
+    collect_vars(it.rt.progs[it.src.to_u64()], stmts, mut vars)
+    for name in vars {
+        if it.rt.envs[penv.to_u64()].vars.get_view(name) is .Some(b) {
+            if it.rt.envs[env.to_u64()].vars.contains(name) {
+                let _ = it.rt.envs[env.to_u64()].vars.insert(name.clone(), Binding { value: b.value, mutable: true, initialized: true })
+            }
+        }
+    }
+    for s in stmts {
+        let c = it.eval_stmt(mut host, s, env)?
+        if c.kind == .Return { return c.value }
+    }
+    .Undefined
+}

@@ -55,7 +55,7 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
             }
             for d in decls {
                 out.push(" (")
-                out.push(d.name)
+                if p.is_pat_ident(d.target) { out.push(d.name) } else { p.write(mut out, d.target) }
                 p.opt(mut out, d.init)
                 out.push(")")
             }
@@ -102,7 +102,7 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
             p.kid(mut out, block)
             if catch_body is .Some(c) {
                 out.push(" (catch ")
-                if catch_param is .Some(name) { out.push(name) } else { out.push("nil") }
+                if catch_param is .Some(cp) { p.write_pattern(mut out, cp) } else { out.push("nil") }
                 p.kid(mut out, c)
                 out.push(")")
             }
@@ -174,6 +174,40 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
         .New { callee, args } => { out.push("(new"); p.kid(mut out, callee); p.list(mut out, args); out.push(")") },
         .Seq(items) => { out.push("(seq"); p.list(mut out, items); out.push(")") },
         .Spread(e) => { out.push("(spread"); p.kid(mut out, e); out.push(")") },
+        .PatIdent(n) => { out.push("(pat-id "); out.push(n); out.push(")") },
+        .PatArray(elems) => {
+            out.push("(pat-array")
+            for e in elems {
+                out.push(" ")
+                if e is .Some(el) {
+                    if el.rest { out.push("(rest ") }
+                    p.write_pattern(mut out, el.target)
+                    if el.default is .Some(d) { out.push(" ="); p.kid(mut out, d) }
+                    if el.rest { out.push(")") }
+                } else {
+                    out.push("hole")
+                }
+            }
+            out.push(")")
+        },
+        .PatObject(elems) => {
+            out.push("(pat-object")
+            for e in elems {
+                out.push(" (")
+                if e.rest {
+                    out.push("rest ")
+                    p.write_pattern(mut out, e.target)
+                } else {
+                    out.push(if e.shorthand { "shorthand " } else { "prop " })
+                    out.push(quote(e.key))
+                    out.push(" ")
+                    p.write_pattern(mut out, e.target)
+                    if e.default is .Some(d) { out.push(" ="); p.kid(mut out, d) }
+                }
+                out.push(")")
+            }
+            out.push(")")
+        },
         .Switch { cond, cases } => {
             out.push("(switch")
             p.kid(mut out, cond)
@@ -200,7 +234,10 @@ priv fn Program.write_func(p: Program, mut out: str, f: Func, label: str) {
     out.push(" (")
     for i in 0..f.params.len() {
         if i > 0 { out.push(" ") }
-        out.push(f.params[i])
+        let prm = f.params[i]
+        if prm.rest { out.push("...") }
+        p.write_pattern(mut out, prm.pattern)
+        if prm.default is .Some(d) { out.push(" ="); p.kid(mut out, d) }
     }
     out.push(")")
     p.kid(mut out, f.body)
@@ -213,4 +250,17 @@ priv fn parse_to_sexpr(src: str) -> str fails { SyntaxError } {
     let out = ""
     prog.write(mut out, prog.root)
     out
+}
+
+priv fn Program.is_pat_ident(p: Program, id: u32) -> bool {
+    p.nodes[id.to_u64()].clone() is .PatIdent(_)
+}
+
+/// Prints a pattern; plain names print as the bare name.
+priv fn Program.write_pattern(p: Program, mut out: str, id: u32) {
+    if p.nodes[id.to_u64()].clone() is .PatIdent(n) {
+        out.push(n)
+        return
+    }
+    p.write(mut out, id)
 }

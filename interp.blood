@@ -418,7 +418,7 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     it.rt.objects[o.to_u64()].is_constructor = !arrow
     let fname = if name.is_empty() { f.name.clone() } else { name.clone() }
     it.rt.define(o, "name", Property { value: it.rt.intern(fname), writable: false, enumerable: false })
-    it.rt.define(o, "length", Property { value: .Num(f.params.len().to_f64()), writable: false, enumerable: false })
+    it.rt.define(o, "length", Property { value: .Num(params_length(f.params).to_f64()), writable: false, enumerable: false })
     if !arrow {
         let proto = it.rt.new_object(.Some(it.rt.object_proto))
         it.rt.define(proto, "constructor", Property { value: .Obj(o), enumerable: false })
@@ -466,27 +466,32 @@ priv fn Interp.call_user<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         .FunctionExpr(g) => g,
         _ => Func { body: f.node },
     }
-    let env = it.rt.new_env(.Some(f.env), true)
+    let fenv = it.rt.new_env(.Some(f.env), true)
+    let env = fenv
     if f.arrow {
         it.rt.envs[env.to_u64()].this_val = .Some(f.lexical_this)
     } else {
         let t = if this_val is .Undefined || this_val is .Null { Value.Obj(it.rt.global) } else { it.box_this(mut host, this_val)? }
         it.rt.envs[env.to_u64()].this_val = .Some(t)
     }
-    for i in 0..func.params.len() {
-        let v = if i < args.len() { args[i] } else { Value.Undefined }
-        it.create_binding(mut host, env, func.params[i], .Mutable, v)
-    }
+    // A separate parameter scope exists only when some parameter has a default.
+    let separate = params_have_default(func.params)
+    let penv = if separate { it.rt.new_env(.Some(fenv), false) } else { fenv }
+    if separate { it.predeclare_params(mut host, func.params, penv) }
     if !f.arrow {
         let a = it.make_arguments(mut host, args)
-        if !it.rt.envs[env.to_u64()].vars.contains("arguments") {
-            it.create_binding(mut host, env, "arguments", .Mutable, a)
+        if !it.rt.envs[penv.to_u64()].vars.contains("arguments") {
+            it.create_binding(mut host, penv, "arguments", .Mutable, a)
         }
     }
+    it.bind_params(mut host, func.params, args, penv)?
+    let benv = if separate { it.rt.new_env(.Some(penv), true) } else { fenv }
     let result = if func.expression_body {
-        it.eval_expr(mut host, func.body, env)?
+        it.eval_expr(mut host, func.body, benv)?
+    } else if separate {
+        it.run_function_body_params(mut host, func.body, benv, penv)?
     } else {
-        it.run_function_body(mut host, func.body, env)?
+        it.run_function_body(mut host, func.body, benv)?
     }
     it.src = saved
     let _ = fo
@@ -573,7 +578,13 @@ priv fn collect_vars_node(prog: Program, id: u32, mut out: Vec<str>) {
     match prog.node(id) {
         .VarDecl { kind, decls } => {
             if kind == .Var {
-                for d in decls { out.push(d.name.clone()) }
+                for d in decls {
+                    if d.name.is_empty() {
+                        pattern_bound_names(prog, d.target, mut out)
+                    } else {
+                        out.push(d.name.clone())
+                    }
+                }
             }
         },
         .Block(s) => collect_vars(prog, s, mut out),
@@ -625,7 +636,15 @@ pub fn Interp.hoist<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmt
         if it.node(mut host, s) is .VarDecl { kind, decls } {
             if kind != .Var {
                 for d in decls {
-                    it.create_binding(mut host, lex, d.name, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+                    let names: Vec<str> = []
+                    if d.name.is_empty() {
+                        pattern_bound_names(it.rt.progs[it.src.to_u64()], d.target, mut names)
+                    } else {
+                        names.push(d.name.clone())
+                    }
+                    for n in names {
+                        it.create_binding(mut host, lex, n, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+                    }
                 }
             }
         }
