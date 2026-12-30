@@ -1,7 +1,7 @@
 # sangre-js design
 
-Status: draft for Stage 1. The DOM binding section is a proposal only
-(draft, pending agreement with the Sangre browser lead).
+Status: draft for Stage 1. The DOM binding section follows the interface
+agreed with Sangre.
 
 sangre-js is the JavaScript engine for the Sangre browser. It is written in
 Blood (toolchain 0.0.26) and built from scratch.
@@ -75,18 +75,19 @@ step limit.
    environment, pending timers and promise reactions, and host handles that
    Sangre keeps (for example wrapper objects for DOM nodes, and event
    listener functions). A DOM wrapper stays rooted while its node is
-   attached to the document or has listeners, so script can find it again
-   through the DOM; Sangre tells the engine when a node is destroyed, and the
-   engine then drops that root.
+   connected to the document or has listeners, so script can find it again
+   through the DOM. Sangre tells the engine about destroyed nodes with
+   `nodes_destroyed`, and the engine then drops those wrappers and listeners.
 2. Mark: walk from the roots, following object properties, prototypes,
    array elements, closure environments and parent environments. Each arena
    entry gets a mark bit.
 3. Sweep: unmarked entries become free slots on a free list and their handles
    are reused. Handles are plain indices, so reuse does not move anything.
 
-Callbacks the host holds for later (timer callbacks, event listeners, fetch
-completions) are kept alive by the engine as roots until the host reports
-they are no longer needed, so Sangre never has to manage JS roots itself.
+Callbacks Sangre holds for later (timer and frame callbacks) are kept alive
+by the engine as roots until Sangre calls `release_callback`, so Sangre never
+has to manage JS roots itself. Sangre never holds a raw heap handle: `eval`
+returns a copied `Out` value.
 
 Tuning (when to collect, generational collection, incremental marking) is
 Stage 2 work and will be measured, not assumed.
@@ -117,47 +118,51 @@ is compiled to a flat instruction list per function, run by a loop over an
 operand stack. The value representation and heap do not change, so the switch
 only replaces the evaluator.
 
-## 4. Proposed DOM binding interface
+## 4. DOM binding interface
 
-**Draft, pending agreement with the Sangre browser lead.**
+**Agreed with Sangre.**
 
-The Sangre lead is writing the shared interface as
-`docs/dom-binding-interface.md` in the sangre repo. That file did not exist
-yet when this was written; once it does, this section will be aligned with it
-and will point to it. Until then, this section follows the engine constraints
-agreed so far.
+The authoritative interface is
+[docs/dom-binding-interface.md](https://github.com/port1991/sangre/blob/main/docs/dom-binding-interface.md)
+in the sangre repo. This section only summarizes it. If the two differ, that
+document wins. The DOM layer is not implemented in this slice.
 
-Sangre's DOM today is `sangre.html.Doc { nodes: Vec<Node> }`, an arena whose
-nodes are addressed by `u64` index (0 is the root). Layout items carry their
-DOM node, and `Page.hit(x, y)` maps a point to a node. Sangre runs no
-JavaScript yet.
+Summary:
 
-Agreed constraints and how the engine meets them:
+1. **Sangre owns the DOM.** The engine sees opaque `NodeId { index, generation }`
+   handles and copied data. A stale id fails with `HostError.Stale`, which the
+   engine turns into a JavaScript exception. There is one wrapper object per
+   `NodeId` per realm.
+2. **`trait Host`, passed per call.** Blood has no trait objects, so instead of
+   a service, each engine entry point is generic over `H: Host` and takes
+   `mut host: H`. The realm does not store the host. `Host` and the shared
+   types live in sangre-js; Sangre implements `Host`, and engine tests use a
+   fake. Host calls are synchronous, cover tree queries, mutation, attributes,
+   form state, style and layout reads, and never re-enter JavaScript.
+3. **Engine API: one realm per page.** `create_realm`, `eval` (a classic
+   script, no microtasks), `run_microtasks`, `queue_task`, `run_task` (one
+   task, then microtasks), `dispatch_event(NodeId, event)`,
+   `nodes_destroyed`, `release_callback`, `set_limits`, `heap_stats` and
+   `collect`. Timers, frames and fetch only record work in Sangre; when they
+   finish, Sangre calls `queue_task` with a `Task` (`Timer`, `Frame`,
+   `FetchDone`, `Event`).
+4. **Limits.** `Limits { heap_bytes, steps_per_task, max_call_depth, max_queued_tasks }`.
+   Going over `heap_bytes` triggers a collection; if still over, the task ends
+   with `Aborted`.
+5. **GC and node lifetime.** A wrapper is rooted while its node is connected or
+   has listeners. Wrappers of detached nodes without listeners can be
+   collected, and `collect` reports them in `Collected.released` so Sangre can
+   destroy detached subtrees. `nodes_destroyed` drops wrappers and listeners.
+6. **Dirty state and layout live in Sangre.** Mutations mark nodes dirty inside
+   Sangre. Layout is lazy: at the next frame, or synchronously when script
+   reads geometry through `metrics` or `computed_style`. The engine does not
+   report dirty state back.
 
-1. **Sangre owns nodes.** The engine never stores or copies the tree. It sees
-   each node as an opaque, stable `NodeId` that carries a generation counter,
-   so an id for a destroyed node cannot silently name a reused slot.
-2. **One wrapper per NodeId per realm.** The engine keeps a map from
-   `NodeId` to its JS wrapper object, so two accesses to the same node give
-   the same object (`a === b`).
-3. **GC and wrappers.** The engine's tracing GC keeps a wrapper rooted while
-   its node is attached or has listeners. Sangre tells the engine when a node
-   is destroyed; the engine drops the root and marks the wrapper's id stale,
-   so later use fails cleanly.
-4. **Synchronous host calls** for tree, attribute and style reads, and for
-   mutation. Mutations mark layout dirty.
-5. **Asynchronous completion by queued tasks.** `fetch` and timers do not
-   block or call back directly: Sangre finishes the work and queues a task,
-   and the engine runs it later through `run_task`.
-6. **Engine API: one realm per page**, with `eval`, `run_microtasks`,
-   `run_task`, `dispatch_event(NodeId, event)`, and memory limits. Sangre
-   drives the loop: run script, drain microtasks, run queued tasks, dispatch
-   input events.
-7. **Lazy layout with dirty marking.** Script reads that need geometry make
-   Sangre lay out if the tree is dirty; otherwise layout waits until the next
-   paint.
+Pending additions from our side, to agree with the Sangre lead:
 
-The host side is a Blood `service` defined by the engine, with a `layer`
-written by Sangre over its `Doc`, and a fake layer for engine tests. Only
-ids and plain data cross the boundary. Exact operation names and signatures
-will follow the shared interface document.
+- A `Task.Script` variant, so a script that arrives later (for example an
+  external script Sangre finished fetching) can be queued and run as a task.
+- `on*` attribute handlers (`onclick` and similar), compiled lazily by the
+  engine from the attribute text read through `Host.attr`.
+- `Collected.released` reported per node, so Sangre knows exactly which
+  detached nodes lost their last wrapper.
