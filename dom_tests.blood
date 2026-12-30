@@ -1,0 +1,203 @@
+namespace sangre_js
+
+fn page_with_button() -> FakeHost {
+    let h = FakeHost.new_page()
+    let body = h.body_index()
+    let _ = h.add_element(body, "button", "btn", "Count")
+    let _ = h.add_element(body, "p", "out", "")
+    let _ = h.add_element(body, "ul", "list", "")
+    let inp = h.add_element(body, "input", "name", "")
+    h.nodes[inp.to_u64()].attrs.push(("value", "Ada"))
+    h
+}
+
+fn run_dom(src: str) -> (Realm, FakeHost, sangre_js.binding.Completion) {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let c = r.eval(mut h, src, "test")
+    let _ = r.run_microtasks(mut h)
+    (r, h, c)
+}
+
+fn output_of(r: Realm) -> str {
+    let s = ""
+    for l in r.output() { s.push(l); s.push("\n") }
+    s
+}
+
+fn click(mut r: Realm, mut h: FakeHost, id: str) -> sangre_js.binding.Dispatched {
+    let n = h.by_id(id)
+    if n is .Some(t) {
+        return r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+    }
+    sangre_js.binding.Dispatched {}
+}
+
+test "dom window and document" {
+    let (r, h, c) = run_dom("console.log(window === globalThis, document.body.tagName, document.getElementById('btn').textContent, document.querySelector('#out') === document.getElementById('out'), document.querySelectorAll('button, p').length)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "true BODY Count true 2\n"
+}
+
+test "dom create and append" {
+    let (r, h, c) = run_dom("var li = document.createElement('li'); li.textContent = 'milk'; li.className = 'item'; document.getElementById('list').appendChild(li); var ul = document.getElementById('list'); console.log(ul.children.length, ul.firstChild.textContent, ul.innerHTML, li.parentNode === ul, li.matches('.item'))")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "1 milk <li class=\"item\">milk</li> true true\n"
+}
+
+test "dom wrapper identity" {
+    let (r, h, c) = run_dom("var a = document.getElementById('btn'); var b = document.querySelector('button'); console.log(a === b, a.parentNode === document.body, document.body.firstChild === a)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "true true true\n"
+}
+
+test "dom attributes style classList" {
+    let (r, h, c) = run_dom("var b = document.getElementById('btn'); b.setAttribute('data-x', '1'); b.style.backgroundColor = 'red'; b.style.color = 'blue'; b.classList.add('a'); b.classList.add('b'); b.classList.toggle('a'); console.log(b.getAttribute('data-x'), b.style.backgroundColor, b.getAttribute('style'), b.className, b.classList.contains('b'), b.id)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "1 red background-color: red; color: blue; b true btn\n"
+}
+
+test "dom form value and checked" {
+    let (r, h, c) = run_dom("var i = document.getElementById('name'); console.log(i.value); i.value = 'Bob'; i.checked = true; console.log(i.value, i.checked)")
+    let _ = c
+    let n = h.by_id("name")
+    if n is .Some(id) { assert h.nodes[id.index.to_u64()].value is .Some("Bob") }
+    assert output_of(r) == "Ada\nBob true\n"
+}
+
+test "dom innerHTML and remove" {
+    let (r, h, c) = run_dom("var ul = document.getElementById('list'); ul.innerHTML = '<li>a</li><li class=\"x\">b</li>'; console.log(ul.children.length, ul.children[1].className, ul.textContent); ul.children[0].remove(); console.log(ul.children.length, ul.textContent)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "2 x ab\n1 b\n"
+}
+
+test "dom click counter" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let c = r.eval(mut h, "var n = 0; document.getElementById('btn').addEventListener('click', function () { n++; document.getElementById('out').textContent = 'clicks: ' + n })", "test")
+    assert c is .Value(_)
+    let _ = click(mut r, mut h, "btn")
+    let _ = click(mut r, mut h, "btn")
+    let n = h.by_id("out")
+    if n is .Some(id) { assert h.text_of(id.index) == "clicks: 2" }
+    assert h.listener_count == 1
+}
+
+test "dom bubbling order and stop" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let c = r.eval(mut h, "var log = []; var btn = document.getElementById('btn'); document.body.addEventListener('click', function (e) { log.push('body capture ' + (e.target === btn)) }, true); document.body.addEventListener('click', function () { log.push('body bubble') }); btn.addEventListener('click', function (e) { log.push('btn ' + e.currentTarget.id + ' ' + e.eventPhase) }); btn.addEventListener('click', function (e) { log.push('once'); e.stopPropagation() }, { once: true });", "test")
+    assert c is .Value(_)
+    let _ = click(mut r, mut h, "btn")
+    let _ = click(mut r, mut h, "btn")
+    let c2 = r.eval(mut h, "console.log(log.join('|'))", "test")
+    assert c2 is .Value(_)
+    assert output_of(r) == "body capture true|btn btn 2|once|body capture true|btn btn 2|body bubble\n"
+}
+
+test "dom preventDefault" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let _ = r.eval(mut h, "document.getElementById('btn').addEventListener('click', function (e) { e.preventDefault() })", "test")
+    let d = click(mut r, mut h, "btn")
+    assert d.default_prevented
+    let d2 = click(mut r, mut h, "out")
+    assert !d2.default_prevented
+}
+
+test "dom inline onclick handler" {
+    let h = page_with_button()
+    let btn = h.by_id("btn")
+    if btn is .Some(b) { h.nodes[b.index.to_u64()].attrs.push(("onclick", "this.textContent = 'clicked ' + event.type")) }
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let _ = click(mut r, mut h, "btn")
+    let assert .Some(b) = btn
+    assert h.text_of(b.index) == "clicked click"
+}
+
+test "dom script dispatchEvent" {
+    let (r, h, c) = run_dom("var seen = ''; document.body.addEventListener('ping', function (e) { seen = e.type + ':' + e.isTrusted }); var ok = document.getElementById('btn').dispatchEvent(new Event('ping')); console.log(seen, ok)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "ping:false true\n"
+}
+
+test "dom timers and microtasks" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let c = r.eval(mut h, "console.log('start'); setTimeout(function () { document.getElementById('out').textContent = 'later' }, 10); queueMicrotask(function () { console.log('micro') }); Promise.resolve(1).then(function (v) { console.log('promise', v) }); console.log('end')", "test")
+    assert c is .Value(_)
+    assert output_of(r) == "start\nend\n"
+    let _ = r.run_microtasks(mut h)
+    assert output_of(r) == "start\nend\nmicro\npromise 1\n"
+    let errs = drive(mut r, mut h, 20)
+    assert errs.len() == 0
+    let n = h.by_id("out")
+    if n is .Some(id) { assert h.text_of(id.index) == "later" }
+}
+
+test "dom interval cleared" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let _ = r.eval(mut h, "var k = 0; var id = setInterval(function () { k++; if (k == 3) clearInterval(id) }, 5)", "test")
+    let _ = drive(mut r, mut h, 30)
+    let c = r.eval(mut h, "console.log(k)", "test")
+    assert c is .Value(_)
+    assert output_of(r) == "3\n"
+}
+
+test "dom fetch and promise" {
+    let h = page_with_button()
+    h.canned.push(("/data.json", 200, "{\"name\":\"sangre\"}"))
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let _ = r.eval(mut h, "fetch('/data.json').then(function (r) { console.log(r.status, r.ok); return r.json() }).then(function (j) { document.getElementById('out').textContent = j.name }).catch(function (e) { console.log('err', e) }); fetch('/missing').then(function (r) { console.log('unexpected') }, function (e) { console.log('failed', e.name) })", "test")
+    let errs = drive(mut r, mut h, 20)
+    assert errs.len() == 0
+    assert output_of(r) == "200 true\nfailed NetworkError\n"
+    let n = h.by_id("out")
+    if n is .Some(id) { assert h.text_of(id.index) == "sangre" }
+}
+
+test "dom stale node throws" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    let _ = r.eval(mut h, "var b = document.getElementById('btn')", "test")
+    let n = h.by_id("btn")
+    if n is .Some(id) {
+        h.destroy(id.index)
+        r.nodes_destroyed([id])
+    }
+    let c = r.eval(mut h, "try { b.textContent } catch (e) { console.log('caught', e.name) }", "test")
+    assert c is .Value(_)
+    assert output_of(r) == "caught InvalidStateError\n"
+}
+
+test "dom task script and queue count" {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    r.queue_task(sangre_js.binding.Task.Script { source: "console.log('script task'); queueMicrotask(function () { console.log('after') })", origin: "x" })?
+    r.queue_task(sangre_js.binding.Task.Script { source: "console.log('second')", origin: "x" })?
+    let t1 = r.run_task(mut h)
+    assert t1.ran && t1.queued == 1 && t1.errors.len() == 0
+    let t2 = r.run_task(mut h)
+    assert t2.ran && t2.queued == 0
+    let t3 = r.run_task(mut h)
+    assert !t3.ran
+    assert output_of(r) == "script task\nafter\nsecond\n"
+    let s = r.heap_stats()
+    assert s.wrappers >= 1
+    let col = r.collect(h)
+    assert col.released.len() == 0
+}
+
+test "dom metrics" {
+    let (r, h, c) = run_dom("var b = document.getElementById('btn'); var r = b.getBoundingClientRect(); console.log(b.offsetWidth, r.width, r.height, r.left)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "110 110 20 8\n"
+}

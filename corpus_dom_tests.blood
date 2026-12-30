@@ -1,0 +1,123 @@
+namespace sangre_js
+
+/// Runs every corpus/dom/*.js file against the fake host.
+///
+/// Directive comments at the top of a script drive the page:
+///   // click: <id>      dispatch a click on the element with that id
+///   // input: <id>=<v>  set the form value of an element
+///   // drive            run timers and fetches until idle
+/// Lines "dom: <html>" in the .expected file check the serialized body children.
+/// Prints one line per case and a summary, and fails if any case fails.
+test "corpus dom" {
+    provide { std.sys.Host } {
+        let names = std.sys.Fs.list("corpus/dom")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let report = ""
+        for f in files {
+            let path = "corpus/dom/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let epath = path[0..path.len() - 3].clone()
+            epath.push(".expected")
+            let etext = std.sys.Fs.read_text(epath)?
+            let h = FakeHost.new_page()
+            let body = h.body_index()
+            let _ = h.add_element(body, "button", "btn", "Count")
+            let _ = h.add_element(body, "p", "out", "")
+            let _ = h.add_element(body, "ul", "list", "")
+            let inp = h.add_element(body, "input", "name", "")
+            h.nodes[inp.to_u64()].attrs.push(("value", "Ada"))
+            let _ = h.add_element(body, "button", "add", "Add")
+            let _ = h.add_element(body, "button", "greet", "Greet")
+            h.canned.push(("/todos.json", 200, "[\"one\", \"two\"]"))
+            let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+            let c = r.eval(mut h, text, f)
+            let got = ""
+            if c is .Thrown(e) {
+                got.push("throws: ")
+                got.push(e.name)
+                got.push(": ")
+                got.push(e.message)
+                got.push("\n")
+            }
+            let _ = r.run_microtasks(mut h)
+            for line in text.split("\n") {
+                let l = line.trim()
+                if l.starts_with("// click: ") {
+                    let id = l[10..l.len()].trim().clone()
+                    if h.by_id(id) is .Some(t) {
+                        let d = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+                        let _ = d
+                    }
+                    let _ = r.run_microtasks(mut h)
+                } else if l.starts_with("// input: ") {
+                    let spec = l[10..l.len()].trim().clone()
+                    let eq = 0
+                    for i in 0..spec.len() { if spec[i..i + 1] == "=" { eq = i; break } }
+                    let id = spec[0..eq].clone()
+                    let v = spec[eq + 1..spec.len()].clone()
+                    if h.by_id(id) is .Some(t) { h.nodes[t.index.to_u64()].value = .Some(v) }
+                } else if l == "// drive" {
+                    let _ = drive(mut r, mut h, 50)
+                }
+            }
+            let _ = r.run_microtasks(mut h)
+            for o in r.output() { got.push(o); got.push("\n") }
+            for child in h.nodes[body.to_u64()].children {
+                if h.nodes[child.to_u64()].kind is .Element {
+                    got.push("dom: ")
+                    got.push(h.serialize_node(child, true))
+                    got.push("\n")
+                }
+            }
+            // keep only dom lines that the expected file mentions? No: compare console part and listed dom lines.
+            let ok = dom_matches(got, etext)
+            if ok { passed = passed + 1 } else { failed = failed + 1 }
+            report.push(if ok { "PASS " } else { "FAIL " })
+            report.push(f)
+            if !ok {
+                report.push("\n  expected:\n")
+                report.push(etext)
+                report.push("  got:\n")
+                report.push(got)
+            }
+            report.push("\n")
+        }
+        report.push("corpus/dom: ")
+        std.text.push_u64(mut report, passed)
+        report.push(" passed, ")
+        std.text.push_u64(mut report, failed)
+        report.push(" failed, ")
+        std.text.push_u64(mut report, passed + failed)
+        report.push(" total\n")
+        dbg(report)
+        assert files.len() > 0
+        assert failed == 0
+    }
+}
+
+/// Console lines must match exactly; each expected "dom:" line must appear in the output.
+priv fn dom_matches(got: str, want: str) -> bool {
+    let g: Vec<str> = []
+    let gd: Vec<str> = []
+    for l in got.split("\n") {
+        if l.starts_with("dom: ") { gd.push(l.clone()) } else if l != "" { g.push(l.clone()) }
+    }
+    let w: Vec<str> = []
+    let wd: Vec<str> = []
+    for l in want.split("\n") {
+        if l.starts_with("dom: ") { wd.push(l.clone()) } else if l != "" { w.push(l.clone()) }
+    }
+    if g.len() != w.len() { return false }
+    for i in 0..g.len() { if g[i] != w[i] { return false } }
+    for d in wd {
+        if !gd.contains(d) { return false }
+    }
+    true
+}

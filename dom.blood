@@ -32,6 +32,7 @@ pub struct TimerRec {
     pub cleared: bool = false,
 }
 
+@derive(Copy)
 pub struct FetchRec {
     pub id: sangre_js.binding.RequestId,
     pub promise: u32,

@@ -4,6 +4,24 @@ namespace sangre_js
 /// Usage: sangre-js <file.js>
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "--api-check" {
+        // Keeps the Engine API reachable for lint; Sangre calls it as a library.
+        let h = NoHost {}
+        let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: args[1].clone() })
+        let _ = r.run_microtasks(mut h)
+        let d = h.document()
+        let _ = r.dispatch_event(mut h, d, sangre_js.binding.Event { kind: "load" })
+        r.nodes_destroyed([])
+        let _ = r.heap_stats()
+        let _ = r.collect(h)
+        let _ = r.output()
+        let f = FakeHost.new_page()
+        let b = f.body_index()
+        let e = f.add_element(b, "div", "x", "")
+        f.destroy(e)
+        let _ = drive(mut r, mut f, 1)
+        return 0
+    }
     if args.len() != 1 {
         std.sys.Stdio.eprintln("usage: sangre-js <file.js>")
         return 2

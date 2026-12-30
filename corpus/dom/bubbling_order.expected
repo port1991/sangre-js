@@ -1,0 +1,1 @@
+order: window > body-capture > button:click > body-bubble > window-bubble

@@ -82,8 +82,7 @@ pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             let r = try { host.listener_added(target, kind, sangre_js.binding.ListenerOpts { capture, once, passive })? }
             if r is .Err(e) { fail it.host_fail(mut host, e) }
         } else {
-            let found = false
-            for i in 0..it.rt.dom.listeners.len() {
+            let found = for i in 0..it.rt.dom.listeners.len() {
                 let same = false
                 let l_removed = it.rt.dom.listeners[i].removed
                 let l_inline = it.rt.dom.listeners[i].inline
@@ -96,10 +95,9 @@ pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
                 }
                 if same {
                     it.rt.dom.listeners[i].removed = true
-                    found = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if found {
                 let r = try { host.listener_removed(target, kind, sangre_js.binding.ListenerOpts { capture })? }
                 if r is .Err(e) { fail it.host_fail(mut host, e) }

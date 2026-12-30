@@ -311,7 +311,7 @@ pub fn Interp.make_response<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     let _ = host
     let o = it.rt.new_object(.Some(it.rt.dom.response_proto))
     it.rt.objects[o.to_u64()].class = .Response
-    let body = utf8_decode(r.body.clone())
+    let body = utf8_decode(r.body)
     it.rt.define(o, "__body", Property { value: it.rt.intern(body), enumerable: false })
     it.rt.define(o, "__status", Property { value: .Num(r.status.to_f64()), enumerable: false })
     it.rt.define(o, "__url", Property { value: it.rt.intern(r.url), enumerable: false })

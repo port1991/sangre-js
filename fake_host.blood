@@ -1,0 +1,372 @@
+namespace sangre_js
+
+pub struct FakeNode {
+    pub generation: u32 = 0,
+    pub alive: bool = true,
+    pub kind: sangre_js.binding.NodeKind = .Element,
+    pub tag: str = "",
+    pub text: str = "",
+    pub parent: Option<u32> = .None,
+    pub children: Vec<u32> = [],
+    pub attrs: Vec<(str, str)> = [],
+    pub value: Option<str> = .None,
+    pub checked: bool = false,
+}
+
+@derive(Copy)
+pub struct FakeTimer {
+    pub id: u64,
+    pub cb: sangre_js.binding.CallbackId,
+    pub due: f64,
+    pub delay: f64,
+    pub repeat: bool = false,
+    pub frame: bool = false,
+    pub cleared: bool = false,
+    pub queued: bool = false,
+}
+
+pub struct FakeFetch {
+    pub id: u64,
+    pub url: str,
+    pub status: u16 = 200,
+    pub body: str = "",
+    pub fail: bool = false,
+    pub delivered: bool = false,
+}
+
+/// In-memory Host for tests: a node tree, timers, and canned fetch responses.
+pub struct FakeHost {
+    pub nodes: Vec<FakeNode> = [],
+    pub timers: Vec<FakeTimer> = [],
+    pub fetches: Vec<FakeFetch> = [],
+    pub canned: Vec<(str, u16, str)> = [],
+    pub now: f64 = 0.0,
+    pub next_timer: u64 = 1,
+    pub next_request: u64 = 1,
+    pub log: Vec<str> = [],
+    pub listener_count: u64 = 0,
+}
+
+pub fn FakeHost.new_page() -> FakeHost {
+    let h = FakeHost {}
+    h.nodes.push(FakeNode { kind: .Document, tag: "#document" })
+    let html = h.alloc(FakeNode { kind: .Element, tag: "html", parent: .Some(0) })
+    h.nodes[0].children.push(html)
+    let head = h.alloc(FakeNode { kind: .Element, tag: "head", parent: .Some(html) })
+    h.nodes[html.to_u64()].children.push(head)
+    let body = h.alloc(FakeNode { kind: .Element, tag: "body", parent: .Some(html) })
+    h.nodes[html.to_u64()].children.push(body)
+    h
+}
+
+pub fn FakeHost.alloc(mut h: FakeHost, move n: FakeNode) -> u32 {
+    h.nodes.push(move n)
+    (h.nodes.len() - 1).to_u32()
+}
+
+pub fn FakeHost.id_of(h: FakeHost, i: u32) -> sangre_js.binding.NodeId {
+    sangre_js.binding.NodeId { index: i, generation: h.nodes[i.to_u64()].generation }
+}
+
+pub fn FakeHost.slot(h: FakeHost, n: sangre_js.binding.NodeId) -> u32 fails { sangre_js.binding.HostError } {
+    if n.index.to_u64() < h.nodes.len() {
+        let nd = h.nodes[n.index.to_u64()]
+        if nd.alive && nd.generation == n.generation { return n.index }
+    }
+    fail sangre_js.binding.HostError.Stale { node: n }
+}
+
+pub fn FakeHost.body_index(h: FakeHost) -> u32 {
+    for i in 0..h.nodes.len() {
+        if h.nodes[i].tag == "body" { return i.to_u32() }
+    }
+    0
+}
+
+/// Adds an element with optional id and text under parent index.
+pub fn FakeHost.add_element(mut h: FakeHost, parent: u32, tag: str, id: str, text: str) -> u32 {
+    let e = h.alloc(FakeNode { kind: .Element, tag: tag.clone(), parent: .Some(parent) })
+    if id != "" { h.nodes[e.to_u64()].attrs.push(("id", id.clone())) }
+    if text != "" {
+        let t = h.alloc(FakeNode { kind: .Text, text: text.clone(), parent: .Some(e) })
+        h.nodes[e.to_u64()].children.push(t)
+    }
+    h.nodes[parent.to_u64()].children.push(e)
+    e
+}
+
+pub fn FakeHost.destroy(mut h: FakeHost, i: u32) {
+    h.nodes[i.to_u64()].alive = false
+    h.nodes[i.to_u64()].generation = h.nodes[i.to_u64()].generation + 1
+}
+
+fn fake_attr(n: FakeNode, name: str) -> Option<str> {
+    for (k, v) in n.attrs { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn FakeHost.text_of(h: FakeHost, i: u32) -> str {
+    let n = h.nodes[i.to_u64()]
+    if n.kind == .Text || n.kind == .Comment { return n.text.clone() }
+    let out = ""
+    for c in n.children { out.push(h.text_of(c)) }
+    out
+}
+
+fn escape_text(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+pub fn FakeHost.serialize_node(h: FakeHost, i: u32, outer: bool) -> str {
+    let n = h.nodes[i.to_u64()]
+    let inner = ""
+    if n.kind == .Text { return escape_text(n.text) }
+    for c in n.children { inner.push(h.serialize_node(c, true)) }
+    if !outer || n.kind == .Document || n.kind == .Fragment { return inner }
+    let open = "<"
+    open.push(n.tag)
+    for (k, v) in n.attrs {
+        open.push(" ")
+        open.push(k)
+        open.push("=\"")
+        open.push(v.replace("\"", "&quot;"))
+        open.push("\"")
+    }
+    open.push(">")
+    if n.tag == "input" || n.tag == "br" || n.tag == "img" || n.tag == "hr" { return open }
+    open.push(inner)
+    open.push("</")
+    open.push(n.tag)
+    open.push(">")
+    open
+}
+
+fn decode_entities(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// Minimal HTML fragment parser: elements, attributes, text, nesting.
+pub fn FakeHost.parse_fragment(mut h: FakeHost, html: str) -> Vec<u32> {
+    let roots: Vec<u32> = []
+    let stack: Vec<u32> = []
+    let i: u64 = 0
+    let text = ""
+    while i < html.len() {
+        let c = html[i..i + 1].clone()
+        if c == "<" {
+            if text != "" {
+                let t = h.alloc(FakeNode { kind: .Text, text: decode_entities(text) })
+                if stack.len() > 0 { h.attach(stack[stack.len() - 1], t) } else { roots.push(t) }
+                text = ""
+            }
+            let j = i + 1
+            while j < html.len() && html[j..j + 1] != ">" { j = j + 1 }
+            let tag_src = html[i + 1..j].trim().clone()
+            i = j + 1
+            if tag_src.starts_with("/") {
+                if stack.len() > 0 {
+                    let ns: Vec<u32> = []
+                    for si in 0..stack.len() - 1 { ns.push(stack[si]) }
+                    stack = ns
+                }
+                continue
+            }
+            let self_close = tag_src.ends_with("/")
+            let parts = split_tag(tag_src)
+            let e = h.alloc(FakeNode { kind: .Element, tag: lower(parts.0) })
+            for a in parts.1 { h.nodes[e.to_u64()].attrs.push(a.clone()) }
+            if stack.len() > 0 { h.attach(stack[stack.len() - 1], e) } else { roots.push(e) }
+            let tn = lower(parts.0)
+            if !self_close && tn != "br" && tn != "input" && tn != "img" && tn != "hr" { stack.push(e) }
+        } else {
+            text.push(c)
+            i = i + 1
+        }
+    }
+    if text != "" {
+        let t = h.alloc(FakeNode { kind: .Text, text: decode_entities(text) })
+        if stack.len() > 0 { h.attach(stack[stack.len() - 1], t) } else { roots.push(t) }
+    }
+    roots
+}
+
+pub fn FakeHost.attach(mut h: FakeHost, parent: u32, child: u32) {
+    h.nodes[child.to_u64()].parent = .Some(parent)
+    h.nodes[parent.to_u64()].children.push(child)
+}
+
+fn split_tag(s: str) -> (str, Vec<(str, str)>) {
+    let name = ""
+    let attrs: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < s.len() && s[i..i + 1] != " " && s[i..i + 1] != "/" { name.push(s[i..i + 1]); i = i + 1 }
+    while i < s.len() {
+        while i < s.len() && (s[i..i + 1] == " " || s[i..i + 1] == "/") { i = i + 1 }
+        if i >= s.len() { break }
+        let k = ""
+        while i < s.len() && s[i..i + 1] != "=" && s[i..i + 1] != " " { k.push(s[i..i + 1]); i = i + 1 }
+        let v = ""
+        if i < s.len() && s[i..i + 1] == "=" {
+            i = i + 1
+            if i < s.len() && (s[i..i + 1] == "\"" || s[i..i + 1] == "'") {
+                let q = s[i..i + 1].clone()
+                i = i + 1
+                while i < s.len() && s[i..i + 1] != q { v.push(s[i..i + 1]); i = i + 1 }
+                i = i + 1
+            } else {
+                while i < s.len() && s[i..i + 1] != " " { v.push(s[i..i + 1]); i = i + 1 }
+            }
+        }
+        if k != "" { attrs.push((lower(k), decode_entities(v))) }
+    }
+    (name, attrs)
+}
+
+/// Selector support: comma lists of compound selectors with descendant and child combinators.
+/// A compound is a tag, *, #id, .class, [attr] or [attr=value].
+fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if c == ',' { out.push(cur.trim().clone()); cur = "" } else { cur.push_char(c) }
+    }
+    out.push(cur.trim().clone())
+    out
+}
+
+pub fn FakeHost.matches_compound(h: FakeHost, i: u32, comp: str) -> bool {
+    let n = h.nodes[i.to_u64()]
+    if n.kind != .Element { return false }
+    let j: u64 = 0
+    let tok = ""
+    let kind = "tag"
+    let check = true
+    // scan
+    let s = comp.clone()
+    if s == "*" { return true }
+    while j <= s.len() {
+        let end = j == s.len()
+        let c = if end { "" } else { s[j..j + 1].clone() }
+        if end || c == "#" || c == "." || c == "[" {
+            if tok != "" {
+                if kind == "tag" { if lower(tok) != n.tag { check = false } }
+                if kind == "id" { if fake_attr(n, "id") != .Some(tok.clone()) { check = false } }
+                if kind == "class" {
+                    let found = false
+                    if fake_attr(n, "class") is .Some(cl) { if class_names(cl).contains(tok) { found = true } }
+                    if !found { check = false }
+                }
+                if kind == "attr" {
+                    let key = tok.clone()
+                    let val: Option<str> = .None
+                    if key.contains("=") {
+                        let eq = find_eq(key)
+                        val = .Some(key[eq + 1..key.len()].clone().replace("\"", "").replace("'", ""))
+                        key = key[0..eq].clone()
+                    }
+                    if key.ends_with("]") { key = key[0..key.len() - 1].clone() }
+                    let a = fake_attr(n, lower(key))
+                    if a is .None { check = false }
+                    if val is .Some(vv) { if a != .Some(vv.clone()) { check = false } }
+                }
+            }
+            tok = ""
+            if c == "#" { kind = "id" }
+            if c == "." { kind = "class" }
+            if c == "[" { kind = "attr" }
+        } else {
+            tok.push(c)
+        }
+        j = j + 1
+    }
+    check
+}
+
+priv fn find_eq(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..i + 1] == "=" { return i }
+        i = i + 1
+    }
+    0
+}
+
+/// Splits a selector into compounds and combinators (' ' or '>').
+fn selector_parts(sel: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let s = sel.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i..i + 1].clone()
+        if c == " " || c == ">" {
+            if cur != "" { out.push(cur.clone()); cur = "" }
+            if c == ">" {
+                if out.len() > 0 && out[out.len() - 1] == " " { out[out.len() - 1] = ">" } else { out.push(">") }
+            } else {
+                if out.len() > 0 && out[out.len() - 1] != ">" && out[out.len() - 1] != " " { out.push(" ") }
+                if out.len() == 0 { }
+            }
+        } else {
+            cur.push(c)
+        }
+        i = i + 1
+    }
+    if cur != "" { out.push(cur) }
+    out
+}
+
+pub fn FakeHost.matches_sel(h: FakeHost, i: u32, sel: str) -> bool {
+    for one in split_commas(sel) {
+        if h.matches_one(i, one) { return true }
+    }
+    false
+}
+
+pub fn FakeHost.matches_one(h: FakeHost, i: u32, sel: str) -> bool {
+    let parts = selector_parts(sel)
+    if parts.len() == 0 { return false }
+    let k = parts.len() - 1
+    if !h.matches_compound(i, parts[k]) { return false }
+    let cur = i
+    while k > 0 {
+        let comb = parts[k - 1]
+        if k < 2 { return false }
+        let comp = parts[k - 2]
+        if comb == ">" {
+            if h.nodes[cur.to_u64()].parent is .Some(p) {
+                if !h.matches_compound(p, comp) { return false }
+                cur = p
+            } else { return false }
+        } else {
+            let found = false
+            let p = h.nodes[cur.to_u64()].parent
+            while p is .Some(pp) {
+                if h.matches_compound(pp, comp) { found = true; cur = pp; break }
+                p = h.nodes[pp.to_u64()].parent
+            }
+            if !found { return false }
+        }
+        k = k - 2
+    }
+    true
+}
+
+pub fn FakeHost.collect_matches(h: FakeHost, root: u32, sel: str, first_only: bool, mut out: Vec<u32>) -> bool {
+    for c in h.nodes[root.to_u64()].children {
+        if h.nodes[c.to_u64()].kind == .Element && h.matches_sel(c, sel) {
+            out.push(c)
+            if first_only { return true }
+        }
+        if h.collect_matches(c, sel, first_only, mut out) { return true }
+    }
+    false
+}
+
+fn valid_selector(s: str) -> bool {
+    if s.trim() == "" { return false }
+    for c in s.chars() {
+        if c == ':' || c == '~' || c == '+' { return false }
+    }
+    true
+}

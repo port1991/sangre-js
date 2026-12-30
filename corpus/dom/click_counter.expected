@@ -1,0 +1,4 @@
+count is now 1 even: false
+count is now 2 even: true
+count is now 3 even: false
+dom: <p id="out" class="">Clicked 3 times</p>

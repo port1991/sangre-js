@@ -1,0 +1,4 @@
+frame at 16
+stopped after 3
+timeout fired, text = tick 3
+dom: <p id="out">tick 3</p>

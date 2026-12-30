@@ -1,0 +1,417 @@
+namespace sangre_js
+
+
+impl sangre_js.binding.Host for FakeHost {
+    fn document(h: FakeHost) -> sangre_js.binding.NodeId { h.id_of(0) }
+    fn is_alive(h: FakeHost, n: sangre_js.binding.NodeId) -> bool {
+        n.index.to_u64() < h.nodes.len() && h.nodes[n.index.to_u64()].alive && h.nodes[n.index.to_u64()].generation == n.generation
+    }
+    fn is_connected(h: FakeHost, n: sangre_js.binding.NodeId) -> bool fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        let cur = i
+        while h.nodes[cur.to_u64()].parent is .Some(p) { cur = p }
+        cur == 0
+    }
+    fn kind(h: FakeHost, n: sangre_js.binding.NodeId) -> sangre_js.binding.NodeKind fails { sangre_js.binding.HostError } {
+        h.nodes[h.slot(n)?.to_u64()].kind
+    }
+    fn tag_name(h: FakeHost, n: sangre_js.binding.NodeId) -> str fails { sangre_js.binding.HostError } {
+        h.nodes[h.slot(n)?.to_u64()].tag.clone()
+    }
+    fn parent(h: FakeHost, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if h.nodes[i.to_u64()].parent is .Some(p) { return .Some(h.id_of(p)) }
+        .None
+    }
+    fn children(h: FakeHost, n: sangre_js.binding.NodeId) -> Vec<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        let out: Vec<sangre_js.binding.NodeId> = []
+        for c in h.nodes[i.to_u64()].children { out.push(h.id_of(c)) }
+        out
+    }
+    fn next_sibling(h: FakeHost, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if h.nodes[i.to_u64()].parent is .Some(p) {
+            let kids = h.nodes[p.to_u64()].children
+            for k in 0..kids.len() {
+                if kids[k] == i && k + 1 < kids.len() { return .Some(h.id_of(kids[k + 1])) }
+            }
+        }
+        .None
+    }
+    fn prev_sibling(h: FakeHost, n: sangre_js.binding.NodeId) -> Option<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if h.nodes[i.to_u64()].parent is .Some(p) {
+            let kids = h.nodes[p.to_u64()].children
+            for k in 0..kids.len() {
+                if kids[k] == i && k > 0 { return .Some(h.id_of(kids[k - 1])) }
+            }
+        }
+        .None
+    }
+    fn text_content(h: FakeHost, n: sangre_js.binding.NodeId) -> str fails { sangre_js.binding.HostError } {
+        h.text_of(h.slot(n)?)
+    }
+    fn by_id(h: FakeHost, id: str) -> Option<sangre_js.binding.NodeId> {
+        if id == "" { return .None }
+        for i in 0..h.nodes.len() {
+            if h.nodes[i].alive && h.nodes[i].kind == .Element && fake_attr(h.nodes[i], "id") is .Some(v) {
+                if v == id {
+                    // connected only
+                    let cur = i.to_u32()
+                    while h.nodes[cur.to_u64()].parent is .Some(p) { cur = p }
+                    if cur == 0 { return .Some(h.id_of(i.to_u32())) }
+                }
+            }
+        }
+        .None
+    }
+    fn query(h: FakeHost, root: sangre_js.binding.NodeId, selector: str, first_only: bool) -> Vec<sangre_js.binding.NodeId> fails { sangre_js.binding.HostError } {
+        let r = h.slot(root)?
+        if !valid_selector(selector) { fail sangre_js.binding.HostError.InvalidSelector { selector: selector.clone() } }
+        let found: Vec<u32> = []
+        let _ = h.collect_matches(r, selector, first_only, mut found)
+        let out: Vec<sangre_js.binding.NodeId> = []
+        for f in found { out.push(h.id_of(f)) }
+        out
+    }
+    fn matches(h: FakeHost, n: sangre_js.binding.NodeId, selector: str) -> bool fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if !valid_selector(selector) { fail sangre_js.binding.HostError.InvalidSelector { selector: selector.clone() } }
+        h.matches_sel(i, selector)
+    }
+    fn serialize(h: FakeHost, n: sangre_js.binding.NodeId, outer: bool) -> str fails { sangre_js.binding.HostError } {
+        h.serialize_node(h.slot(n)?, outer)
+    }
+    fn create_element(mut h: FakeHost, tag: str) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } {
+        if tag == "" { fail sangre_js.binding.HostError.InvalidName { name: tag.clone() } }
+        let i = h.alloc(FakeNode { kind: .Element, tag: lower(tag) })
+        h.id_of(i)
+    }
+    fn create_text(mut h: FakeHost, text: str) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } {
+        let i = h.alloc(FakeNode { kind: .Text, text: text.clone() })
+        h.id_of(i)
+    }
+    fn create_fragment(mut h: FakeHost) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } {
+        let i = h.alloc(FakeNode { kind: .Fragment })
+        h.id_of(i)
+    }
+    fn clone_node(mut h: FakeHost, n: sangre_js.binding.NodeId, deep: bool) -> sangre_js.binding.NodeId fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        let c = h.clone_index(i, deep)
+        h.id_of(c)
+    }
+    fn insert(mut h: FakeHost, parent: sangre_js.binding.NodeId, child: sangre_js.binding.NodeId, before: Option<sangre_js.binding.NodeId>) fails { sangre_js.binding.HostError } {
+        let p = h.slot(parent)?
+        let c = h.slot(child)?
+        // no cycles
+        let cur = p
+        if cur == c { fail sangre_js.binding.HostError.Hierarchy { why: "cannot insert a node into itself" } }
+        while h.nodes[cur.to_u64()].parent is .Some(pp) {
+            if pp == c { fail sangre_js.binding.HostError.Hierarchy { why: "cannot insert an ancestor" } }
+            cur = pp
+        }
+        if h.nodes[p.to_u64()].kind == .Text { fail sangre_js.binding.HostError.Hierarchy { why: "text nodes cannot have children" } }
+        let moving: Vec<u32> = []
+        if h.nodes[c.to_u64()].kind == .Fragment {
+            for k in h.nodes[c.to_u64()].children { moving.push(k) }
+            h.nodes[c.to_u64()].children = []
+        } else {
+            moving.push(c)
+        }
+        for m in moving {
+            if h.nodes[m.to_u64()].parent is .Some(op) {
+                let kids: Vec<u32> = []
+                for k in h.nodes[op.to_u64()].children { if k != m { kids.push(k) } }
+                h.nodes[op.to_u64()].children = kids
+            }
+            h.nodes[m.to_u64()].parent = .None
+        }
+        let pos = h.nodes[p.to_u64()].children.len()
+        if before is .Some(b) {
+            let bi = h.slot(b)?
+            let kids = h.nodes[p.to_u64()].children
+            let found = for k in 0..kids.len() { if kids[k] == bi { pos = k; break true } } else { false }
+            if !found { fail sangre_js.binding.HostError.NotFound { what: "reference node is not a child" } }
+        }
+        let kids = h.nodes[p.to_u64()].children.clone()
+        let next: Vec<u32> = []
+        for k in 0..kids.len() {
+            if k == pos { for m in moving { next.push(m) } }
+            next.push(kids[k])
+        }
+        if pos >= kids.len() { for m in moving { next.push(m) } }
+        h.nodes[p.to_u64()].children = next
+        for m in moving { h.nodes[m.to_u64()].parent = .Some(p) }
+    }
+    fn remove(mut h: FakeHost, parent: sangre_js.binding.NodeId, child: sangre_js.binding.NodeId) fails { sangre_js.binding.HostError } {
+        let p = h.slot(parent)?
+        let c = h.slot(child)?
+        let kids: Vec<u32> = []
+        let found = false
+        for k in h.nodes[p.to_u64()].children {
+            if k == c { found = true } else { kids.push(k) }
+        }
+        if !found { fail sangre_js.binding.HostError.NotFound { what: "node is not a child" } }
+        h.nodes[p.to_u64()].children = kids
+        h.nodes[c.to_u64()].parent = .None
+    }
+    fn set_text_content(mut h: FakeHost, n: sangre_js.binding.NodeId, text: str) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if h.nodes[i.to_u64()].kind == .Text || h.nodes[i.to_u64()].kind == .Comment {
+            h.nodes[i.to_u64()].text = text.clone()
+            return
+        }
+        for c in h.nodes[i.to_u64()].children { h.nodes[c.to_u64()].parent = .None }
+        h.nodes[i.to_u64()].children = []
+        if text != "" {
+            let t = h.alloc(FakeNode { kind: .Text, text: text.clone() })
+            h.attach(i, t)
+        }
+    }
+    fn set_inner_html(mut h: FakeHost, n: sangre_js.binding.NodeId, html: str) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        for c in h.nodes[i.to_u64()].children { h.nodes[c.to_u64()].parent = .None }
+        h.nodes[i.to_u64()].children = []
+        for r in h.parse_fragment(html) { h.attach(i, r) }
+    }
+    fn attr(h: FakeHost, n: sangre_js.binding.NodeId, name: str) -> Option<str> fails { sangre_js.binding.HostError } {
+        fake_attr(h.nodes[h.slot(n)?.to_u64()], name)
+    }
+    fn attrs(h: FakeHost, n: sangre_js.binding.NodeId) -> Vec<(str, str)> fails { sangre_js.binding.HostError } {
+        h.nodes[h.slot(n)?.to_u64()].attrs.clone()
+    }
+    fn set_attr(mut h: FakeHost, n: sangre_js.binding.NodeId, name: str, value: str) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        for k in 0..h.nodes[i.to_u64()].attrs.len() {
+            if h.nodes[i.to_u64()].attrs[k].0 == name {
+                h.nodes[i.to_u64()].attrs[k] = (name.clone(), value.clone())
+                return
+            }
+        }
+        h.nodes[i.to_u64()].attrs.push((name.clone(), value.clone()))
+    }
+    fn remove_attr(mut h: FakeHost, n: sangre_js.binding.NodeId, name: str) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        let next: Vec<(str, str)> = []
+        for a in h.nodes[i.to_u64()].attrs { if a.0 != name { next.push(a.clone()) } }
+        h.nodes[i.to_u64()].attrs = next
+    }
+    fn form_value(h: FakeHost, n: sangre_js.binding.NodeId) -> str fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if h.nodes[i.to_u64()].value is .Some(v) { return v.clone() }
+        if fake_attr(h.nodes[i.to_u64()], "value") is .Some(v) { return v.clone() }
+        if h.nodes[i.to_u64()].tag == "textarea" { return h.text_of(i) }
+        ""
+    }
+    fn set_form_value(mut h: FakeHost, n: sangre_js.binding.NodeId, value: str) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        h.nodes[i.to_u64()].value = .Some(value.clone())
+    }
+    fn checked(h: FakeHost, n: sangre_js.binding.NodeId) -> bool fails { sangre_js.binding.HostError } {
+        h.nodes[h.slot(n)?.to_u64()].checked
+    }
+    fn set_checked(mut h: FakeHost, n: sangre_js.binding.NodeId, on: bool) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        h.nodes[i.to_u64()].checked = on
+    }
+    fn inline_style(h: FakeHost, n: sangre_js.binding.NodeId, prop: str) -> str fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        if fake_attr(h.nodes[i.to_u64()], "style") is .Some(s) {
+            for decl in s.split(";") {
+                let d = decl.trim()
+                let eq = find_colon(d)
+                if eq > 0 && d[0..eq].trim() == prop { return d[eq + 1..d.len()].trim().clone() }
+            }
+        }
+        ""
+    }
+    fn set_inline_style(mut h: FakeHost, n: sangre_js.binding.NodeId, prop: str, value: str) fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        let out = ""
+        let replaced = false
+        if fake_attr(h.nodes[i.to_u64()], "style") is .Some(s) {
+            for decl in s.split(";") {
+                let d = decl.trim()
+                if d == "" { continue }
+                let eq = find_colon(d)
+                if eq > 0 && d[0..eq].trim() == prop {
+                    replaced = true
+                    if value == "" { continue }
+                    out.push(prop)
+                    out.push(": ")
+                    out.push(value)
+                    out.push("; ")
+                } else {
+                    out.push(d)
+                    out.push("; ")
+                }
+            }
+        }
+        if !replaced && value != "" {
+            out.push(prop)
+            out.push(": ")
+            out.push(value)
+            out.push(";")
+        }
+        h.set_attr(n, "style", out.trim())?
+    }
+    fn computed_style(mut h: FakeHost, n: sangre_js.binding.NodeId, prop: str) -> str fails { sangre_js.binding.HostError } {
+        h.inline_style(n, prop)?
+    }
+    fn metrics(mut h: FakeHost, n: sangre_js.binding.NodeId) -> sangre_js.binding.Metrics fails { sangre_js.binding.HostError } {
+        let i = h.slot(n)?
+        // Deterministic fake layout: width 100 + 10 per child element, height 20.
+        let kids: f64 = h.nodes[i.to_u64()].children.len().to_f64()
+        let w = 100.0 + 10.0 * kids
+        sangre_js.binding.Metrics {
+            rect: sangre_js.binding.Rect { x: 8.0, y: 8.0, w, h: 20.0 },
+            offset_width: w, offset_height: 20.0, offset_left: 8.0, offset_top: 8.0,
+            client_width: w, client_height: 20.0, scroll_width: w, scroll_height: 20.0,
+        }
+    }
+    fn mark_dirty(mut h: FakeHost, n: sangre_js.binding.NodeId, level: sangre_js.binding.Dirty) fails { sangre_js.binding.HostError } {
+        let _ = h.slot(n)?
+        let _ = level
+    }
+    fn viewport(h: FakeHost) -> sangre_js.binding.Rect { sangre_js.binding.Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 } }
+    fn scroll_to(mut h: FakeHost, x: f64, y: f64) { let _ = x; let _ = y }
+    fn listener_added(mut h: FakeHost, n: sangre_js.binding.NodeId, kind: str, opts: sangre_js.binding.ListenerOpts) fails { sangre_js.binding.HostError } {
+        let _ = h.slot(n)?
+        let _ = kind
+        let _ = opts
+        h.listener_count = h.listener_count + 1
+    }
+    fn listener_removed(mut h: FakeHost, n: sangre_js.binding.NodeId, kind: str, opts: sangre_js.binding.ListenerOpts) fails { sangre_js.binding.HostError } {
+        let _ = h.slot(n)?
+        let _ = kind
+        let _ = opts
+        if h.listener_count > 0 { h.listener_count = h.listener_count - 1 }
+    }
+    fn set_timer(mut h: FakeHost, cb: sangre_js.binding.CallbackId, delay_ms: u64, repeat: bool) -> sangre_js.binding.TimerId fails { sangre_js.binding.HostError } {
+        let id = h.next_timer
+        h.next_timer = h.next_timer + 1
+        h.timers.push(FakeTimer { id, cb, due: h.now + delay_ms.to_f64(), delay: delay_ms.to_f64(), repeat })
+        sangre_js.binding.TimerId { v: id }
+    }
+    fn clear_timer(mut h: FakeHost, t: sangre_js.binding.TimerId) {
+        for i in 0..h.timers.len() { if h.timers[i].id == t.v { h.timers[i].cleared = true } }
+    }
+    fn request_frame(mut h: FakeHost, cb: sangre_js.binding.CallbackId) -> sangre_js.binding.TimerId fails { sangre_js.binding.HostError } {
+        let id = h.next_timer
+        h.next_timer = h.next_timer + 1
+        h.timers.push(FakeTimer { id, cb, due: h.now + 16.0, delay: 16.0, frame: true })
+        sangre_js.binding.TimerId { v: id }
+    }
+    fn fetch(mut h: FakeHost, move req: sangre_js.binding.Request) -> sangre_js.binding.RequestId fails { sangre_js.binding.HostError } {
+        let id = h.next_request
+        h.next_request = h.next_request + 1
+        let f = FakeFetch { id, url: req.url.clone(), fail: true }
+        for (u, st, body) in h.canned {
+            if u == req.url { f = FakeFetch { id, url: req.url.clone(), status: st, body: body.clone() } }
+        }
+        h.fetches.push(f)
+        sangre_js.binding.RequestId { v: id }
+    }
+    fn abort(mut h: FakeHost, r: sangre_js.binding.RequestId) {
+        for i in 0..h.fetches.len() { if h.fetches[i].id == r.v { h.fetches[i].delivered = true } }
+    }
+    fn now_ms(h: FakeHost) -> f64 { h.now }
+    fn location(h: FakeHost) -> str { "https://example.test/" }
+    fn navigate(mut h: FakeHost, url: str, replace: bool) fails { sangre_js.binding.HostError } {
+        let _ = replace
+        h.log.push(url.clone())
+    }
+    fn cookie(h: FakeHost) -> str { "" }
+    fn set_cookie(mut h: FakeHost, value: str) { let _ = value }
+    fn storage_get(h: FakeHost, session: bool, key: str) -> Option<str> { let _ = session; let _ = key; .None }
+    fn storage_set(mut h: FakeHost, session: bool, key: str, value: Option<str>) fails { sangre_js.binding.HostError } {
+        let _ = session; let _ = key; let _ = value
+    }
+    fn console(mut h: FakeHost, level: sangre_js.binding.Level, text: str) {
+        let _ = level
+        h.log.push(text.clone())
+    }
+}
+
+pub fn FakeHost.clone_index(mut h: FakeHost, i: u32, deep: bool) -> u32 {
+    let kind = h.nodes[i.to_u64()].kind
+    let tag = h.nodes[i.to_u64()].tag.clone()
+    let text = h.nodes[i.to_u64()].text.clone()
+    let attrs = h.nodes[i.to_u64()].attrs.clone()
+    let value = h.nodes[i.to_u64()].value.clone()
+    let checked = h.nodes[i.to_u64()].checked
+    let kids = h.nodes[i.to_u64()].children.clone()
+    let c = h.alloc(FakeNode { kind, tag, text, attrs, value, checked })
+    if deep {
+        for k in kids {
+            let cc = h.clone_index(k, true)
+            h.attach(c, cc)
+        }
+    }
+    c
+}
+
+/// Test driver: moves fake time forward, queues due timers and finished fetches,
+/// and runs tasks until nothing is pending or the budget runs out.
+pub fn drive(mut r: Realm, mut h: FakeHost, max_turns: u64) -> Vec<sangre_js.binding.Exception> {
+    let errors: Vec<sangre_js.binding.Exception> = []
+    let turns: u64 = 0
+    while turns < max_turns {
+        turns = turns + 1
+        // deliver fetches
+        for i in 0..h.fetches.len() {
+            if !h.fetches[i].delivered {
+                h.fetches[i].delivered = true
+                let f = h.fetches[i]
+                let result = sangre_js.binding.FetchResult.Failed { why: "network error" }
+                if !f.fail {
+                    result = sangre_js.binding.FetchResult.Done { response: sangre_js.binding.Response { url: f.url.clone(), status: f.status, body: utf8_bytes(f.body) } }
+                }
+                let q = try { r.queue_task(sangre_js.binding.Task.FetchDone { id: sangre_js.binding.RequestId { v: f.id }, result })? }
+                let _ = q
+            }
+        }
+        // next due timer
+        let best: Option<u64> = .None
+        for i in 0..h.timers.len() {
+            if h.timers[i].cleared || h.timers[i].queued { continue }
+            if best is .Some(b) {
+                if h.timers[i].due < h.timers[b].due { best = .Some(i) }
+            } else {
+                best = .Some(i)
+            }
+        }
+        if best is .Some(b) {
+            if h.timers[b].due > h.now { h.now = h.timers[b].due }
+            let t = h.timers[b]
+            let task = sangre_js.binding.Task.Timer { id: sangre_js.binding.TimerId { v: t.id }, cb: t.cb }
+            if t.frame { task = sangre_js.binding.Task.Frame { id: sangre_js.binding.TimerId { v: t.id }, cb: t.cb, time_ms: h.now } }
+            if t.repeat {
+                h.timers[b].due = h.now + t.delay
+            } else {
+                h.timers[b].queued = true
+            }
+            let q = try { r.queue_task(task)? }
+            let _ = q
+        }
+        if r.it.rt.dom.tasks.len() == 0 {
+            let pending = false
+            for t in h.timers { if !t.cleared && !t.queued { pending = true } }
+            if !pending { break }
+            continue
+        }
+        let run = r.run_task(mut h)
+        for e in run.errors { errors.push(e.clone()) }
+    }
+    errors
+}
+
+fn find_colon(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..i + 1] == ":" { return i }
+        i = i + 1
+    }
+    0
+}

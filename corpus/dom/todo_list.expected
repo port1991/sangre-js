@@ -1,0 +1,2 @@
+dom: <ul id="list"><li data-index="0">1. buy milk</li><li data-index="1">2. walk dog</li></ul>
+dom: <p id="out">2 items</p>
