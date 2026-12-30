@@ -1,0 +1,909 @@
+namespace sangre_js
+
+// RegExp flag bits.
+pub const RE_FLAG_D: u32 = 1
+pub const RE_FLAG_G: u32 = 2
+pub const RE_FLAG_I: u32 = 4
+pub const RE_FLAG_M: u32 = 8
+pub const RE_FLAG_S: u32 = 16
+pub const RE_FLAG_U: u32 = 32
+pub const RE_FLAG_Y: u32 = 64
+
+pub const RE_INF: u32 = 4294967295
+
+pub fn re_parse_flags(flags: str) -> u32 fails { SyntaxError } {
+    let out: u32 = 0
+    let i: u64 = 0
+    while i < flags.len() {
+        let c = flags.byte(i).to_u32()
+        let bit: u32 = if c == 'd' { RE_FLAG_D }
+            else if c == 'g' { RE_FLAG_G }
+            else if c == 'i' { RE_FLAG_I }
+            else if c == 'm' { RE_FLAG_M }
+            else if c == 's' { RE_FLAG_S }
+            else if c == 'u' { RE_FLAG_U }
+            else if c == 'y' { RE_FLAG_Y }
+            else { fail SyntaxError { message: "invalid regular expression flag", line: 1, column: 1 } }
+        if (out & bit) != 0 {
+            fail SyntaxError { message: "duplicate regular expression flag", line: 1, column: 1 }
+        }
+        out = out | bit
+        i = i + 1
+    }
+    out
+}
+
+pub fn re_flags_string(flags: u32) -> str {
+    let out = ""
+    if (flags & RE_FLAG_D) != 0 { out.push("d") }
+    if (flags & RE_FLAG_G) != 0 { out.push("g") }
+    if (flags & RE_FLAG_I) != 0 { out.push("i") }
+    if (flags & RE_FLAG_M) != 0 { out.push("m") }
+    if (flags & RE_FLAG_S) != 0 { out.push("s") }
+    if (flags & RE_FLAG_U) != 0 { out.push("u") }
+    if (flags & RE_FLAG_Y) != 0 { out.push("y") }
+    out
+}
+
+/// EscapeRegExpPattern per ECMA-262: produces the .source property string.
+pub fn re_escape_source(pattern: str) -> str {
+    if pattern.is_empty() { return "(?:)" }
+    let units = utf16_units(pattern)
+    let out: Vec<u32> = []
+    let in_class = false
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i]
+        if c == '\\' && i + 1 < units.len() {
+            let nx = units[i + 1]
+            if nx == 10 {
+                out.push('\\'); out.push('n')
+            } else if nx == 13 {
+                out.push('\\'); out.push('r')
+            } else if nx == 0x2028 {
+                out.push('\\'); out.push('u'); out.push('2'); out.push('0'); out.push('2'); out.push('8')
+            } else if nx == 0x2029 {
+                out.push('\\'); out.push('u'); out.push('2'); out.push('0'); out.push('2'); out.push('9')
+            } else {
+                out.push('\\'); out.push(nx)
+            }
+            i = i + 2
+            continue
+        }
+        if c == '[' { in_class = true; out.push(c) }
+        else if c == ']' { in_class = false; out.push(c) }
+        else if c == '/' && !in_class { out.push('\\'); out.push('/') }
+        else if c == 10 { out.push('\\'); out.push('n') }
+        else if c == 13 { out.push('\\'); out.push('r') }
+        else if c == 0x2028 { out.push('\\'); out.push('u'); out.push('2'); out.push('0'); out.push('2'); out.push('8') }
+        else if c == 0x2029 { out.push('\\'); out.push('u'); out.push('2'); out.push('0'); out.push('2'); out.push('9') }
+        else { out.push(c) }
+        i = i + 1
+    }
+    utf16_to_string(out)
+}
+
+// ------------------------------------------------------------ character helpers
+
+pub fn re_is_line_terminator(c: u32) -> bool {
+    c == 10 || c == 13 || c == 0x2028 || c == 0x2029
+}
+
+pub fn re_is_space(c: u32) -> bool {
+    if c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 { return true }
+    if c == 0x00A0 || c == 0x1680 || c == 0xFEFF { return true }
+    if c >= 0x2000 && c <= 0x200A { return true }
+    c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn re_is_ascii_word(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+pub fn re_is_word_char(c: u32, flags: u32) -> bool {
+    if re_is_ascii_word(c) { return true }
+    if (flags & RE_FLAG_I) != 0 && (flags & RE_FLAG_U) != 0 {
+        // U+017F (long s) folds to 's'; U+212A (Kelvin sign) folds to 'k'.
+        if c == 0x017F || c == 0x212A { return true }
+    }
+    false
+}
+
+/// ECMA-262 Canonicalize(ch) for ignoreCase matching.
+pub fn re_canonicalize(c: u32, unicode: bool) -> u32 {
+    if unicode {
+        // Simple case folding (mostly lowercase).
+        if c >= 'A' && c <= 'Z' { return c + 32 }
+        if c == 0x017F { return 's' }
+        if c == 0x212A { return 'k' }
+        if c == 0x00B5 { return 0x03BC }
+        if c == 0x0130 { return 0x0130 }
+        if c == 0x0131 { return 0x0131 }
+        if (c >= 0x00C0 && c <= 0x00D6) || (c >= 0x00D8 && c <= 0x00DE) { return c + 32 }
+        if c == 0x0178 { return 0x00FF }
+        if c >= 0x0391 && c <= 0x03A1 { return c + 32 }
+        if c >= 0x03A3 && c <= 0x03AB { return c + 32 }
+        if c == 0x03C2 { return 0x03C3 }
+        if c == 0x1FD3 { return 0x0390 }
+        if c == 0x1FE3 { return 0x03B0 }
+        if c == 0xFB05 { return 0xFB06 }
+        if c >= 0x0410 && c <= 0x042F { return c + 32 }
+        if c >= 0x0400 && c <= 0x040F { return c + 80 }
+        if c >= 0xFF21 && c <= 0xFF3A { return c + 32 }
+        if c >= 0x10400 && c <= 0x10427 { return c + 40 }
+        return c
+    }
+    // Non-unicode: uppercase, never mapping non-ASCII into ASCII.
+    if c >= 'a' && c <= 'z' { return c - 32 }
+    if (c >= 0x00E0 && c <= 0x00F6) || (c >= 0x00F8 && c <= 0x00FE) { return c - 32 }
+    if c == 0x00FF { return 0x0178 }
+    if c == 0x00B5 { return 0x039C }
+    if c >= 0x03B1 && c <= 0x03C1 { return c - 32 }
+    if c >= 0x03C3 && c <= 0x03CB { return c - 32 }
+    if c == 0x03C2 { return 0x03A3 }
+    if c >= 0x0430 && c <= 0x044F { return c - 32 }
+    if c >= 0x0450 && c <= 0x045F { return c - 80 }
+    if c >= 0xFF41 && c <= 0xFF5A { return c - 32 }
+    c
+}
+
+// ------------------------------------------------------------ bytecode & program
+
+pub struct ReClass {
+    pub negated: bool = false,
+    pub ranges: Vec<(u32, u32)> = [],
+    /// Built-in shorthand escapes inside the class: 'd', 'D', 'w', 'W', 's', 'S'.
+    pub specials: Vec<u32> = [],
+}
+
+@derive(Copy)
+pub enum ReInst {
+    Match,
+    Jmp(u32),
+    /// Try x first, push y on backtrack stack.
+    Split { x: u32, y: u32 },
+    /// Match single code unit / code point (already canonicalized when ignoreCase).
+    Char(u32),
+    /// Match '.'
+    Dot,
+    /// Match character class at prog.classes[idx].
+    Class(u32),
+    /// Match shorthand ('d','D','w','W','s','S').
+    Shorthand(u32),
+    /// Match anchor ('^','$','b','B').
+    Anchor(u32),
+    /// Save current position into capture slot (0 .. 2*(num_captures+1)-1).
+    Save(u32),
+    /// Clear capture slots [start .. end) to -1.
+    Clear { start: u32, end: u32 },
+    /// Match backreference to 1-based capture group idx.
+    Backref(u32),
+    /// Push a loop counter frame (count = 0, prev_pos = -1).
+    LoopBegin,
+    /// Check loop counter against min/max and dispatch to body_pc or after_pc.
+    LoopCheck { min: u32, max: u32, greedy: bool, body_pc: u32, after_pc: u32, cap_start: u32, cap_end: u32 },
+    /// End of loop body: enforce empty-match rule for count >= min, increment count, jump to check_pc.
+    LoopEnd { min: u32, check_pc: u32 },
+    /// Lookahead or lookbehind sub-match starting at sub_pc.
+    Look { positive: bool, behind: bool, sub_pc: u32 },
+}
+
+pub struct ReProgram {
+    pub source: str = "",
+    pub flags: u32 = 0,
+    pub insts: Vec<ReInst> = [],
+    pub classes: Vec<ReClass> = [],
+    pub num_captures: u32 = 0,
+    /// Named capturing groups: (name, 1-based index).
+    pub group_names: Vec<(str, u32)> = [],
+}
+
+// ------------------------------------------------------------ pattern AST
+
+priv enum ReNode {
+    Empty,
+    Seq(Vec<u32>),
+    Alt(Vec<u32>),
+    Char(u32),
+    Dot,
+    Class(u32),
+    Shorthand(u32),
+    Anchor(u32),
+    Capture { index: u32, body: u32 },
+    Quant { body: u32, min: u32, max: u32, greedy: bool, cap_start: u32, cap_end: u32 },
+    Backref(u32),
+    Look { positive: bool, behind: bool, body: u32 },
+}
+
+priv fn re_err(msg: str) -> SyntaxError {
+    SyntaxError { message: msg.clone(), line: 1, column: 1 }
+}
+
+priv fn hex_val(c: u32) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10).to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10).to_i32() }
+    -1
+}
+
+priv fn is_syntax_char(c: u32) -> bool {
+    c == '^' || c == '$' || c == '\\' || c == '.' || c == '*' || c == '+' || c == '?' ||
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '|' || c == '/'
+}
+
+priv fn is_re_ident_start(c: u32) -> bool {
+    if c == '_' || c == 36 { return true }
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    if c >= 0xD800 && c <= 0xDFFF { return false }
+    if c > 0x10FFFF { return false }
+    std.text.is_alphabetic(std.text.scalar_char(1, 1, c, true))
+}
+
+priv fn is_re_ident_part(c: u32) -> bool {
+    if is_re_ident_start(c) || (c >= '0' && c <= '9') || c == 0x200C || c == 0x200D { return true }
+    if c < 128 || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF { return false }
+    std.text.is_alphanumeric(std.text.scalar_char(1, 1, c, true))
+}
+
+/// Converts a JS pattern string into code points (if unicode) or UTF-16 code units.
+priv fn pattern_chars(pattern: str, unicode: bool) -> Vec<u32> {
+    let units = utf16_units(pattern)
+    if !unicode { return units }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i]
+        if c >= 0xD800 && c <= 0xDBFF && i + 1 < units.len() {
+            let lo = units[i + 1]
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                out.push(0x10000 + (c - 0xD800) * 1024 + (lo - 0xDC00))
+                i = i + 2
+                continue
+            }
+        }
+        out.push(c)
+        i = i + 1
+    }
+    out
+}
+
+priv struct ReParser {
+    chars: Vec<u32>,
+    pos: u64 = 0,
+    flags: u32 = 0,
+    unicode: bool = false,
+    ignore_case: bool = false,
+    nodes: Vec<ReNode> = [],
+    classes: Vec<ReClass> = [],
+    next_cap: u32 = 1,
+    total_caps: u32 = 0,
+    group_names: Vec<(str, u32)> = [],
+    depth: u32 = 0,
+}
+
+priv const MAX_RE_DEPTH: u32 = 250
+
+priv fn ReParser.at_end(p: ReParser) -> bool { p.pos >= p.chars.len() }
+priv fn ReParser.peek(p: ReParser) -> u32 { if p.pos < p.chars.len() { p.chars[p.pos] } else { 0 } }
+priv fn ReParser.peek_at(p: ReParser, off: u64) -> u32 {
+    let i = p.pos + off
+    if i < p.chars.len() { p.chars[i] } else { 0 }
+}
+priv fn ReParser.adv(mut p: ReParser) -> u32 {
+    if p.pos >= p.chars.len() { return 0 }
+    let c = p.chars[p.pos]
+    p.pos = p.pos + 1
+    c
+}
+priv fn ReParser.add(mut p: ReParser, move n: ReNode) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+/// Reads a RegExp group name up to '>'. Cursor is just after '<'.
+priv fn ReParser.read_group_name(mut p: ReParser) -> str fails { SyntaxError } {
+    let units: Vec<u32> = []
+    let first = true
+    while !p.at_end() && p.peek() != '>' {
+        let cp: u32 = if p.peek() == '\\' {
+            let _ = p.adv()
+            if p.at_end() || p.peek() != 'u' { fail re_err("invalid escape in group name") }
+            let _ = p.adv()
+            p.read_unicode_escape_strict()?
+        } else {
+            let c1 = p.adv()
+            if c1 >= 0xD800 && c1 <= 0xDBFF && !p.at_end() && p.peek() >= 0xDC00 && p.peek() <= 0xDFFF {
+                let c2 = p.adv()
+                0x10000 + (c1 - 0xD800) * 1024 + (c2 - 0xDC00)
+            } else { c1 }
+        }
+        let ok = if first { is_re_ident_start(cp) } else { is_re_ident_part(cp) }
+        if !ok { fail re_err("invalid character in group name") }
+        first = false
+        if cp <= 0xFFFF {
+            units.push(cp)
+        } else {
+            let v = cp - 0x10000
+            units.push(0xD800 + (v >> 10))
+            units.push(0xDC00 + (v & 0x3FF))
+        }
+    }
+    if first || p.at_end() || p.peek() != '>' { fail re_err("unterminated group name") }
+    let _ = p.adv()
+    utf16_to_string(units)
+}
+
+/// Reads \uXXXX or \u{H} (used in group names and unicode mode).
+priv fn ReParser.read_unicode_escape_strict(mut p: ReParser) -> u32 fails { SyntaxError } {
+    if !p.at_end() && p.peek() == '{' {
+        let _ = p.adv()
+        let v: u32 = 0
+        let digits: u32 = 0
+        while !p.at_end() && p.peek() != '}' {
+            let d = hex_val(p.adv())
+            if d < 0 { fail re_err("invalid unicode escape") }
+            if v > 0x10FFFF { fail re_err("unicode escape out of range") }
+            v = v * 16 + d.to_u32()
+            digits = digits + 1
+        }
+        if digits == 0 || p.at_end() || p.peek() != '}' || v > 0x10FFFF {
+            fail re_err("invalid unicode escape")
+        }
+        let _ = p.adv()
+        return v
+    }
+    let v: u32 = 0
+    for _ in 0..4 {
+        if p.at_end() { fail re_err("invalid unicode escape") }
+        let d = hex_val(p.adv())
+        if d < 0 { fail re_err("invalid unicode escape") }
+        v = v * 16 + d.to_u32()
+    }
+    // Combine surrogate pair \uD800\uDC00 if followed by low surrogate escape.
+    if v >= 0xD800 && v <= 0xDBFF && p.pos + 5 < p.chars.len() && p.peek() == '\\' && p.peek_at(1) == 'u' && p.peek_at(2) != '{' {
+        let save = p.pos
+        p.pos = p.pos + 2
+        let lo: u32 = 0
+        let ok = for _ in 0..4 {
+            let d = hex_val(p.adv())
+            if d < 0 { break false }
+            lo = lo * 16 + d.to_u32()
+        } else { true }
+        if ok && lo >= 0xDC00 && lo <= 0xDFFF {
+            return 0x10000 + (v - 0xD800) * 1024 + (lo - 0xDC00)
+        }
+        p.pos = save
+    }
+    v
+}
+
+/// First pass: count total capturing groups and collect named capture groups.
+priv fn ReParser.prescan_groups(mut p: ReParser) -> () fails { SyntaxError } {
+    let save = p.pos
+    p.pos = 0
+    let in_class = false
+    let caps: u32 = 0
+    while !p.at_end() {
+        let c = p.adv()
+        if c == '\\' {
+            if !p.at_end() { let _ = p.adv() }
+            continue
+        }
+        if in_class {
+            if c == ']' { in_class = false }
+            continue
+        }
+        if c == '[' { in_class = true; continue }
+        if c == '(' {
+            if p.peek() == '?' {
+                if p.peek_at(1) == '<' && p.peek_at(2) != '=' && p.peek_at(2) != '!' {
+                    caps = caps + 1
+                    p.pos = p.pos + 2
+                    let name = p.read_group_name()?
+                    for (existing, _) in p.group_names {
+                        if existing == name { fail re_err("duplicate capture group name") }
+                    }
+                    p.group_names.push((name, caps))
+                }
+            } else {
+                caps = caps + 1
+            }
+        }
+    }
+    p.total_caps = caps
+    p.pos = save
+}
+
+priv fn ReParser.lookup_group_name(p: ReParser, name: str) -> u32 {
+    for (n, idx) in p.group_names {
+        if n == name { return idx }
+    }
+    0
+}
+
+priv fn ReParser.parse_disjunction(mut p: ReParser) -> u32 fails { SyntaxError } {
+    p.depth = p.depth + 1
+    if p.depth > MAX_RE_DEPTH { fail re_err("regular expression too deeply nested") }
+    let branches: Vec<u32> = []
+    branches.push(p.parse_alternative()?)
+    while !p.at_end() && p.peek() == '|' {
+        let _ = p.adv()
+        branches.push(p.parse_alternative()?)
+    }
+    p.depth = p.depth - 1
+    if branches.len() == 1 { return branches[0] }
+    p.add(.Alt(move branches))
+}
+
+priv fn ReParser.parse_alternative(mut p: ReParser) -> u32 fails { SyntaxError } {
+    let items: Vec<u32> = []
+    while !p.at_end() {
+        let c = p.peek()
+        if c == '|' || c == ')' { break }
+        items.push(p.parse_term()?)
+    }
+    if items.is_empty() { return p.add(.Empty) }
+    if items.len() == 1 { return items[0] }
+    p.add(.Seq(move items))
+}
+
+/// Tries to parse a quantifier {n}, {n,}, {n,m} starting at '{'.
+/// Returns Some((min, max)) if valid, None if not a quantifier (only in non-u mode).
+priv fn ReParser.try_parse_brace_quant(mut p: ReParser) -> Option<(u32, u32)> fails { SyntaxError } {
+    let save = p.pos
+    let _ = p.adv() // '{'
+    if p.at_end() || p.peek() < '0' || p.peek() > '9' {
+        p.pos = save
+        return .None
+    }
+    let min: u32 = 0
+    while !p.at_end() && p.peek() >= '0' && p.peek() <= '9' {
+        let d = p.adv() - '0'
+        if min < 100000000 { min = min * 10 + d } else { min = RE_INF - 1 }
+    }
+    if p.at_end() {
+        p.pos = save
+        return .None
+    }
+    if p.peek() == '}' {
+        let _ = p.adv()
+        return .Some((min, min))
+    }
+    if p.peek() != ',' {
+        p.pos = save
+        return .None
+    }
+    let _ = p.adv() // ','
+    if !p.at_end() && p.peek() == '}' {
+        let _ = p.adv()
+        return .Some((min, RE_INF))
+    }
+    if p.at_end() || p.peek() < '0' || p.peek() > '9' {
+        p.pos = save
+        return .None
+    }
+    let max: u32 = 0
+    while !p.at_end() && p.peek() >= '0' && p.peek() <= '9' {
+        let d = p.adv() - '0'
+        if max < 100000000 { max = max * 10 + d } else { max = RE_INF - 1 }
+    }
+    if p.at_end() || p.peek() != '}' {
+        p.pos = save
+        return .None
+    }
+    let _ = p.adv()
+    if max < min { fail re_err("numbers out of order in {} quantifier") }
+    .Some((min, max))
+}
+
+priv fn ReParser.parse_term(mut p: ReParser) -> u32 fails { SyntaxError } {
+    let cap_before = p.next_cap
+    let quantifiable = true
+    let c = p.peek()
+    let atom: u32 = 0
+
+    if c == '^' {
+        let _ = p.adv()
+        atom = p.add(.Anchor('^'))
+        quantifiable = false
+    } else if c == '$' {
+        let _ = p.adv()
+        atom = p.add(.Anchor('$'))
+        quantifiable = false
+    } else if c == '.' {
+        let _ = p.adv()
+        atom = p.add(.Dot)
+    } else if c == '*' || c == '+' || c == '?' {
+        fail re_err("nothing to repeat")
+    } else if c == '{' {
+        if p.try_parse_brace_quant()? is .Some(_) {
+            fail re_err("nothing to repeat")
+        }
+        if p.unicode { fail re_err("lone quantifier bracket") }
+        let _ = p.adv()
+        atom = p.add(.Char('{'))
+    } else if c == '}' || c == ']' {
+        if p.unicode { fail re_err("lone bracket in unicode regular expression") }
+        let _ = p.adv()
+        atom = p.add(.Char(c))
+    } else if c == '[' {
+        atom = p.parse_class()?
+    } else if c == '(' {
+        let _ = p.adv()
+        if !p.at_end() && p.peek() == '?' {
+            let _ = p.adv()
+            if p.at_end() { fail re_err("invalid group") }
+            let k = p.adv()
+            if k == ':' {
+                atom = p.parse_disjunction()?
+            } else if k == '=' || k == '!' {
+                let body = p.parse_disjunction()?
+                atom = p.add(.Look { positive: k == '=', behind: false, body })
+                quantifiable = !p.unicode
+            } else if k == '<' {
+                if !p.at_end() && (p.peek() == '=' || p.peek() == '!') {
+                    let pos_lb = p.adv() == '='
+                    let body = p.parse_disjunction()?
+                    atom = p.add(.Look { positive: pos_lb, behind: true, body })
+                    quantifiable = false
+                } else {
+                    let _ = p.read_group_name()?
+                    let idx = p.next_cap
+                    p.next_cap = p.next_cap + 1
+                    let body = p.parse_disjunction()?
+                    atom = p.add(.Capture { index: idx, body })
+                }
+            } else {
+                fail re_err("invalid group")
+            }
+        } else {
+            let idx = p.next_cap
+            p.next_cap = p.next_cap + 1
+            let body = p.parse_disjunction()?
+            atom = p.add(.Capture { index: idx, body })
+        }
+        if p.at_end() || p.peek() != ')' { fail re_err("unterminated group") }
+        let _ = p.adv()
+    } else if c == '\\' {
+        let _ = p.adv()
+        if p.at_end() { fail re_err("\\ at end of pattern") }
+        let e = p.peek()
+        if e == 'b' || e == 'B' {
+            let _ = p.adv()
+            atom = p.add(.Anchor(e))
+            quantifiable = false
+        } else if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+            let _ = p.adv()
+            atom = p.add(.Shorthand(e))
+        } else if e == 'p' || e == 'P' {
+            if p.unicode { fail re_err("unicode property escapes are not supported yet") }
+            let _ = p.adv()
+            atom = p.add(.Char(if p.ignore_case { re_canonicalize(e, false) } else { e }))
+        } else if e == 'k' && (p.unicode || !p.group_names.is_empty()) {
+            let _ = p.adv()
+            if p.at_end() || p.peek() != '<' { fail re_err("invalid named capture referenced") }
+            let _ = p.adv()
+            let name = p.read_group_name()?
+            let idx = p.lookup_group_name(name)
+            if idx == 0 { fail re_err("invalid named capture referenced") }
+            atom = p.add(.Backref(idx))
+        } else if e >= '1' && e <= '9' {
+            let save = p.pos
+            let num: u32 = 0
+            while !p.at_end() && p.peek() >= '0' && p.peek() <= '9' {
+                let d = p.adv() - '0'
+                if num < 100000000 { num = num * 10 + d }
+            }
+            if num <= p.total_caps {
+                atom = p.add(.Backref(num))
+            } else if p.unicode {
+                fail re_err("invalid decimal escape")
+            } else {
+                // Annex B legacy octal escape.
+                p.pos = save
+                let ch = p.read_legacy_octal()
+                atom = p.add(.Char(if p.ignore_case { re_canonicalize(ch, false) } else { ch }))
+            }
+        } else {
+            let ch = p.parse_atom_escape(false)?
+            atom = p.add(.Char(if p.ignore_case { re_canonicalize(ch, p.unicode) } else { ch }))
+        }
+    } else {
+        let _ = p.adv()
+        atom = p.add(.Char(if p.ignore_case { re_canonicalize(c, p.unicode) } else { c }))
+    }
+
+    let cap_after = p.next_cap
+
+    // Optional quantifier.
+    if !p.at_end() {
+        let q = p.peek()
+        let has_q = false
+        let min: u32 = 0
+        let max: u32 = 0
+        if q == '*' {
+            let _ = p.adv(); has_q = true; min = 0; max = RE_INF
+        } else if q == '+' {
+            let _ = p.adv(); has_q = true; min = 1; max = RE_INF
+        } else if q == '?' {
+            let _ = p.adv(); has_q = true; min = 0; max = 1
+        } else if q == '{' {
+            if p.try_parse_brace_quant()? is .Some((mn, mx)) {
+                has_q = true; min = mn; max = mx
+            }
+        }
+        if has_q {
+            if !quantifiable { fail re_err("nothing to repeat") }
+            let greedy = true
+            if !p.at_end() && p.peek() == '?' {
+                let _ = p.adv()
+                greedy = false
+            }
+            return p.add(.Quant { body: atom, min, max, greedy, cap_start: cap_before, cap_end: cap_after })
+        }
+    }
+    atom
+}
+
+priv fn ReParser.read_legacy_octal(mut p: ReParser) -> u32 {
+    let v: u32 = 0
+    if !p.at_end() && p.peek() >= '0' && p.peek() <= '7' {
+        v = p.adv() - '0'
+        if !p.at_end() && p.peek() >= '0' && p.peek() <= '7' {
+            let n = v * 8 + (p.peek() - '0')
+            if n <= 255 {
+                let _ = p.adv()
+                v = n
+                if !p.at_end() && p.peek() >= '0' && p.peek() <= '7' {
+                    let n2 = v * 8 + (p.peek() - '0')
+                    if n2 <= 255 { let _ = p.adv(); v = n2 }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Parses an escape sequence that evaluates to a single character (after '\').
+priv fn ReParser.parse_atom_escape(mut p: ReParser, in_class: bool) -> u32 fails { SyntaxError } {
+    let e = p.adv()
+    if e == 't' { return 9 }
+    if e == 'n' { return 10 }
+    if e == 'v' { return 11 }
+    if e == 'f' { return 12 }
+    if e == 'r' { return 13 }
+    if e == '0' {
+        if !p.at_end() && p.peek() >= '0' && p.peek() <= '9' {
+            if p.unicode { fail re_err("invalid decimal escape") }
+            p.pos = p.pos - 1
+            return p.read_legacy_octal()
+        }
+        return 0
+    }
+    if e == 'c' {
+        if !p.at_end() {
+            let ch = p.peek()
+            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+                let _ = p.adv()
+                return ch % 32
+            }
+            if !p.unicode && in_class && ((ch >= '0' && ch <= '9') || ch == '_') {
+                let _ = p.adv()
+                return ch % 32
+            }
+        }
+        if p.unicode { fail re_err("invalid control escape") }
+        // Annex B: \c not followed by ASCII letter is literal '\' + 'c'.
+        p.pos = p.pos - 1
+        return '\\'
+    }
+    if e == 'x' {
+        if p.pos + 1 < p.chars.len() {
+            let h1 = hex_val(p.peek())
+            let h2 = hex_val(p.peek_at(1))
+            if h1 >= 0 && h2 >= 0 {
+                let _ = p.adv(); let _ = p.adv()
+                return (h1 * 16 + h2).to_u32()
+            }
+        }
+        if p.unicode { fail re_err("invalid hex escape") }
+        return 'x'
+    }
+    if e == 'u' {
+        if p.unicode {
+            return p.read_unicode_escape_strict()?
+        }
+        if p.pos + 3 < p.chars.len() {
+            let h1 = hex_val(p.peek())
+            let h2 = hex_val(p.peek_at(1))
+            let h3 = hex_val(p.peek_at(2))
+            let h4 = hex_val(p.peek_at(3))
+            if h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 {
+                p.pos = p.pos + 4
+                return (h1 * 4096 + h2 * 256 + h3 * 16 + h4).to_u32()
+            }
+        }
+        return 'u'
+    }
+    if in_class && e == 'b' { return 8 }
+    if p.unicode {
+        if is_syntax_char(e) || (in_class && e == '-') { return e }
+        fail re_err("invalid escape in unicode regular expression")
+    }
+    if in_class && e >= '1' && e <= '7' {
+        p.pos = p.pos - 1
+        return p.read_legacy_octal()
+    }
+    e
+}
+
+@derive(Copy)
+priv struct ClassItem {
+    is_special: bool,
+    val: u32,
+}
+
+priv fn ReParser.parse_class_atom(mut p: ReParser) -> ClassItem fails { SyntaxError } {
+    let c = p.adv()
+    if c != '\\' { return ClassItem { is_special: false, val: c } }
+    if p.at_end() { fail re_err("unterminated character class") }
+    let e = p.peek()
+    if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+        let _ = p.adv()
+        return ClassItem { is_special: true, val: e }
+    }
+    if e == 'p' || e == 'P' {
+        if p.unicode { fail re_err("unicode property escapes are not supported yet") }
+        let _ = p.adv()
+        return ClassItem { is_special: false, val: e }
+    }
+    let ch = p.parse_atom_escape(true)?
+    ClassItem { is_special: false, val: ch }
+}
+
+priv fn ReParser.parse_class(mut p: ReParser) -> u32 fails { SyntaxError } {
+    let _ = p.adv() // '['
+    let cls = ReClass {}
+    if !p.at_end() && p.peek() == '^' {
+        let _ = p.adv()
+        cls.negated = true
+    }
+    while !p.at_end() && p.peek() != ']' {
+        let a = p.parse_class_atom()?
+        if !p.at_end() && p.peek() == '-' && p.peek_at(1) != ']' && p.pos + 1 < p.chars.len() {
+            let _ = p.adv() // '-'
+            let b = p.parse_class_atom()?
+            if a.is_special || b.is_special {
+                if p.unicode { fail re_err("invalid character class range") }
+                // Annex B: treat '-' as literal.
+                if a.is_special { cls.specials.push(a.val) } else { cls.ranges.push((a.val, a.val)) }
+                cls.ranges.push(('-', '-'))
+                if b.is_special { cls.specials.push(b.val) } else { cls.ranges.push((b.val, b.val)) }
+            } else {
+                if a.val > b.val { fail re_err("range out of order in character class") }
+                cls.ranges.push((a.val, b.val))
+            }
+        } else {
+            if a.is_special { cls.specials.push(a.val) } else { cls.ranges.push((a.val, a.val)) }
+        }
+    }
+    if p.at_end() || p.peek() != ']' { fail re_err("unterminated character class") }
+    let _ = p.adv()
+    let idx = p.classes.len().to_u32()
+    p.classes.push(move cls)
+    p.add(.Class(idx))
+}
+
+// ------------------------------------------------------------ compiler (ReNode -> ReInst)
+
+priv struct ReCompiler {
+    nodes: Vec<ReNode>,
+    insts: Vec<ReInst> = [],
+}
+
+priv fn ReCompiler.emit(mut c: ReCompiler, move inst: ReInst) -> u32 {
+    c.insts.push(inst)
+    (c.insts.len() - 1).to_u32()
+}
+
+priv fn ReCompiler.compile(mut c: ReCompiler, id: u32, behind: bool) {
+    match c.nodes[id.to_u64()].clone() {
+        .Empty => {},
+        .Char(ch) => { let _ = c.emit(.Char(ch)) },
+        .Dot => { let _ = c.emit(.Dot) },
+        .Class(idx) => { let _ = c.emit(.Class(idx)) },
+        .Shorthand(k) => { let _ = c.emit(.Shorthand(k)) },
+        .Anchor(k) => { let _ = c.emit(.Anchor(k)) },
+        .Backref(idx) => { let _ = c.emit(.Backref(idx)) },
+        .Seq(items) => {
+            if !behind {
+                for item in items { c.compile(item, false) }
+            } else {
+                let i = items.len()
+                while i > 0 {
+                    i = i - 1
+                    c.compile(items[i], true)
+                }
+            }
+        },
+        .Alt(branches) => {
+            let n = branches.len()
+            let jmps: Vec<u32> = []
+            for i in 0..n {
+                if i + 1 < n {
+                    let sp = c.emit(.Split { x: 0, y: 0 })
+                    let left_pc = c.insts.len().to_u32()
+                    c.compile(branches[i], behind)
+                    let j = c.emit(.Jmp(0))
+                    jmps.push(j)
+                    let right_pc = c.insts.len().to_u32()
+                    c.insts[sp.to_u64()] = .Split { x: left_pc, y: right_pc }
+                } else {
+                    c.compile(branches[i], behind)
+                }
+            }
+            let end_pc = c.insts.len().to_u32()
+            for j in jmps { c.insts[j.to_u64()] = .Jmp(end_pc) }
+        },
+        .Capture { index, body } => {
+            let s0 = index * 2
+            let s1 = index * 2 + 1
+            if !behind {
+                let _ = c.emit(.Save(s0))
+                c.compile(body, false)
+                let _ = c.emit(.Save(s1))
+            } else {
+                let _ = c.emit(.Save(s1))
+                c.compile(body, true)
+                let _ = c.emit(.Save(s0))
+            }
+        },
+        .Quant { body, min, max, greedy, cap_start, cap_end } => {
+            if max == 0 { return }
+            let _ = c.emit(.LoopBegin)
+            let check_pc = c.emit(.LoopCheck { min, max, greedy, body_pc: 0, after_pc: 0, cap_start, cap_end })
+            let body_pc = c.insts.len().to_u32()
+            if cap_start < cap_end { let _ = c.emit(.Clear { start: cap_start, end: cap_end }) }
+            c.compile(body, behind)
+            let _ = c.emit(.LoopEnd { min, check_pc })
+            let after_pc = c.insts.len().to_u32()
+            c.insts[check_pc.to_u64()] = .LoopCheck { min, max, greedy, body_pc, after_pc, cap_start, cap_end }
+        },
+        .Look { positive, behind: lb, body } => {
+            // Emit lookaround body after a jump over it so it has its own Match terminator.
+            let look_pc = c.emit(.Look { positive, behind: lb, sub_pc: 0 })
+            let skip_pc = c.emit(.Jmp(0))
+            let sub_pc = c.insts.len().to_u32()
+            c.compile(body, lb)
+            let _ = c.emit(.Match)
+            let after_pc = c.insts.len().to_u32()
+            c.insts[look_pc.to_u64()] = .Look { positive, behind: lb, sub_pc }
+            c.insts[skip_pc.to_u64()] = .Jmp(after_pc)
+        },
+    }
+}
+
+/// Parses and compiles a regular expression pattern and flags.
+pub fn re_compile(pattern: str, flags_str: str) -> ReProgram fails { SyntaxError } {
+    let flags = re_parse_flags(flags_str)?
+    let unicode = (flags & RE_FLAG_U) != 0
+    let ignore_case = (flags & RE_FLAG_I) != 0
+    let chars = pattern_chars(pattern, unicode)
+    let p = ReParser { chars: move chars, flags, unicode, ignore_case }
+    p.prescan_groups()?
+    let root = p.parse_disjunction()?
+    if !p.at_end() { fail re_err("unmatched ')' in regular expression") }
+    let comp = ReCompiler { nodes: move p.nodes }
+    let _ = comp.emit(.Save(0))
+    comp.compile(root, false)
+    let _ = comp.emit(.Save(1))
+    let _ = comp.emit(.Match)
+    ReProgram {
+        source: pattern.clone(),
+        flags,
+        insts: move comp.insts,
+        classes: move p.classes,
+        num_captures: p.total_caps,
+        group_names: move p.group_names,
+    }
+}

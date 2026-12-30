@@ -40,7 +40,7 @@ pub struct Property {
 }
 
 @derive(Copy, Eq)
-pub enum ObjClass { Ordinary, Array, Function, Arguments, Error, Wrapper, StyleDecl, ClassList, EventObj, Promise, Response, Date }
+pub enum ObjClass { Ordinary, Array, Function, Arguments, Error, Wrapper, StyleDecl, ClassList, EventObj, Promise, Response, Date, RegExp, RegExpIter }
 
 /// A user function or a native built-in.
 pub enum Callable {

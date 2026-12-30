@@ -76,6 +76,24 @@ pub fn Interp.string_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         }
         return sv
     }
+    if id == N_FROMCODEPOINT {
+        let units: Vec<u32> = []
+        for a in args {
+            let n = it.to_number(mut host, a)?
+            if !std.f64.is_finite(n) || n < 0.0 || n > 1114111.0 || std.f64.trunc(n) != n {
+                fail it.throw_error(mut host, 2, "invalid code point")
+            }
+            let cp = n.to_u32()
+            if cp <= 0xFFFF {
+                units.push(cp)
+            } else {
+                let v = cp - 0x10000
+                units.push(0xD800 + (v >> 10))
+                units.push(0xDC00 + (v & 0x3FF))
+            }
+        }
+        return it.rt.intern(utf16_to_string(units))
+    }
     if id == N_FROMCHARCODE {
         let units: Vec<u32> = []
         for a in args {
@@ -83,6 +101,82 @@ pub fn Interp.string_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
             units.push((to_uint32(n) % 65536).to_u32())
         }
         return it.rt.intern(utf16_to_string(units))
+    }
+    // Symbol-delegating string methods check RequireObjectCoercible(this) before ToString(this).
+    if id == N_S_MATCH || id == N_S_MATCHALL || id == N_S_SEARCH || id == N_REPLACE || id == N_REPLACEALL || id == N_SPLIT {
+        if this_val is .Undefined || this_val is .Null {
+            fail it.type_error(mut host, "String.prototype method called on null or undefined")
+        }
+        if id == N_S_MATCH {
+            if a0 is .Obj(_) {
+                let m = it.get_prop_key(mut host, a0, .Sym(it.rt.sym_match))?
+                if !(m is .Undefined || m is .Null) {
+                    if !it.rt.is_callable(m) { fail it.type_error(mut host, "Symbol.match is not a function") }
+                    return it.call_value(mut host, m, a0, [this_val])?
+                }
+            }
+            let s = it.to_string(mut host, this_val)?
+            let pat = if a0 is .Undefined { "" } else { it.to_string(mut host, a0)? }
+            let rx = Value.Obj(it.re_create(mut host, pat, "")?)
+            let m = it.get_prop_key(mut host, rx, .Sym(it.rt.sym_match))?
+            return it.call_value(mut host, m, rx, [it.rt.intern(s)])?
+        }
+        if id == N_S_MATCHALL {
+            if a0 is .Obj(_) {
+                if it.is_regexp(mut host, a0)? {
+                    let fv = it.get_property(mut host, a0, "flags")?
+                    if fv is .Undefined || fv is .Null { fail it.type_error(mut host, "String.prototype.matchAll called with a non-global RegExp argument") }
+                    if !it.to_string(mut host, fv)?.contains("g") { fail it.type_error(mut host, "String.prototype.matchAll called with a non-global RegExp argument") }
+                }
+                let m = it.get_prop_key(mut host, a0, .Sym(it.rt.sym_match_all))?
+                if !(m is .Undefined || m is .Null) {
+                    if !it.rt.is_callable(m) { fail it.type_error(mut host, "Symbol.matchAll is not a function") }
+                    return it.call_value(mut host, m, a0, [this_val])?
+                }
+            }
+            let s = it.to_string(mut host, this_val)?
+            let pat = if a0 is .Undefined { "" } else { it.to_string(mut host, a0)? }
+            let rx = Value.Obj(it.re_create(mut host, pat, "g")?)
+            let m = it.get_prop_key(mut host, rx, .Sym(it.rt.sym_match_all))?
+            return it.call_value(mut host, m, rx, [it.rt.intern(s)])?
+        }
+        if id == N_S_SEARCH {
+            if a0 is .Obj(_) {
+                let m = it.get_prop_key(mut host, a0, .Sym(it.rt.sym_search))?
+                if !(m is .Undefined || m is .Null) {
+                    if !it.rt.is_callable(m) { fail it.type_error(mut host, "Symbol.search is not a function") }
+                    return it.call_value(mut host, m, a0, [this_val])?
+                }
+            }
+            let s = it.to_string(mut host, this_val)?
+            let pat = if a0 is .Undefined { "" } else { it.to_string(mut host, a0)? }
+            let rx = Value.Obj(it.re_create(mut host, pat, "")?)
+            let m = it.get_prop_key(mut host, rx, .Sym(it.rt.sym_search))?
+            return it.call_value(mut host, m, rx, [it.rt.intern(s)])?
+        }
+        if id == N_REPLACE || id == N_REPLACEALL {
+            if a0 is .Obj(_) {
+                if id == N_REPLACEALL && it.is_regexp(mut host, a0)? {
+                    let fv = it.get_property(mut host, a0, "flags")?
+                    if fv is .Undefined || fv is .Null { fail it.type_error(mut host, "String.prototype.replaceAll called with a non-global RegExp argument") }
+                    if !it.to_string(mut host, fv)?.contains("g") { fail it.type_error(mut host, "String.prototype.replaceAll called with a non-global RegExp argument") }
+                }
+                let m = it.get_prop_key(mut host, a0, .Sym(it.rt.sym_replace))?
+                if !(m is .Undefined || m is .Null) {
+                    if !it.rt.is_callable(m) { fail it.type_error(mut host, "Symbol.replace is not a function") }
+                    return it.call_value(mut host, m, a0, [this_val, Interp.arg(args, 1)])?
+                }
+            }
+        }
+        if id == N_SPLIT {
+            if a0 is .Obj(_) {
+                let m = it.get_prop_key(mut host, a0, .Sym(it.rt.sym_split))?
+                if !(m is .Undefined || m is .Null) {
+                    if !it.rt.is_callable(m) { fail it.type_error(mut host, "Symbol.split is not a function") }
+                    return it.call_value(mut host, m, a0, [this_val, Interp.arg(args, 1)])?
+                }
+            }
+        }
     }
     let s = it.this_string(mut host, this_val)?
     let units = utf16_units(s)
@@ -116,6 +210,9 @@ pub fn Interp.string_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         return .Num(u.to_f64())
     }
     if id == N_S_INDEXOF || id == N_S_INCLUDES || id == N_STARTSWITH {
+        if (id == N_S_INCLUDES || id == N_STARTSWITH) && it.is_regexp(mut host, a0)? {
+            fail it.type_error(mut host, "First argument must not be a regular expression")
+        }
         let needle = utf16_units(it.to_string(mut host, a0)?)
         let pos = if args.len() > 1 && !(args[1] is .Undefined) { it.to_integer(mut host, args[1])? } else { 0.0 }
         let start = if pos < 0.0 { 0 } else if pos > len.to_f64() { len } else { pos.to_u64() }
@@ -140,6 +237,9 @@ pub fn Interp.string_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         return .Num(units_rfind(units, needle, from).to_f64())
     }
     if id == N_ENDSWITH {
+        if it.is_regexp(mut host, a0)? {
+            fail it.type_error(mut host, "First argument must not be a regular expression")
+        }
         let needle = utf16_units(it.to_string(mut host, a0)?)
         let end = if args.len() > 1 && !(args[1] is .Undefined) {
             let p = it.to_integer(mut host, args[1])?

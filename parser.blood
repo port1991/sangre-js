@@ -101,6 +101,7 @@ priv fn Parser.describe(p: Parser) -> str {
         .Number => { out.push("number "); out.push(t.text) },
         .Str => out.push("string"),
         .TemplateNoSub | .TemplateHead | .TemplateMiddle | .TemplateTail => out.push("template literal"),
+        .Regex => out.push("regular expression literal"),
         .Punct => { out.push("'"); out.push(t.text); out.push("'") },
     }
     out
@@ -620,6 +621,12 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             if t.text == "import" { fail p.error("import is not supported yet") }
         },
         .TemplateNoSub | .TemplateHead => return p.template()?,
+        .Regex => {
+            let t = p.next()
+            let r = try { re_compile(t.text, t.value)? }
+            if r is .Err(e) { fail SyntaxError { message: e.message, line: t.line, column: t.column } }
+            return p.add(.RegExp { pattern: t.text, flags: t.value })
+        },
         .Punct => {
             if t.text == "(" {
                 let _ = p.next()
@@ -632,9 +639,6 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             }
             if t.text == "[" { return p.array_literal()? }
             if t.text == "{" { return p.object_literal()? }
-            if t.text == "/" || t.text == "/=" {
-                fail p.error("regular expression literals are not supported yet")
-            }
         },
         _ => {},
     }

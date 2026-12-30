@@ -114,6 +114,7 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
         .Ident(s) => { out.push("(id "); out.push(s); out.push(")") },
         .Number(v) => { out.push("(num "); out.push(num_text(v)); out.push(")") },
         .Str(s) => { out.push("(str "); out.push(quote(s)); out.push(")") },
+        .RegExp { pattern, flags } => { out.push("(regex /"); out.push(pattern); out.push("/"); out.push(flags); out.push(")") },
         .Bool(b) => out.push(if b { "true" } else { "false" }),
         .Null => out.push("null"),
         .This => out.push("this"),

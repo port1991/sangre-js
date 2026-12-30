@@ -246,6 +246,7 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
             else if it.rt.objects[o.to_u64()].class == .Error { "Error" }
             else if it.rt.objects[o.to_u64()].class == .Arguments { "Arguments" }
             else if it.rt.objects[o.to_u64()].class == .Date { "Date" }
+            else if it.rt.objects[o.to_u64()].class == .RegExp { "RegExp" }
             else if it.rt.objects[o.to_u64()].boxed {
                 match it.rt.objects[o.to_u64()].primitive {
                     .Some(.Str(_)) => "String",

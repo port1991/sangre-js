@@ -17,12 +17,13 @@ pub fn Interp.call_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     if (id >= 140 && id <= 149) || (id >= 300 && id <= 319) { return it.promise_native(mut host, id, fo, this_val, args, construct)? }
     if id >= 320 && id <= 339 { return it.generator_native(mut host, id, fo, this_val, args, construct)? }
     if id >= 340 && id <= 389 { return it.date_native(mut host, id, fo, this_val, args, construct)? }
+    if id >= 400 && id <= 429 { return it.regexp_native(mut host, id, fo, this_val, args, construct)? }
     if id >= 150 && id <= 159 { return it.symbol_native(mut host, id, this_val, args, construct)? }
     if id >= 160 && id <= 167 { return it.iterator_native(mut host, id, this_val, args)? }
     if (id >= 170 && id <= 199) || id == 168 || id == 169 { return it.collection_native(mut host, id, fo, this_val, args, construct)? }
     if id >= 20 && id <= 24 { return it.function_native(mut host, id, fo, this_val, args)? }
     if id >= 30 && id <= 55 { return it.array_native(mut host, id, this_val, args, construct)? }
-    if id >= 60 && id <= 86 { return it.string_native(mut host, id, this_val, args, construct)? }
+    if id >= 59 && id <= 89 { return it.string_native(mut host, id, this_val, args, construct)? }
     if id >= 90 && id <= 100 { return it.number_native(mut host, id, this_val, args, construct)? }
     if id >= 105 && id <= 107 { return it.boolean_native(mut host, id, this_val, args, construct)? }
     if id == N_MATH { return it.math_native(mut host, fo, args)? }

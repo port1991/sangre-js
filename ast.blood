@@ -119,6 +119,7 @@ pub enum Node {
     Ident(str),
     Number(f64),
     Str(str),
+    RegExp { pattern: str, flags: str },
     Bool(bool),
     Null,
     This,

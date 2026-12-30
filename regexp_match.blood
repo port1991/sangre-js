@@ -1,0 +1,451 @@
+namespace sangre_js
+
+// ------------------------------------------------------------ matching helpers
+
+pub fn re_advance_index(units: Vec<u32>, index: u64, unicode: bool) -> u64 {
+    if !unicode || index + 1 >= units.len() { return index + 1 }
+    let hi = units[index]
+    if hi >= 0xD800 && hi <= 0xDBFF {
+        let lo = units[index + 1]
+        if lo >= 0xDC00 && lo <= 0xDFFF { return index + 2 }
+    }
+    index + 1
+}
+
+priv fn re_read_char(units: Vec<u32>, pos: u64, unicode: bool, behind: bool) -> Option<(u32, u64)> {
+    if !behind {
+        if pos >= units.len() { return .None }
+        let c = units[pos]
+        if unicode && c >= 0xD800 && c <= 0xDBFF && pos + 1 < units.len() {
+            let lo = units[pos + 1]
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                return .Some((0x10000 + (c - 0xD800) * 1024 + (lo - 0xDC00), pos + 2))
+            }
+        }
+        return .Some((c, pos + 1))
+    }
+    if pos == 0 { return .None }
+    let c = units[pos - 1]
+    if unicode && c >= 0xDC00 && c <= 0xDFFF && pos >= 2 {
+        let hi = units[pos - 2]
+        if hi >= 0xD800 && hi <= 0xDBFF {
+            return .Some((0x10000 + (hi - 0xD800) * 1024 + (c - 0xDC00), pos - 2))
+        }
+    }
+    .Some((c, pos - 1))
+}
+
+priv fn re_match_shorthand(kind: u32, cp: u32, ignore_case: bool, unicode: bool) -> bool {
+    if kind == 'd' { return cp >= '0' && cp <= '9' }
+    if kind == 'D' { return !(cp >= '0' && cp <= '9') }
+    if kind == 'w' { return re_is_word_char(cp, if ignore_case { RE_FLAG_I } else { 0 } | if unicode { RE_FLAG_U } else { 0 }) }
+    if kind == 'W' { return !re_is_word_char(cp, if ignore_case { RE_FLAG_I } else { 0 } | if unicode { RE_FLAG_U } else { 0 }) }
+    if kind == 's' { return re_is_space(cp) }
+    if kind == 'S' { return !re_is_space(cp) }
+    false
+}
+
+/// Checks whether cp (with canonicalized form cc) matches [lo..=hi] under ignoreCase.
+priv fn re_in_range_ic(cp: u32, cc: u32, lo: u32, hi: u32, unicode: bool) -> bool {
+    if cp >= lo && cp <= hi { return true }
+    if lo == hi { return cc == re_canonicalize(lo, unicode) }
+    // Check case-fold partners of cp in O(1).
+    if unicode {
+        if cc >= 'a' && cc <= 'z' {
+            let up = cc - 32
+            if (cc >= lo && cc <= hi) || (up >= lo && up <= hi) { return true }
+            if cc == 's' && 0x017F >= lo && 0x017F <= hi { return true }
+            if cc == 'k' && 0x212A >= lo && 0x212A <= hi { return true }
+            return false
+        }
+        if cc >= 0x00E0 && cc <= 0x00FE && cc != 0x00F7 {
+            let up = cc - 32
+            return (cc >= lo && cc <= hi) || (up >= lo && up <= hi)
+        }
+        if cc == 0x00FF { return (0x00FF >= lo && 0x00FF <= hi) || (0x0178 >= lo && 0x0178 <= hi) }
+        if cc == 0x03BC { return (0x03BC >= lo && 0x03BC <= hi) || (0x00B5 >= lo && 0x00B5 <= hi) }
+        if cc >= 0x03B1 && cc <= 0x03CB {
+            let up = cc - 32
+            if (cc >= lo && cc <= hi) || (up >= lo && up <= hi) { return true }
+            if cc == 0x03C3 && 0x03C2 >= lo && 0x03C2 <= hi { return true }
+            return false
+        }
+        if cc >= 0x0430 && cc <= 0x044F {
+            let up = cc - 32
+            return (cc >= lo && cc <= hi) || (up >= lo && up <= hi)
+        }
+        if cc >= 0x0450 && cc <= 0x045F {
+            let up = cc - 80
+            return (cc >= lo && cc <= hi) || (up >= lo && up <= hi)
+        }
+        if cc >= 0xFF41 && cc <= 0xFF5A {
+            let up = cc - 32
+            return (cc >= lo && cc <= hi) || (up >= lo && up <= hi)
+        }
+        if cc >= 0x10428 && cc <= 0x1044F {
+            let up = cc - 40
+            return (cc >= lo && cc <= hi) || (up >= lo && up <= hi)
+        }
+        return false
+    }
+    // Non-unicode (uppercase canonicalization).
+    if cc >= 'A' && cc <= 'Z' {
+        let low = cc + 32
+        return (cc >= lo && cc <= hi) || (low >= lo && low <= hi)
+    }
+    if (cc >= 0x00C0 && cc <= 0x00D6) || (cc >= 0x00D8 && cc <= 0x00DE) {
+        let low = cc + 32
+        return (cc >= lo && cc <= hi) || (low >= lo && low <= hi)
+    }
+    if cc == 0x0178 { return (0x0178 >= lo && 0x0178 <= hi) || (0x00FF >= lo && 0x00FF <= hi) }
+    if cc == 0x039C { return (0x039C >= lo && 0x039C <= hi) || (0x00B5 >= lo && 0x00B5 <= hi) }
+    if cc >= 0x0391 && cc <= 0x03AB {
+        let low = cc + 32
+        if (cc >= lo && cc <= hi) || (low >= lo && low <= hi) { return true }
+        if cc == 0x03A3 && 0x03C2 >= lo && 0x03C2 <= hi { return true }
+        return false
+    }
+    if cc >= 0x0410 && cc <= 0x042F {
+        let low = cc + 32
+        return (cc >= lo && cc <= hi) || (low >= lo && low <= hi)
+    }
+    if cc >= 0x0400 && cc <= 0x040F {
+        let low = cc + 80
+        return (cc >= lo && cc <= hi) || (low >= lo && low <= hi)
+    }
+    if cc >= 0xFF21 && cc <= 0xFF3A {
+        let low = cc + 32
+        return (cc >= lo && cc <= hi) || (low >= lo && low <= hi)
+    }
+    false
+}
+
+priv fn re_match_class(cls: ReClass, cp: u32, ignore_case: bool, unicode: bool) -> bool {
+    let matched = for sp in cls.specials {
+        if re_match_shorthand(sp, cp, ignore_case, unicode) { break true }
+    } else { false }
+    if !matched {
+        if !ignore_case {
+            for (lo, hi) in cls.ranges {
+                if cp >= lo && cp <= hi { matched = true; break }
+            }
+        } else {
+            let cc = re_canonicalize(cp, unicode)
+            for (lo, hi) in cls.ranges {
+                if re_in_range_ic(cp, cc, lo, hi, unicode) { matched = true; break }
+            }
+        }
+    }
+    if cls.negated { !matched } else { matched }
+}
+
+priv fn re_match_anchor(kind: u32, units: Vec<u32>, pos: u64, flags: u32) -> bool {
+    if kind == '^' {
+        if pos == 0 { return true }
+        return (flags & RE_FLAG_M) != 0 && re_is_line_terminator(units[pos - 1])
+    }
+    if kind == '$' {
+        if pos == units.len() { return true }
+        return (flags & RE_FLAG_M) != 0 && re_is_line_terminator(units[pos])
+    }
+    let left = pos > 0 && re_is_word_char(units[pos - 1], flags)
+    let right = pos < units.len() && re_is_word_char(units[pos], flags)
+    if kind == 'b' { return left != right }
+    left == right
+}
+
+priv fn re_match_backref(units: Vec<u32>, pos: u64, cap_start: u64, cap_end: u64, ignore_case: bool, unicode: bool, behind: bool) -> Option<u64> {
+    let clen = cap_end - cap_start
+    if clen == 0 { return .Some(pos) }
+    if !behind {
+        if pos + clen > units.len() { return .None }
+        if !ignore_case {
+            for i in 0..clen {
+                if units[pos + i] != units[cap_start + i] { return .None }
+            }
+            return .Some(pos + clen)
+        }
+        let pi = pos
+        let ci = cap_start
+        while ci < cap_end {
+            if re_read_char(units, pi, unicode, false) is .Some((pc, np)) {
+                if re_read_char(units, ci, unicode, false) is .Some((cc, nc)) {
+                    if re_canonicalize(pc, unicode) != re_canonicalize(cc, unicode) { return .None }
+                    pi = np
+                    ci = nc
+                } else { return .None }
+            } else { return .None }
+        }
+        return .Some(pi)
+    }
+    if pos < clen { return .None }
+    let start = pos - clen
+    if !ignore_case {
+        for i in 0..clen {
+            if units[start + i] != units[cap_start + i] { return .None }
+        }
+        return .Some(start)
+    }
+    let pi = start
+    let ci = cap_start
+    while ci < cap_end {
+        if re_read_char(units, pi, unicode, false) is .Some((pc, np)) {
+            if re_read_char(units, ci, unicode, false) is .Some((cc, nc)) {
+                if re_canonicalize(pc, unicode) != re_canonicalize(cc, unicode) { return .None }
+                pi = np
+                ci = nc
+            } else { return .None }
+        } else { return .None }
+    }
+    if pi != pos { return .None }
+    .Some(start)
+}
+
+// ------------------------------------------------------------ explicit-stack VM
+
+priv struct ReChoice {
+    pc: u32,
+    pos: u64,
+    undo_len: u64,
+    loops: Vec<(u32, i64)>,
+}
+
+priv fn re_set_cap(mut caps: Vec<i64>, mut undo: Vec<(u32, i64)>, slot: u32, val: i64) {
+    let idx = slot.to_u64()
+    let old = caps[idx]
+    if old != val {
+        undo.push((slot, old))
+        caps[idx] = val
+    }
+}
+
+priv fn re_clear_caps(mut caps: Vec<i64>, mut undo: Vec<(u32, i64)>, start: u32, end: u32) {
+    let c = start
+    while c < end {
+        re_set_cap(mut caps, mut undo, c * 2, -1)
+        re_set_cap(mut caps, mut undo, c * 2 + 1, -1)
+        c = c + 1
+    }
+}
+
+/// Runs the bytecode VM at start_pc / start_pos. Returns true on match (caps updated).
+priv fn Interp.re_exec_vm<H: sangre_js.binding.Host>(
+    mut it: Interp, mut host: H,
+    prog: ReProgram, units: Vec<u32>,
+    start_pos: u64, start_pc: u32, behind: bool,
+    mut caps: Vec<i64>
+) -> bool fails { Thrown } {
+    let unicode = (prog.flags & RE_FLAG_U) != 0
+    let ignore_case = (prog.flags & RE_FLAG_I) != 0
+    let dot_all = (prog.flags & RE_FLAG_S) != 0
+    let pc = start_pc
+    let pos = start_pos
+    let undo: Vec<(u32, i64)> = []
+    let loops: Vec<(u32, i64)> = []
+    let bt: Vec<ReChoice> = []
+
+    loop {
+        // Respect interpreter step limit.
+        it.rt.steps = it.rt.steps + 1
+        if it.rt.steps > it.rt.step_limit {
+            it.rt.aborted = true
+            fail it.stop_error(mut host)
+        }
+
+        let failed = false
+        match prog.insts[pc.to_u64()] {
+            .Match => return true,
+            .Jmp(target) => { pc = target },
+            .Split { x, y } => {
+                bt.push(ReChoice { pc: y, pos, undo_len: undo.len(), loops: loops.clone() })
+                pc = x
+            },
+            .Char(expected) => {
+                if re_read_char(units, pos, unicode, behind) is .Some((cp, npos)) {
+                    let c = if ignore_case { re_canonicalize(cp, unicode) } else { cp }
+                    if c == expected {
+                        pos = npos
+                        pc = pc + 1
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
+            },
+            .Dot => {
+                if re_read_char(units, pos, unicode, behind) is .Some((cp, npos)) {
+                    if dot_all || !re_is_line_terminator(cp) {
+                        pos = npos
+                        pc = pc + 1
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
+            },
+            .Class(cidx) => {
+                if re_read_char(units, pos, unicode, behind) is .Some((cp, npos)) {
+                    if re_match_class(prog.classes[cidx.to_u64()], cp, ignore_case, unicode) {
+                        pos = npos
+                        pc = pc + 1
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
+            },
+            .Shorthand(kind) => {
+                if re_read_char(units, pos, unicode, behind) is .Some((cp, npos)) {
+                    if re_match_shorthand(kind, cp, ignore_case, unicode) {
+                        pos = npos
+                        pc = pc + 1
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
+            },
+            .Anchor(kind) => {
+                if re_match_anchor(kind, units, pos, prog.flags) {
+                    pc = pc + 1
+                } else {
+                    failed = true
+                }
+            },
+            .Save(slot) => {
+                re_set_cap(mut caps, mut undo, slot, pos.to_i64())
+                pc = pc + 1
+            },
+            .Clear { start, end } => {
+                re_clear_caps(mut caps, mut undo, start, end)
+                pc = pc + 1
+            },
+            .Backref(idx) => {
+                let s = caps[(idx * 2).to_u64()]
+                let e = caps[(idx * 2 + 1).to_u64()]
+                if s < 0 || e < 0 {
+                    // Unmatched capture matches the empty string per ECMA-262.
+                    pc = pc + 1
+                } else if re_match_backref(units, pos, s.to_u64(), e.to_u64(), ignore_case, unicode, behind) is .Some(npos) {
+                    pos = npos
+                    pc = pc + 1
+                } else {
+                    failed = true
+                }
+            },
+            .LoopBegin => {
+                loops.push((0, -1))
+                pc = pc + 1
+            },
+            .LoopCheck { min, max, greedy, body_pc, after_pc, cap_start: _, cap_end: _ } => {
+                let li = loops.len() - 1
+                let count = loops[li].0
+                if count < min {
+                    loops[li] = (count, pos.to_i64())
+                    pc = body_pc
+                } else if count >= max {
+                    let _ = loops.pop() ?? (0, -1)
+                    pc = after_pc
+                } else if greedy {
+                    let exit_loops = loops.clone()
+                    let _ = exit_loops.pop() ?? (0, -1)
+                    bt.push(ReChoice { pc: after_pc, pos, undo_len: undo.len(), loops: move exit_loops })
+                    loops[li] = (count, pos.to_i64())
+                    pc = body_pc
+                } else {
+                    // Lazy: push body choice (with current loops), take exit now.
+                    let cont_loops = loops.clone()
+                    cont_loops[li] = (count, pos.to_i64())
+                    // Push a choice that clears caps and runs body: we handle that by pushing
+                    // a choice at a synthetic point? Simpler: save undo before clearing, push
+                    // choice to body_pc after clearing? No: exit must keep pre-clear caps!
+                    // So push choice to run body via a helper: wait — we can just clear on entry
+                    // to body if we emit Clear at body_pc! Let's check: we only clear inside LoopCheck
+                    // when entering body. For lazy, we push choice with pc = body_pc, wait:
+                    // if we didn't emit Clear at body_pc, lazy backtrack wouldn't clear caps!
+                    // Let's handle lazy by recording cap_start/cap_end or emitting Clear at body_pc.
+                    // Even simpler: push choice with current undo_len, and emit Clear at body_pc!
+                    bt.push(ReChoice { pc: body_pc, pos, undo_len: undo.len(), loops: move cont_loops })
+                    let _ = loops.pop() ?? (0, -1)
+                    pc = after_pc
+                }
+            },
+            .LoopEnd { min, check_pc } => {
+                let li = loops.len() - 1
+                let count = loops[li].0
+                let prev = loops[li].1
+                if count >= min && pos.to_i64() == prev {
+                    failed = true
+                } else {
+                    loops[li] = (count + 1, prev)
+                    pc = check_pc
+                }
+            },
+            .Look { positive, behind: lb, sub_pc } => {
+                let sub_caps = caps.clone()
+                let ok = it.re_exec_vm(mut host, prog, units, pos, sub_pc, lb, mut sub_caps)?
+                if positive {
+                    if ok {
+                        for si in 0..caps.len() {
+                            if sub_caps[si] != caps[si] {
+                                re_set_cap(mut caps, mut undo, si.to_u32(), sub_caps[si])
+                            }
+                        }
+                        pc = pc + 1
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    if ok {
+                        failed = true
+                    } else {
+                        pc = pc + 1
+                    }
+                }
+            },
+        }
+
+        if failed {
+            if !bt.is_empty() {
+                let ch = bt.pop() ?? ReChoice { pc: 0, pos: 0, undo_len: 0, loops: [] }
+                while undo.len() > ch.undo_len {
+                    let u = undo.pop() ?? (0, -1)
+                    caps[u.0.to_u64()] = u.1
+                }
+                pc = ch.pc
+                pos = ch.pos
+                loops = ch.loops
+            } else {
+                return false
+            }
+        }
+    }
+    false
+}
+
+/// Executes prog against units starting at start_index.
+/// If sticky, only tries start_index; otherwise scans forward.
+pub fn Interp.re_match<H: sangre_js.binding.Host>(
+    mut it: Interp, mut host: H,
+    prog: ReProgram, units: Vec<u32>, start_index: u64
+) -> Option<Vec<i64>> fails { Thrown } {
+    let sticky = (prog.flags & RE_FLAG_Y) != 0
+    let unicode = (prog.flags & RE_FLAG_U) != 0
+    let nslots = (prog.num_captures + 1).to_u64() * 2
+    let idx = start_index
+    loop {
+        if idx > units.len() { return .None }
+        let caps: Vec<i64> = []
+        for _ in 0..nslots { caps.push(-1) }
+        let ok = it.re_exec_vm(mut host, prog, units, idx, 0, false, mut caps)?
+        if ok { return .Some(move caps) }
+        if sticky { return .None }
+        if idx == units.len() { return .None }
+        idx = re_advance_index(units, idx, unicode)
+    }
+    .None
+}

@@ -62,6 +62,7 @@ priv const N_LASTINDEXOF: u32 = 53
 priv const N_FILL: u32 = 54
 priv const N_REDUCERIGHT: u32 = 55
 
+priv const N_FROMCODEPOINT: u32 = 59
 priv const N_STRING: u32 = 60
 priv const N_FROMCHARCODE: u32 = 61
 priv const N_CHARAT: u32 = 62
@@ -89,6 +90,9 @@ priv const N_PADEND: u32 = 83
 priv const N_S_TOSTRING: u32 = 84
 priv const N_AT: u32 = 85
 priv const N_CODEPOINTAT: u32 = 86
+priv const N_S_MATCH: u32 = 87
+priv const N_S_MATCHALL: u32 = 88
+priv const N_S_SEARCH: u32 = 89
 
 priv const N_NUMBER: u32 = 90
 priv const N_NUM_ISNAN: u32 = 91
@@ -242,6 +246,7 @@ pub fn Interp.new() -> Interp {
     rt.define(rt.string_proto, "constructor", Property { value: .Obj(string), enumerable: false })
     rt.define(rt.string_proto, "length", Property { value: .Num(0.0), writable: false, enumerable: false, configurable: false })
     let _ = rt.method(string, "fromCharCode", N_FROMCHARCODE, 1)
+    let _ = rt.method(string, "fromCodePoint", N_FROMCODEPOINT, 1)
     let sp = rt.string_proto
     let _ = rt.method(sp, "charAt", N_CHARAT, 1)
     let _ = rt.method(sp, "charCodeAt", N_CHARCODEAT, 1)
@@ -254,6 +259,9 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(sp, "slice", N_S_SLICE, 2)
     let _ = rt.method(sp, "substring", N_SUBSTRING, 2)
     let _ = rt.method(sp, "substr", N_SUBSTR, 2)
+    let _ = rt.method(sp, "match", N_S_MATCH, 1)
+    let _ = rt.method(sp, "matchAll", N_S_MATCHALL, 1)
+    let _ = rt.method(sp, "search", N_S_SEARCH, 1)
     let _ = rt.method(sp, "split", N_SPLIT, 2)
     let _ = rt.method(sp, "replace", N_REPLACE, 2)
     let _ = rt.method(sp, "replaceAll", N_REPLACEALL, 2)
@@ -359,6 +367,7 @@ pub fn Interp.new() -> Interp {
     rt.init_promises()
     rt.init_generators()
     rt.init_dates()
+    rt.init_regexps()
     rt.global_var("globalThis", .Obj(rt.global))
     rt.define(rt.global, "undefined", Property { value: .Undefined, writable: false, enumerable: false, configurable: false })
     rt.define(rt.global, "NaN", Property { value: .Num(std.f64.NAN), writable: false, enumerable: false, configurable: false })

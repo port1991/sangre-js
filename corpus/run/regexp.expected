@@ -1,0 +1,29 @@
+div 4 4 4 4
+if-re true
+blk-re true
+fn-re true
+ret-re true
+alt abcbd b
+backref hi-hi null
+named 2026 true
+lookahead foo false true
+lookbehind 42 42 b
+greedy-lazy axbxb axb
+empty-quant aa aa 
+flags dgimsuy (?:) a\/b
+dotall false true
+multiline true false
+unicode true false true
+casefold true true false
+sticky 123 5 null
+indices [[1,2],[1,2],null] {"x":[1,2]}
+match ["1","2","3"]
+matchAll ["a1@0","b2@2"]
+search 6
+replace 12/30/2026 ($ 2026-12-30)
+replaceFn a[1@1]b[2@3]
+replaceAll a_b_c
+split ["a","1","b","2","c"]
+splitLim ["a","b"]
+proto (?:)  undefined [object RegExp]
+sub true true aaa

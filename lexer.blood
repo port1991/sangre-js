@@ -34,6 +34,7 @@ pub enum TokenKind {
     /// Template end.
     TemplateTail,
     Punct,
+    Regex,
 }
 
 /// One lexical token.
@@ -66,6 +67,21 @@ pub struct Lexer {
     newline: bool = false,
     /// Brace depth of each open template substitution, innermost last.
     template_braces: Vec<u64> = [],
+    /// True when '/' at the current position starts a regular expression literal.
+    allow_regex: bool = true,
+    prev_kind: TokenKind = .Eof,
+    prev_text: str = "",
+    prev_was_dot: bool = false,
+    /// For each open '(', true if it is the head of if/while/for/with/switch/catch.
+    paren_is_stmt: Vec<bool> = [],
+    /// For each open '{', true if it is a block/declaration body (so '}' allows regex).
+    brace_is_block: Vec<bool> = [],
+    /// Pending function/class declaration (true) vs expression (false) before its '{'.
+    pending_decl_brace: Option<bool> = .None,
+    /// Nesting of generator/async function bodies for contextual yield/await regexes.
+    saw_fn_star: bool = false,
+    saw_async: bool = false,
+    fn_flags: Vec<(bool, bool)> = [],
 }
 
 // ---------------------------------------------------------------- characters
@@ -586,6 +602,130 @@ priv fn Lexer.scan_punct(mut l: Lexer) -> Token fails { SyntaxError } {
     fail l.error(msg)
 }
 
+
+priv fn Lexer.scan_regex(mut l: Lexer) -> Token fails { SyntaxError } {
+    let sl = l.line
+    let sc = l.col
+    let _ = l.advance() // opening '/'
+    let pat_start = l.pos
+    let in_class = false
+    let pat_end = l.pos
+    loop {
+        if l.at_end() || is_line_terminator(l.peek()) {
+            fail l.error_at("unterminated regular expression literal", sl, sc)
+        }
+        let c = l.advance()
+        if c == '\\' {
+            if l.at_end() || is_line_terminator(l.peek()) {
+                fail l.error_at("unterminated regular expression literal", sl, sc)
+            }
+            let _ = l.advance()
+        } else if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '/' && !in_class {
+            pat_end = l.pos - 1
+            break
+        }
+    }
+    let pattern = l.src[pat_start..pat_end].clone()
+    let fstart = l.pos
+    while !l.at_end() && (is_ident_part(l.peek()) || l.peek() == '\\') {
+        let _ = l.advance()
+    }
+    let flags = l.src[fstart..l.pos].clone()
+    Token { kind: .Regex, text: move pattern, value: move flags }
+}
+
+priv fn Lexer.update_regex_ctx(mut l: Lexer, tok: Token, nl: bool) {
+    let prev_allow = l.allow_regex
+    let prev_dot = l.prev_kind == .Punct && (l.prev_text == "." || l.prev_text == "?.")
+    let k = tok.kind
+    let tx = tok.text.clone()
+
+    if k == .Punct {
+        if tx == "(" {
+            let is_head = !l.prev_was_dot && l.prev_kind == .Keyword && (
+                l.prev_text == "if" || l.prev_text == "while" || l.prev_text == "for" ||
+                l.prev_text == "with" || l.prev_text == "switch" || l.prev_text == "catch"
+            )
+            l.paren_is_stmt.push(is_head)
+            l.allow_regex = true
+        } else if tx == ")" {
+            let is_head = l.paren_is_stmt.pop() ?? false
+            l.allow_regex = is_head
+        } else if tx == "{" {
+            let is_block = if l.pending_decl_brace is .Some(b) {
+                l.pending_decl_brace = .None
+                b
+            } else if l.prev_kind == .Eof { true }
+            else if l.prev_kind == .Punct && (l.prev_text == ";" || l.prev_text == "{" || l.prev_text == "}" || l.prev_text == "=>") { true }
+            else if l.prev_kind == .Punct && l.prev_text == ")" && prev_allow { true }
+            else if l.prev_kind == .Keyword && (l.prev_text == "else" || l.prev_text == "do" || l.prev_text == "try" || l.prev_text == "finally") { true }
+            else { false }
+            l.brace_is_block.push(is_block)
+            l.fn_flags.push((l.saw_fn_star, l.saw_async))
+            l.saw_fn_star = false
+            l.saw_async = false
+            l.allow_regex = true
+        } else if tx == "}" {
+            let is_block = l.brace_is_block.pop() ?? true
+            let _ = l.fn_flags.pop() ?? (false, false)
+            l.allow_regex = is_block
+        } else if tx == "]" {
+            l.allow_regex = false
+        } else if tx == "++" || tx == "--" {
+            // Postfix ++/-- keeps division; prefix allows regex.
+            l.allow_regex = prev_allow || nl
+        } else if tx == "*" && l.prev_kind == .Keyword && l.prev_text == "function" {
+            l.saw_fn_star = true
+            l.allow_regex = true
+        } else {
+            l.allow_regex = true
+        }
+    } else if k == .Keyword {
+        if prev_dot {
+            l.allow_regex = false
+        } else if tx == "this" || tx == "true" || tx == "false" || tx == "null" || tx == "super" {
+            l.allow_regex = false
+        } else {
+            if tx == "function" || tx == "class" {
+                // Declaration when at statement start (after Eof, ;, {, }, or statement-head )).
+                let is_decl = l.prev_kind == .Eof ||
+                    (l.prev_kind == .Punct && (l.prev_text == ";" || l.prev_text == "{" || (l.prev_text == "}" && prev_allow) || (l.prev_text == ")" && prev_allow))) ||
+                    (l.prev_kind == .Keyword && (l.prev_text == "else" || l.prev_text == "do" || l.prev_text == "export" || l.prev_text == "default")) ||
+                    (l.prev_kind == .Ident && l.prev_text == "async" && !nl)
+                l.pending_decl_brace = .Some(is_decl)
+            }
+            l.allow_regex = true
+        }
+    } else if k == .TemplateHead || k == .TemplateMiddle {
+        l.allow_regex = true
+    } else if k == .Ident {
+        if !prev_dot && tx == "async" { l.saw_async = true }
+        // Contextual yield/await allow regex inside generator/async bodies.
+        let in_gen = false
+        let in_async = false
+        for (g, a) in l.fn_flags {
+            if g { in_gen = true }
+            if a { in_async = true }
+        }
+        if !prev_dot && ((tx == "yield" && in_gen) || (tx == "await" && in_async)) {
+            l.allow_regex = true
+        } else {
+            l.allow_regex = false
+        }
+    } else {
+        // Number, Str, TemplateNoSub, TemplateTail, Regex, Eof
+        l.allow_regex = false
+    }
+
+    l.prev_was_dot = prev_dot
+    l.prev_kind = k
+    l.prev_text = tx
+}
+
 // ---------------------------------------------------------------- driver
 
 priv fn Lexer.next_token(mut l: Lexer) -> Token fails { SyntaxError } {
@@ -598,9 +738,11 @@ priv fn Lexer.next_token(mut l: Lexer) -> Token fails { SyntaxError } {
     if l.peek() == '}' && l.template_braces.len() > 0 && l.template_braces[l.template_braces.len() - 1] == 0 {
         l.template_braces.truncate(l.template_braces.len() - 1)
         let t = l.scan_template(true)?
+        l.update_regex_ctx(t, nl)
         return Token { line, column, newline_before: nl, ..t }
     }
     let tok = l.scan_token_body()?
+    l.update_regex_ctx(tok, nl)
     Token { line, column, newline_before: nl, ..tok }
 }
 
@@ -618,6 +760,9 @@ priv fn Lexer.scan_token_body(mut l: Lexer) -> Token fails { SyntaxError } {
     }
     if c == '`' {
         return l.scan_template(false)?
+    }
+    if c == '/' && l.allow_regex {
+        return l.scan_regex()?
     }
     let t = l.scan_punct()?
     if t.text == "{" && l.template_braces.len() > 0 {

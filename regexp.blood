@@ -1,0 +1,778 @@
+namespace sangre_js
+
+// Native ids for RegExp (400..429).
+pub const N_REGEXP: u32 = 400
+pub const N_REGEXP_EXEC: u32 = 401
+pub const N_REGEXP_TEST: u32 = 402
+pub const N_REGEXP_TOSTRING: u32 = 403
+pub const N_REGEXP_GET_SOURCE: u32 = 404
+pub const N_REGEXP_GET_FLAGS: u32 = 405
+pub const N_REGEXP_GET_GLOBAL: u32 = 406
+pub const N_REGEXP_GET_IGNORECASE: u32 = 407
+pub const N_REGEXP_GET_MULTILINE: u32 = 408
+pub const N_REGEXP_GET_DOTALL: u32 = 409
+pub const N_REGEXP_GET_UNICODE: u32 = 410
+pub const N_REGEXP_GET_STICKY: u32 = 411
+pub const N_REGEXP_GET_HASINDICES: u32 = 412
+pub const N_REGEXP_MATCH: u32 = 413
+pub const N_REGEXP_MATCHALL: u32 = 414
+pub const N_REGEXP_REPLACE: u32 = 415
+pub const N_REGEXP_SEARCH: u32 = 416
+pub const N_REGEXP_SPLIT: u32 = 417
+pub const N_REGEXP_SPECIES: u32 = 418
+pub const N_REGEXP_ITER_NEXT: u32 = 419
+pub const N_REGEXP_COMPILE: u32 = 420
+
+/// State of a RegExp String Iterator created by RegExp.prototype[Symbol.matchAll].
+pub struct ReIterState {
+    pub matcher: Value,
+    pub s: str,
+    pub global: bool,
+    pub full_unicode: bool,
+    pub done: bool = false,
+}
+
+// ------------------------------------------------------------ realm installation
+
+priv fn Rt.re_native_fn(mut rt: Rt, name: str, id: u32, length: u64, ctor: bool) -> u32 {
+    let o = rt.new_object(.Some(rt.function_proto))
+    rt.objects[o.to_u64()].class = .Function
+    rt.objects[o.to_u64()].callable = .Some(.Native { id, name: name.clone() })
+    rt.objects[o.to_u64()].is_constructor = ctor
+    rt.define(o, "length", Property { value: .Num(length.to_f64()), writable: false, enumerable: false })
+    rt.define(o, "name", Property { value: rt.intern(name), writable: false, enumerable: false })
+    o
+}
+
+priv fn Rt.re_method(mut rt: Rt, target: u32, name: str, id: u32, length: u64) -> u32 {
+    let f = rt.re_native_fn(name, id, length, false)
+    rt.define(target, name, Property { value: .Obj(f), enumerable: false })
+    f
+}
+
+priv fn Rt.re_getter(mut rt: Rt, target: u32, name: str, id: u32) {
+    let gname = "get "
+    gname.push(name)
+    let g = rt.re_native_fn(gname, id, 0, false)
+    rt.define(target, name, Property { kind: .Accessor, getter: .Obj(g), enumerable: false, configurable: true })
+}
+
+/// Installs RegExp, RegExp.prototype, and %RegExpStringIteratorPrototype%.
+pub fn Rt.init_regexps(mut rt: Rt) {
+    let rp = rt.new_object(.Some(rt.object_proto))
+    rt.regexp_proto = rp
+    let rc = rt.re_native_fn("RegExp", N_REGEXP, 2, true)
+    rt.regexp_ctor = rc
+    rt.define(rc, "prototype", Property { value: .Obj(rp), writable: false, enumerable: false, configurable: false })
+    let sp = rt.re_native_fn("get [Symbol.species]", N_REGEXP_SPECIES, 0, false)
+    rt.define_key(rc, .Sym(rt.sym_species), Property { kind: .Accessor, getter: .Obj(sp), enumerable: false, configurable: true })
+    rt.global_var("RegExp", .Obj(rc))
+
+    rt.define(rp, "constructor", Property { value: .Obj(rc), enumerable: false })
+    let _ = rt.re_method(rp, "exec", N_REGEXP_EXEC, 1)
+    let _ = rt.re_method(rp, "test", N_REGEXP_TEST, 1)
+    let _ = rt.re_method(rp, "toString", N_REGEXP_TOSTRING, 0)
+    let _ = rt.re_method(rp, "compile", N_REGEXP_COMPILE, 2)
+
+    rt.re_getter(rp, "source", N_REGEXP_GET_SOURCE)
+    rt.re_getter(rp, "flags", N_REGEXP_GET_FLAGS)
+    rt.re_getter(rp, "global", N_REGEXP_GET_GLOBAL)
+    rt.re_getter(rp, "ignoreCase", N_REGEXP_GET_IGNORECASE)
+    rt.re_getter(rp, "multiline", N_REGEXP_GET_MULTILINE)
+    rt.re_getter(rp, "dotAll", N_REGEXP_GET_DOTALL)
+    rt.re_getter(rp, "unicode", N_REGEXP_GET_UNICODE)
+    rt.re_getter(rp, "sticky", N_REGEXP_GET_STICKY)
+    rt.re_getter(rp, "hasIndices", N_REGEXP_GET_HASINDICES)
+
+    let fm = rt.re_native_fn("[Symbol.match]", N_REGEXP_MATCH, 1, false)
+    rt.define_key(rp, .Sym(rt.sym_match), Property { value: .Obj(fm), writable: true, enumerable: false, configurable: true })
+    let fma = rt.re_native_fn("[Symbol.matchAll]", N_REGEXP_MATCHALL, 1, false)
+    rt.define_key(rp, .Sym(rt.sym_match_all), Property { value: .Obj(fma), writable: true, enumerable: false, configurable: true })
+    let fr = rt.re_native_fn("[Symbol.replace]", N_REGEXP_REPLACE, 2, false)
+    rt.define_key(rp, .Sym(rt.sym_replace), Property { value: .Obj(fr), writable: true, enumerable: false, configurable: true })
+    let fs = rt.re_native_fn("[Symbol.search]", N_REGEXP_SEARCH, 1, false)
+    rt.define_key(rp, .Sym(rt.sym_search), Property { value: .Obj(fs), writable: true, enumerable: false, configurable: true })
+    let fsp = rt.re_native_fn("[Symbol.split]", N_REGEXP_SPLIT, 2, false)
+    rt.define_key(rp, .Sym(rt.sym_split), Property { value: .Obj(fsp), writable: true, enumerable: false, configurable: true })
+
+    // %RegExpStringIteratorPrototype%
+    let rip = rt.new_object(.Some(rt.iter_proto))
+    rt.regexp_iter_proto = rip
+    let _ = rt.re_method(rip, "next", N_REGEXP_ITER_NEXT, 0)
+    rt.define_key(rip, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("RegExp String Iterator"), writable: false, enumerable: false, configurable: true })
+}
+
+
+priv fn re_same_value(rt: Rt, a: Value, b: Value) -> bool {
+    if a is .Num(x) && b is .Num(y) {
+        if std.f64.is_nan(x) && std.f64.is_nan(y) { return true }
+        if x == 0.0 && y == 0.0 { return (1.0 / x) == (1.0 / y) }
+        return x == y
+    }
+    if a is .Str(x) && b is .Str(y) { return rt.s(x) == rt.s(y) }
+    if a is .Bool(x) && b is .Bool(y) { return x == y }
+    if a is .Sym(x) && b is .Sym(y) { return x == y }
+    if a is .Obj(x) && b is .Obj(y) { return x == y }
+    if a is .Undefined && b is .Undefined { return true }
+    if a is .Null && b is .Null { return true }
+    false
+}
+
+// ------------------------------------------------------------ helpers
+
+pub fn Interp.regexp_prog_id(it: Interp, v: Value) -> Option<u64> {
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .RegExp {
+            if it.rt.objects[o.to_u64()].primitive is .Some(.Num(n)) {
+                return .Some(n.to_u64())
+            }
+        }
+    }
+    .None
+}
+
+pub fn Interp.new_regexp_obj(mut it: Interp, move prog: ReProgram) -> u32 {
+    let idx = it.rt.regexps.len()
+    it.rt.regexps.push(prog)
+    let o = it.rt.new_object(.Some(it.rt.regexp_proto))
+    it.rt.objects[o.to_u64()].class = .RegExp
+    it.rt.objects[o.to_u64()].primitive = .Some(.Num(idx.to_f64()))
+    it.rt.define(o, "lastIndex", Property { value: .Num(0.0), writable: true, enumerable: false, configurable: false })
+    o
+}
+
+/// Creates a RegExp instance from pattern and flags (used by literals and RegExpCreate).
+pub fn Interp.re_create<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, pattern: str, flags: str) -> u32 fails { Thrown } {
+    let r = try { re_compile(pattern, flags)? }
+    match r {
+        .Ok(prog) => it.new_regexp_obj(move prog),
+        .Err(e) => fail it.throw_error(mut host, 3, e.message),
+    }
+}
+
+/// ECMA-262 IsRegExp(argument).
+pub fn Interp.is_regexp<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> bool fails { Thrown } {
+    if v is .Obj(o) {
+        let matcher = it.get_prop_key(mut host, v, .Sym(it.rt.sym_match))?
+        if !(matcher is .Undefined) { return to_boolean(it.rt, matcher) }
+        return it.rt.objects[o.to_u64()].class == .RegExp
+    }
+    false
+}
+
+/// ECMA-262 SpeciesConstructor(O, %RegExp%).
+priv fn Interp.re_species_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: Value) -> Value fails { Thrown } {
+    let c = it.get_property(mut host, o, "constructor")?
+    if c is .Undefined { return .Obj(it.rt.regexp_ctor) }
+    if !(c is .Obj(_)) { fail it.type_error(mut host, "constructor is not an object") }
+    let s = it.get_prop_key(mut host, c, .Sym(it.rt.sym_species))?
+    if s is .Undefined || s is .Null { return .Obj(it.rt.regexp_ctor) }
+    if s is .Obj(so) && it.rt.objects[so.to_u64()].is_constructor { return s }
+    fail it.type_error(mut host, "species is not a constructor")
+}
+
+/// ECMA-262 RegExpExec(R, S): uses custom exec if callable, else RegExpBuiltinExec.
+pub fn Interp.re_exec<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, r: Value, s: str) -> Value fails { Thrown } {
+    let exec = it.get_property(mut host, r, "exec")?
+    if it.rt.is_callable(exec) {
+        let res = it.call_value(mut host, exec, r, [it.rt.intern(s)])?
+        if !(res is .Obj(_) || res is .Null) {
+            fail it.type_error(mut host, "RegExp exec method returned something other than an Object or null")
+        }
+        return res
+    }
+    it.re_builtin_exec(mut host, r, s)?
+}
+
+
+/// Strict Set(O, "lastIndex", value, true): throws TypeError if non-writable.
+priv fn Interp.re_set_last_index<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, value: Value) -> () fails { Thrown } {
+    if base is .Obj(o) {
+        if it.rt.find_prop(o, "lastIndex") is .Some((_, p)) {
+            if p.kind == .Accessor {
+                if p.setter is .Undefined {
+                    fail it.type_error(mut host, "cannot set property which has only a getter")
+                }
+                let _ = it.call_value(mut host, p.setter, base, [value])?
+                return
+            }
+            if !p.writable {
+                fail it.type_error(mut host, "cannot assign to read only property 'lastIndex'")
+            }
+        }
+        if it.rt.own(o, "lastIndex") is .Some(op) {
+            if !op.writable {
+                fail it.type_error(mut host, "cannot assign to read only property 'lastIndex'")
+            }
+            it.rt.put_own(o, "lastIndex", value)
+            return
+        }
+        if !it.rt.objects[o.to_u64()].extensible {
+            fail it.type_error(mut host, "cannot add property 'lastIndex', object is not extensible")
+        }
+        it.rt.put_own(o, "lastIndex", value)
+        return
+    }
+    fail it.type_error(mut host, "cannot set lastIndex on non-object")
+}
+
+/// ECMA-262 RegExpBuiltinExec(R, S).
+pub fn Interp.re_builtin_exec<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, r: Value, s: str) -> Value fails { Thrown } {
+    let pid_opt = it.regexp_prog_id(r)
+    if pid_opt is .None { fail it.type_error(mut host, "Method RegExp.prototype.exec called on incompatible receiver") }
+    let pid = pid_opt ?? 0
+    let prog = it.rt.regexps[pid].clone()
+    let units = utf16_units(s)
+    let len = units.len()
+    let li_val = it.get_property(mut host, r, "lastIndex")?
+    let last_index = it.to_length(mut host, li_val)?
+    let global = (prog.flags & RE_FLAG_G) != 0
+    let sticky = (prog.flags & RE_FLAG_Y) != 0
+    let unicode = (prog.flags & RE_FLAG_U) != 0
+    let has_indices = (prog.flags & RE_FLAG_D) != 0
+    if !global && !sticky { last_index = 0 }
+    if last_index > len {
+        if global || sticky { it.re_set_last_index(mut host, r, .Num(0.0))? }
+        return .Null
+    }
+    if unicode && last_index > 0 && last_index < len {
+        let prev = units[last_index - 1]
+        let cur = units[last_index]
+        if prev >= 0xD800 && prev <= 0xDBFF && cur >= 0xDC00 && cur <= 0xDFFF {
+            last_index = last_index - 1
+        }
+    }
+    let m = it.re_match(mut host, prog, units, last_index)?
+    if m is .None {
+        if global || sticky { it.re_set_last_index(mut host, r, .Num(0.0))? }
+        return .Null
+    }
+    let caps = m ?? []
+    let match_start = caps[0].to_u64()
+    let match_end = caps[1].to_u64()
+    if global || sticky {
+        it.re_set_last_index(mut host, r, .Num(match_end.to_f64()))?
+    }
+    let ncaps = prog.num_captures.to_u64()
+    let arr = it.new_array(mut host)
+    it.rt.put_own(arr, "0", it.rt.intern(units_slice(units, match_start, match_end)))
+    let i: u64 = 1
+    while i <= ncaps {
+        let cs = caps[i * 2]
+        let ce = caps[i * 2 + 1]
+        let v = if cs >= 0 && ce >= 0 { it.rt.intern(units_slice(units, cs.to_u64(), ce.to_u64())) } else { Value.Undefined }
+        it.rt.put_own(arr, Interp.idx_key(i), v)
+        i = i + 1
+    }
+    it.set_array_length(mut host, arr, ncaps + 1)
+    it.rt.put_own(arr, "index", .Num(match_start.to_f64()))
+    it.rt.put_own(arr, "input", it.rt.intern(s))
+    if prog.group_names.is_empty() {
+        it.rt.put_own(arr, "groups", .Undefined)
+    } else {
+        let grp = it.rt.new_object(.None)
+        for (gname, gidx) in prog.group_names {
+            let cs = caps[gidx.to_u64() * 2]
+            let ce = caps[gidx.to_u64() * 2 + 1]
+            let v = if cs >= 0 && ce >= 0 { it.rt.intern(units_slice(units, cs.to_u64(), ce.to_u64())) } else { Value.Undefined }
+            it.rt.put_own(grp, gname, v)
+        }
+        it.rt.put_own(arr, "groups", .Obj(grp))
+    }
+    if has_indices {
+        let ind = it.new_array(mut host)
+        let k: u64 = 0
+        while k <= ncaps {
+            let cs = caps[k * 2]
+            let ce = caps[k * 2 + 1]
+            if cs >= 0 && ce >= 0 {
+                let pair = it.new_array(mut host)
+                it.rt.put_own(pair, "0", .Num(cs.to_f64()))
+                it.rt.put_own(pair, "1", .Num(ce.to_f64()))
+                it.set_array_length(mut host, pair, 2)
+                it.rt.put_own(ind, Interp.idx_key(k), .Obj(pair))
+            } else {
+                it.rt.put_own(ind, Interp.idx_key(k), .Undefined)
+            }
+            k = k + 1
+        }
+        it.set_array_length(mut host, ind, ncaps + 1)
+        if prog.group_names.is_empty() {
+            it.rt.put_own(ind, "groups", .Undefined)
+        } else {
+            let igrp = it.rt.new_object(.None)
+            for (gname, gidx) in prog.group_names {
+                let cs = caps[gidx.to_u64() * 2]
+                let ce = caps[gidx.to_u64() * 2 + 1]
+                if cs >= 0 && ce >= 0 {
+                    let pair = it.new_array(mut host)
+                    it.rt.put_own(pair, "0", .Num(cs.to_f64()))
+                    it.rt.put_own(pair, "1", .Num(ce.to_f64()))
+                    it.set_array_length(mut host, pair, 2)
+                    it.rt.put_own(igrp, gname, .Obj(pair))
+                } else {
+                    it.rt.put_own(igrp, gname, .Undefined)
+                }
+            }
+            it.rt.put_own(ind, "groups", .Obj(igrp))
+        }
+        it.rt.put_own(arr, "indices", .Obj(ind))
+    }
+    .Obj(arr)
+}
+
+/// ECMA-262 GetSubstitution(matched, str, position, captures, namedCaptures, replacementTemplate).
+pub fn Interp.get_substitution<H: sangre_js.binding.Host>(
+    mut it: Interp, mut host: H,
+    matched: str, full_units: Vec<u32>, position: u64,
+    captures: Vec<Option<str>>, named_captures: Value, replacement: str
+) -> str fails { Thrown } {
+    let ru = utf16_units(replacement)
+    let mu = utf16_units(matched)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < ru.len() {
+        if ru[i] == '$' && i + 1 < ru.len() {
+            let c = ru[i + 1]
+            if c == '$' {
+                out.push('$')
+                i = i + 2
+                continue
+            }
+            if c == '&' {
+                for u in mu { out.push(u) }
+                i = i + 2
+                continue
+            }
+            if c == 96 { // backtick
+                for k in 0..position { out.push(full_units[k]) }
+                i = i + 2
+                continue
+            }
+            if c == 39 { // single quote
+                let k = position + mu.len()
+                while k < full_units.len() {
+                    out.push(full_units[k])
+                    k = k + 1
+                }
+                i = i + 2
+                continue
+            }
+            if c >= '0' && c <= '9' {
+                let ncaps = captures.len()
+                let d1 = (c - '0').to_u64()
+                // Try two-digit $nn first if valid and <= ncaps.
+                if i + 2 < ru.len() && ru[i + 2] >= '0' && ru[i + 2] <= '9' {
+                    let d2 = d1 * 10 + (ru[i + 2] - '0').to_u64()
+                    if d2 >= 1 && d2 <= ncaps {
+                        if captures[d2 - 1] is .Some(cs) {
+                            for u in utf16_units(cs) { out.push(u) }
+                        }
+                        i = i + 3
+                        continue
+                    }
+                }
+                if d1 >= 1 && d1 <= ncaps {
+                    if captures[d1 - 1] is .Some(cs) {
+                        for u in utf16_units(cs) { out.push(u) }
+                    }
+                    i = i + 2
+                    continue
+                }
+            }
+            if c == '<' && !(named_captures is .Undefined) {
+                let k = i + 2
+                while k < ru.len() && ru[k] != '>' { k = k + 1 }
+                if k < ru.len() && ru[k] == '>' {
+                    let gname = units_slice(ru, i + 2, k)
+                    let gv = it.get_property(mut host, named_captures, gname)?
+                    if !(gv is .Undefined) {
+                        let gs = it.to_string(mut host, gv)?
+                        for u in utf16_units(gs) { out.push(u) }
+                    }
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        out.push(ru[i])
+        i = i + 1
+    }
+    utf16_to_string(out)
+}
+
+// ------------------------------------------------------------ native dispatch
+
+pub fn Interp.regexp_native<H: sangre_js.binding.Host>(
+    mut it: Interp, mut host: H, id: u32, fo: u32,
+    this_val: Value, args: Vec<Value>, construct: bool
+) -> Value fails { Thrown } {
+    let a0 = Interp.arg(args, 0)
+    let a1 = Interp.arg(args, 1)
+
+    if id == N_REGEXP {
+        let pat_is_re = it.is_regexp(mut host, a0)?
+        if !construct && pat_is_re && a1 is .Undefined {
+            let pctor = it.get_property(mut host, a0, "constructor")?
+            if pctor is .Obj(co) && co == fo { return a0 }
+        }
+        let pat = ""
+        let flg = ""
+        if it.regexp_prog_id(a0) is .Some(pid) {
+            pat = it.rt.regexps[pid].source.clone()
+            flg = if a1 is .Undefined { re_flags_string(it.rt.regexps[pid].flags) } else { it.to_string(mut host, a1)? }
+        } else if pat_is_re {
+            let pv = it.get_property(mut host, a0, "source")?
+            let fv = if a1 is .Undefined { it.get_property(mut host, a0, "flags")? } else { a1 }
+            pat = if pv is .Undefined { "" } else { it.to_string(mut host, pv)? }
+            flg = if fv is .Undefined { "" } else { it.to_string(mut host, fv)? }
+        } else {
+            pat = if a0 is .Undefined { "" } else { it.to_string(mut host, a0)? }
+            flg = if a1 is .Undefined { "" } else { it.to_string(mut host, a1)? }
+        }
+        return .Obj(it.re_create(mut host, pat, flg)?)
+    }
+
+    if id == N_REGEXP_SPECIES { return this_val }
+
+    if id == N_REGEXP_EXEC {
+        let s = it.to_string(mut host, a0)?
+        return it.re_builtin_exec(mut host, this_val, s)?
+    }
+
+    if id == N_REGEXP_TEST {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype.test")?
+        let s = it.to_string(mut host, a0)?
+        let res = it.re_exec(mut host, this_val, s)?
+        return .Bool(!(res is .Null))
+    }
+
+    if id == N_REGEXP_TOSTRING {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype.toString")?
+        let _v_pat = it.get_property(mut host, this_val, "source")?
+        let pat = it.to_string(mut host, _v_pat)?
+        let _v_flg = it.get_property(mut host, this_val, "flags")?
+        let flg = it.to_string(mut host, _v_flg)?
+        let out = "/"
+        out.push(pat)
+        out.push("/")
+        out.push(flg)
+        return it.rt.intern(out)
+    }
+
+    if id == N_REGEXP_GET_SOURCE {
+        if this_val is .Obj(o) && o == it.rt.regexp_proto { return it.rt.intern("(?:)") }
+        if it.regexp_prog_id(this_val) is .Some(pid) {
+            return it.rt.intern(re_escape_source(it.rt.regexps[pid].source))
+        }
+        fail it.type_error(mut host, "get RegExp.prototype.source called on incompatible receiver")
+    }
+
+    if id == N_REGEXP_GET_FLAGS {
+        let _ = it.require_object(mut host, this_val, "get RegExp.prototype.flags")?
+        let out = ""
+        let _f_hasIndices = it.get_property(mut host, this_val, "hasIndices")?
+        if to_boolean(it.rt, _f_hasIndices) { out.push("d") }
+        let _f_global = it.get_property(mut host, this_val, "global")?
+        if to_boolean(it.rt, _f_global) { out.push("g") }
+        let _f_ignoreCase = it.get_property(mut host, this_val, "ignoreCase")?
+        if to_boolean(it.rt, _f_ignoreCase) { out.push("i") }
+        let _f_multiline = it.get_property(mut host, this_val, "multiline")?
+        if to_boolean(it.rt, _f_multiline) { out.push("m") }
+        let _f_dotAll = it.get_property(mut host, this_val, "dotAll")?
+        if to_boolean(it.rt, _f_dotAll) { out.push("s") }
+        let _f_unicode = it.get_property(mut host, this_val, "unicode")?
+        if to_boolean(it.rt, _f_unicode) { out.push("u") }
+        let _f_sticky = it.get_property(mut host, this_val, "sticky")?
+        if to_boolean(it.rt, _f_sticky) { out.push("y") }
+        return it.rt.intern(out)
+    }
+
+    if id >= N_REGEXP_GET_GLOBAL && id <= N_REGEXP_GET_HASINDICES {
+        if this_val is .Obj(o) && o == it.rt.regexp_proto { return .Undefined }
+        if it.regexp_prog_id(this_val) is .Some(pid) {
+            let f = it.rt.regexps[pid].flags
+            let bit: u32 = if id == N_REGEXP_GET_GLOBAL { RE_FLAG_G }
+                else if id == N_REGEXP_GET_IGNORECASE { RE_FLAG_I }
+                else if id == N_REGEXP_GET_MULTILINE { RE_FLAG_M }
+                else if id == N_REGEXP_GET_DOTALL { RE_FLAG_S }
+                else if id == N_REGEXP_GET_UNICODE { RE_FLAG_U }
+                else if id == N_REGEXP_GET_STICKY { RE_FLAG_Y }
+                else { RE_FLAG_D }
+            return .Bool((f & bit) != 0)
+        }
+        fail it.type_error(mut host, "RegExp flag getter called on incompatible receiver")
+    }
+
+    if id == N_REGEXP_COMPILE {
+        let pid_opt = it.regexp_prog_id(this_val)
+        if pid_opt is .None { fail it.type_error(mut host, "RegExp.prototype.compile called on incompatible receiver") }
+        let pid = pid_opt ?? 0
+        let pat = ""
+        let flg = ""
+        if it.regexp_prog_id(a0) is .Some(other_id) {
+            if !(a1 is .Undefined) { fail it.type_error(mut host, "Cannot supply flags when constructing one RegExp from another") }
+            pat = it.rt.regexps[other_id].source.clone()
+            flg = re_flags_string(it.rt.regexps[other_id].flags)
+        } else {
+            pat = if a0 is .Undefined { "" } else { it.to_string(mut host, a0)? }
+            flg = if a1 is .Undefined { "" } else { it.to_string(mut host, a1)? }
+        }
+        let r = try { re_compile(pat, flg)? }
+        match r {
+            .Ok(prog) => {
+                it.rt.regexps[pid] = prog
+                it.re_set_last_index(mut host, this_val, .Num(0.0))?
+                return this_val
+            },
+            .Err(e) => fail it.throw_error(mut host, 3, e.message),
+        }
+    }
+
+    if id == N_REGEXP_MATCH {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype[Symbol.match]")?
+        let s = it.to_string(mut host, a0)?
+        let _fv_m = it.get_property(mut host, this_val, "flags")?
+        let flags_m = it.to_string(mut host, _fv_m)?
+        let global = flags_m.contains("g")
+        if !global { return it.re_exec(mut host, this_val, s)? }
+        let full_unicode = flags_m.contains("u")
+        it.re_set_last_index(mut host, this_val, .Num(0.0))?
+        let units = utf16_units(s)
+        let arr = it.new_array(mut host)
+        let n: u64 = 0
+        loop {
+            let res = it.re_exec(mut host, this_val, s)?
+            if res is .Null {
+                if n == 0 { return .Null }
+                it.set_array_length(mut host, arr, n)
+                return .Obj(arr)
+            }
+            let _v_mstr = it.get_property(mut host, res, "0")?
+        let mstr = it.to_string(mut host, _v_mstr)?
+            it.rt.put_own(arr, Interp.idx_key(n), it.rt.intern(mstr))
+            n = n + 1
+            if mstr.is_empty() {
+                let _v_this_idx = it.get_property(mut host, this_val, "lastIndex")?
+        let this_idx = it.to_length(mut host, _v_this_idx)?
+                let next_idx = re_advance_index(units, this_idx, full_unicode)
+                it.re_set_last_index(mut host, this_val, .Num(next_idx.to_f64()))?
+            }
+        }
+    }
+
+    if id == N_REGEXP_MATCHALL {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype[Symbol.matchAll]")?
+        let s = it.to_string(mut host, a0)?
+        let ctor = it.re_species_ctor(mut host, this_val)?
+        let _v_flags = it.get_property(mut host, this_val, "flags")?
+        let flags = it.to_string(mut host, _v_flags)?
+        let matcher = it.construct(mut host, ctor, [this_val, it.rt.intern(flags)])?
+        let _v_last_index = it.get_property(mut host, this_val, "lastIndex")?
+        let last_index = it.to_length(mut host, _v_last_index)?
+        it.re_set_last_index(mut host, matcher, .Num(last_index.to_f64()))?
+        let global = flags.contains("g")
+        let full_unicode = flags.contains("u")
+        let idx = it.rt.regexp_iters.len()
+        it.rt.regexp_iters.push(ReIterState { matcher, s, global, full_unicode })
+        let io = it.rt.new_object(.Some(it.rt.regexp_iter_proto))
+        it.rt.objects[io.to_u64()].class = .RegExpIter
+        it.rt.objects[io.to_u64()].primitive = .Some(.Num(idx.to_f64()))
+        return .Obj(io)
+    }
+
+    if id == N_REGEXP_ITER_NEXT {
+        let idx_opt: Option<u64> = if this_val is .Obj(o) && it.rt.objects[o.to_u64()].class == .RegExpIter {
+            if it.rt.objects[o.to_u64()].primitive is .Some(.Num(n)) { .Some(n.to_u64()) } else { .None }
+        } else { .None }
+        if idx_opt is .None { fail it.type_error(mut host, "%RegExpStringIteratorPrototype%.next called on incompatible receiver") }
+        let idx = idx_opt ?? 0
+        if it.rt.regexp_iters[idx].done { return it.iter_result(mut host, .Undefined, true) }
+        let matcher = it.rt.regexp_iters[idx].matcher
+        let s = it.rt.regexp_iters[idx].s.clone()
+        let global = it.rt.regexp_iters[idx].global
+        let full_unicode = it.rt.regexp_iters[idx].full_unicode
+        let m = it.re_exec(mut host, matcher, s)?
+        if m is .Null {
+            it.rt.regexp_iters[idx].done = true
+            return it.iter_result(mut host, .Undefined, true)
+        }
+        if !global {
+            it.rt.regexp_iters[idx].done = true
+            return it.iter_result(mut host, m, false)
+        }
+        let _v_mstr = it.get_property(mut host, m, "0")?
+        let mstr = it.to_string(mut host, _v_mstr)?
+        if mstr.is_empty() {
+            let _v_this_idx = it.get_property(mut host, matcher, "lastIndex")?
+        let this_idx = it.to_length(mut host, _v_this_idx)?
+            let next_idx = re_advance_index(utf16_units(s), this_idx, full_unicode)
+            it.re_set_last_index(mut host, matcher, .Num(next_idx.to_f64()))?
+        }
+        return it.iter_result(mut host, m, false)
+    }
+
+    if id == N_REGEXP_SEARCH {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype[Symbol.search]")?
+        let s = it.to_string(mut host, a0)?
+        let prev_li = it.get_property(mut host, this_val, "lastIndex")?
+        if !re_same_value(it.rt, prev_li, .Num(0.0)) {
+            it.re_set_last_index(mut host, this_val, .Num(0.0))?
+        }
+        let res = it.re_exec(mut host, this_val, s)?
+        let cur_li = it.get_property(mut host, this_val, "lastIndex")?
+        if !re_same_value(it.rt, cur_li, prev_li) {
+            it.re_set_last_index(mut host, this_val, prev_li)?
+        }
+        if res is .Null { return .Num(-1.0) }
+        return it.get_property(mut host, res, "index")?
+    }
+
+    if id == N_REGEXP_REPLACE {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype[Symbol.replace]")?
+        let s = it.to_string(mut host, a0)?
+        let units = utf16_units(s)
+        let len = units.len()
+        let functional = it.rt.is_callable(a1)
+        let repl_str = if functional { "" } else { it.to_string(mut host, a1)? }
+        let _fv_r = it.get_property(mut host, this_val, "flags")?
+        let flags_r = it.to_string(mut host, _fv_r)?
+        let global = flags_r.contains("g")
+        let full_unicode = flags_r.contains("u")
+        if global {
+            it.re_set_last_index(mut host, this_val, .Num(0.0))?
+        }
+        let results: Vec<Value> = []
+        loop {
+            let res = it.re_exec(mut host, this_val, s)?
+            if res is .Null { break }
+            results.push(res)
+            if !global { break }
+            let _v_mstr = it.get_property(mut host, res, "0")?
+        let mstr = it.to_string(mut host, _v_mstr)?
+            if mstr.is_empty() {
+                let _v_this_idx = it.get_property(mut host, this_val, "lastIndex")?
+        let this_idx = it.to_length(mut host, _v_this_idx)?
+                let next_idx = re_advance_index(units, this_idx, full_unicode)
+                it.re_set_last_index(mut host, this_val, .Num(next_idx.to_f64()))?
+            }
+        }
+        let out: Vec<u32> = []
+        let next_pos: u64 = 0
+        for res in results {
+            let _v_rlen = it.get_property(mut host, res, "length")?
+        let rlen = it.to_length(mut host, _v_rlen)?
+            let ncaps = if rlen > 0 { rlen - 1 } else { 0 }
+            let _v_matched = it.get_property(mut host, res, "0")?
+        let matched = it.to_string(mut host, _v_matched)?
+            let matched_len = utf16_units(matched).len()
+            let _v_pos_f = it.get_property(mut host, res, "index")?
+        let pos_f = it.to_integer(mut host, _v_pos_f)?
+            let pos: u64 = if pos_f < 0.0 { 0 } else if pos_f > len.to_f64() { len } else { pos_f.to_u64() }
+            let captures: Vec<Option<str>> = []
+            let ci: u64 = 1
+            while ci <= ncaps {
+                let cv = it.get_property(mut host, res, Interp.idx_key(ci))?
+                if cv is .Undefined { captures.push(.None) }
+                else { captures.push(.Some(it.to_string(mut host, cv)?)) }
+                ci = ci + 1
+            }
+            let named = it.get_property(mut host, res, "groups")?
+            let replacement = ""
+            if functional {
+                let call_args: Vec<Value> = [it.rt.intern(matched)]
+                for cap in captures {
+                    if cap is .Some(cs) { call_args.push(it.rt.intern(cs)) }
+                    else { call_args.push(.Undefined) }
+                }
+                call_args.push(.Num(pos.to_f64()))
+                call_args.push(it.rt.intern(s))
+                if !(named is .Undefined) { call_args.push(named) }
+                let rv = it.call_value(mut host, a1, .Undefined, call_args)?
+                replacement = it.to_string(mut host, rv)?
+            } else {
+                let nobj = if named is .Undefined { Value.Undefined } else { Value.Obj(it.to_object(mut host, named)?) }
+                replacement = it.get_substitution(mut host, matched, units, pos, captures, nobj, repl_str)?
+            }
+            if pos >= next_pos {
+                for k in next_pos..pos { out.push(units[k]) }
+                for u in utf16_units(replacement) { out.push(u) }
+                next_pos = pos + matched_len
+            }
+        }
+        if next_pos < len {
+            for k in next_pos..len { out.push(units[k]) }
+        }
+        return it.rt.intern(utf16_to_string(out))
+    }
+
+    if id == N_REGEXP_SPLIT {
+        let _ = it.require_object(mut host, this_val, "RegExp.prototype[Symbol.split]")?
+        let s = it.to_string(mut host, a0)?
+        let units = utf16_units(s)
+        let size = units.len()
+        let ctor = it.re_species_ctor(mut host, this_val)?
+        let _v_flags = it.get_property(mut host, this_val, "flags")?
+        let flags = it.to_string(mut host, _v_flags)?
+        let unicode_matching = flags.contains("u")
+        let new_flags = flags.clone()
+        if !flags.contains("y") { new_flags.push("y") }
+        let splitter = it.construct(mut host, ctor, [this_val, it.rt.intern(new_flags)])?
+        let arr = it.new_array(mut host)
+        let lim: u64 = if a1 is .Undefined { 4294967295 } else { to_uint32(it.to_number(mut host, a1)?).to_u64() }
+        if lim == 0 { return .Obj(arr) }
+        if size == 0 {
+            let z = it.re_exec(mut host, splitter, s)?
+            if !(z is .Null) { return .Obj(arr) }
+            it.rt.put_own(arr, "0", it.rt.intern(s))
+            it.set_array_length(mut host, arr, 1)
+            return .Obj(arr)
+        }
+        let arr_len: u64 = 0
+        let p: u64 = 0
+        let q: u64 = 0
+        while q < size {
+            it.re_set_last_index(mut host, splitter, .Num(q.to_f64()))?
+            let z = it.re_exec(mut host, splitter, s)?
+            if z is .Null {
+                q = re_advance_index(units, q, unicode_matching)
+                continue
+            }
+            let _v_e_raw = it.get_property(mut host, splitter, "lastIndex")?
+        let e_raw = it.to_length(mut host, _v_e_raw)?
+            let e = if e_raw < size { e_raw } else { size }
+            if e == p {
+                q = re_advance_index(units, q, unicode_matching)
+                continue
+            }
+            it.rt.put_own(arr, Interp.idx_key(arr_len), it.rt.intern(units_slice(units, p, q)))
+            arr_len = arr_len + 1
+            if arr_len == lim {
+                it.set_array_length(mut host, arr, arr_len)
+                return .Obj(arr)
+            }
+            p = e
+            let _v_ncaps_raw = it.get_property(mut host, z, "length")?
+        let ncaps_raw = it.to_length(mut host, _v_ncaps_raw)?
+            let ncaps = if ncaps_raw > 0 { ncaps_raw - 1 } else { 0 }
+            let ci: u64 = 1
+            while ci <= ncaps {
+                let cv = it.get_property(mut host, z, Interp.idx_key(ci))?
+                it.rt.put_own(arr, Interp.idx_key(arr_len), cv)
+                arr_len = arr_len + 1
+                if arr_len == lim {
+                    it.set_array_length(mut host, arr, arr_len)
+                    return .Obj(arr)
+                }
+                ci = ci + 1
+            }
+            q = p
+        }
+        it.rt.put_own(arr, Interp.idx_key(arr_len), it.rt.intern(units_slice(units, p, size)))
+        arr_len = arr_len + 1
+        it.set_array_length(mut host, arr, arr_len)
+        return .Obj(arr)
+    }
+
+    fail it.type_error(mut host, "unknown RegExp native")
+}

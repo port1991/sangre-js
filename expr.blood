@@ -5,6 +5,7 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
     match it.node(mut host, id) {
         .Number(n) => .Num(n),
         .Str(s) => it.rt.intern(s),
+        .RegExp { pattern, flags } => .Obj(it.re_create(mut host, pattern, flags)?),
         .Bool(b) => .Bool(b),
         .Null => .Null,
         .This => it.eval_this(mut host, env)?,

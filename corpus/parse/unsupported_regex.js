@@ -1,2 +1,2 @@
-# error regular expression literals are not supported yet
+# ok (program (expr (regex /abc/)))
 /abc/

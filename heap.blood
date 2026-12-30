@@ -43,6 +43,7 @@ pub struct Rt {
     pub sym_is_concat_spreadable: u32 = 0,
     pub sym_unscopables: u32 = 0,
     pub sym_match: u32 = 0,
+    pub sym_match_all: u32 = 0,
     pub sym_replace: u32 = 0,
     pub sym_search: u32 = 0,
     pub sym_split: u32 = 0,
@@ -68,6 +69,11 @@ pub struct Rt {
     pub gen_fn_ctor: u32 = 0,
     pub async_fn_proto: u32 = 0,
     pub async_fn_ctor: u32 = 0,
+    pub regexps: Vec<ReProgram> = [],
+    pub regexp_proto: u32 = 0,
+    pub regexp_ctor: u32 = 0,
+    pub regexp_iter_proto: u32 = 0,
+    pub regexp_iters: Vec<ReIterState> = [],
     pub dom: Dom = Dom {},
 }
 

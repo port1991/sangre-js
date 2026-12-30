@@ -55,6 +55,7 @@ pub fn Rt.init_symbols(mut rt: Rt) {
     rt.sym_is_concat_spreadable = rt.new_symbol(.Some("Symbol.isConcatSpreadable"))
     rt.sym_unscopables = rt.new_symbol(.Some("Symbol.unscopables"))
     rt.sym_match = rt.new_symbol(.Some("Symbol.match"))
+    rt.sym_match_all = rt.new_symbol(.Some("Symbol.matchAll"))
     rt.sym_replace = rt.new_symbol(.Some("Symbol.replace"))
     rt.sym_search = rt.new_symbol(.Some("Symbol.search"))
     rt.sym_split = rt.new_symbol(.Some("Symbol.split"))
@@ -77,6 +78,7 @@ pub fn Rt.init_symbols(mut rt: Rt) {
         ("isConcatSpreadable", rt.sym_is_concat_spreadable),
         ("unscopables", rt.sym_unscopables),
         ("match", rt.sym_match),
+        ("matchAll", rt.sym_match_all),
         ("replace", rt.sym_replace),
         ("search", rt.sym_search),
         ("split", rt.sym_split),
