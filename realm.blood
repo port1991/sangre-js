@@ -88,6 +88,7 @@ pub fn Realm.queue_task(mut r: Realm, t: sangre_js.binding.Task) fails { sangre_
 
 pub fn Realm.run_task<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> sangre_js.binding.TaskRun {
     if r.it.rt.dom.tasks.len() == 0 {
+        r.it.rt.steps = 0
         return sangre_js.binding.TaskRun { ran: false, queued: 0 }
     }
     let t = r.it.take_task()
@@ -249,6 +250,10 @@ priv fn Realm.begin(mut r: Realm) {
     r.it.rt.steps = 0
     r.it.rt.aborted = false
 }
+
+/// Steps consumed by the most recent engine entry (eval, run_task,
+/// dispatch_event or run_microtasks). The count includes the aborting step.
+pub fn Realm.steps_used(r: Realm) -> u64 { r.it.rt.steps }
 
 /// Whether the last engine entry (eval, run_task, dispatch_event or
 /// run_microtasks) was stopped by the step limit.

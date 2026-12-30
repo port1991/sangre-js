@@ -1,0 +1,61 @@
+namespace sangre_js
+
+test "steps_used is positive and stable for a small script" {
+    let (r, h) = limited(100000)
+    assert r.steps_used() == 0
+    let c = r.eval(mut h, "let a = 1; a + 2", "t")
+    assert c is .Value(_)
+    let n = r.steps_used()
+    assert n > 0
+    assert r.steps_used() == n
+    r.nodes_destroyed([])
+    let _ = r.heap_stats()
+    assert r.steps_used() == n
+    let (r2, h2) = limited(100000)
+    let c2 = r2.eval(mut h2, "let a = 1; a + 2", "t")
+    assert c2 is .Value(_)
+    assert r2.steps_used() == n
+    r.queue_task(sangre_js.binding.Task.Script { source: "1", origin: "s" })?
+    assert r.steps_used() == n
+    let t = r.run_task(mut h)
+    assert t.ran
+    assert r.steps_used() > 0
+    let empty = r.run_task(mut h)
+    assert !empty.ran
+    assert r.steps_used() == 0
+}
+
+test "steps_used includes the aborting step" {
+    let (r, h) = limited(2000)
+    let c = r.eval(mut h, "try { while (true) {} } catch (e) {}", "t")
+    assert c is .Aborted(_)
+    assert r.steps_used() >= 2000
+    assert r.steps_used() == 2001
+    r.queue_task(sangre_js.binding.Task.Script { source: "while (true) {}", origin: "s" })?
+    let t = r.run_task(mut h)
+    assert t.aborted
+    assert r.steps_used() == 2001
+}
+
+test "steps_used separates dispatch_event and run_microtasks" {
+    let (r, h) = limited(100000)
+    let b = h.body_index()
+    let e = h.add_element(b, "button", "b", "")
+    let c = r.eval(mut h, "document.getElementById('b').addEventListener('click', function () { let s = 0; for (let k = 0; k < 100; k++) { s += k } queueMicrotask(function () { console.log('m'); }) })", "t")
+    assert c is .Value(_)
+    let d = r.dispatch_event(mut h, h.id_of(e), sangre_js.binding.Event { kind: "click" })
+    assert d.errors.len() == 0
+    let dispatched = r.steps_used()
+    assert dispatched > 100
+    let _ = r.run_microtasks(mut h)
+    let micro = r.steps_used()
+    assert micro > 0
+    assert micro < dispatched
+    assert r.output() == ["m"]
+    let _ = r.run_microtasks(mut h)
+    assert r.steps_used() == 0
+    let _ = r.dispatch_event(mut h, h.id_of(e), sangre_js.binding.Event { kind: "click" })
+    assert r.steps_used() == dispatched
+    let _ = r.run_microtasks(mut h)
+    assert r.steps_used() == micro
+}

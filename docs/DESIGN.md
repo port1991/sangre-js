@@ -202,6 +202,12 @@ Additions from our side, now agreed and included in [docs/dom-binding-interface.
   again, so JS `catch` and `finally` cannot resume the script. The entry then
   reports the stop: `Completion.Aborted` from `eval`, `TaskRun.aborted`,
   `Dispatched.aborted`, or `Realm.aborted()` after `run_microtasks`.
+- `Realm.steps_used() -> u64` returns the steps consumed by the most recent
+  engine entry, including the microtasks that `run_task` drains. The step that
+  exceeds the limit and aborts the entry is counted, so an aborted entry reports
+  `steps_per_task + 1`; later attempts to continue do not add steps. It returns
+  0 for a new realm and after an empty `run_task`. Other calls, such as
+  `queue_task` and `nodes_destroyed`, leave it unchanged.
 - The CLI moved to the `cli/` workspace member. The root library package has no
   `main`, so a dependent package can grant it no host capabilities.
 - `Realm.wrapper_nodes()` lists the nodes with wrappers, so Sangre does not read

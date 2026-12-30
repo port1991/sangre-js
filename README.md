@@ -17,7 +17,7 @@ Stage 1 in progress. What exists and is tested today:
 
 Test results with Blood 0.0.26:
 
-- `blood test`: 62 passed, 0 failed. This includes the parse corpus (37 of 37), the execution corpus (33 of 33), 17 DOM tests and the DOM corpus (6 of 6).
+- `blood test`: 65 passed, 0 failed. This includes the parse corpus (37 of 37), the execution corpus (33 of 33), 17 DOM tests and the DOM corpus (6 of 6).
 - `corpus/run/`: 33 of 33 scripts match their expected output. Expected output was generated with Node.js.
 - test262 subset in `test262/`: 9820 of 11443 passed (1623 failed), run with `python3 tools/test262.py`. The original core subset passes 8196 of 9097 (901 failed), run with `python3 tools/test262.py --manifest=test262/manifest-core.txt`. The widened subset adds every runnable test whose `features` metadata is limited to destructuring-binding, destructuring-assignment, default-parameters and rest-parameters. See [test262/README.md](test262/README.md) for how the subset was chosen and for attribution.
 
@@ -111,6 +111,13 @@ an entry goes over `steps_per_task`, the stop cannot be caught by JS `try`,
 `catch` or `finally`. `eval` returns `Completion.Aborted { why: "step limit" }`,
 `run_task` sets `TaskRun.aborted`, `dispatch_event` sets `Dispatched.aborted`,
 and after `run_microtasks` the host reads `Realm.aborted()`.
+
+`Realm.steps_used() -> u64` returns the steps consumed by the most recent
+engine entry, including microtasks run by `run_task`. If the entry aborted, the
+count includes the aborting step, so it is `steps_per_task + 1`. It is 0 before
+any entry and after a `run_task` with no queued task. Reading it does not change
+the count. A host can add it to a running total after each entry to enforce a
+budget across many entries.
 
 `Realm.wrapper_nodes()` returns the `NodeId`s the realm holds wrappers for, one
 per node, in the same shape as `Collected.released`.
