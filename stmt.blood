@@ -1,0 +1,413 @@
+namespace sangre_js
+
+pub fn normal(v: Value) -> Completion { Completion { value: v } }
+
+pub fn Interp.eval_stmt(mut it: Interp, id: u32, env: u32) -> Completion fails { Thrown } {
+    it.tick()?
+    match it.node(id) {
+        .Empty | .Debugger => normal(.Undefined),
+        .ExprStmt(e) => normal(it.eval_expr(e, env)?),
+        .Block(stmts) => it.eval_block(stmts, env)?,
+        .VarDecl { kind, decls } => {
+            it.eval_var_decl(kind, decls, env)?
+            normal(.Undefined)
+        },
+        .Function(_) => normal(.Undefined),
+        .Return(e) => {
+            let v = if e is .Some(x) { it.eval_expr(x, env)? } else { Value.Undefined }
+            Completion { kind: .Return, value: v }
+        },
+        .If { cond, cons, alt } => {
+            let c = it.eval_expr(cond, env)?
+            if to_boolean(it.rt, c) { return it.eval_stmt(cons, env)? }
+            if alt is .Some(a) { return it.eval_stmt(a, env)? }
+            normal(.Undefined)
+        },
+        .While { cond, body } => it.eval_while(cond, body, env, "")?,
+        .DoWhile { body, cond } => it.eval_do(body, cond, env, "")?,
+        .For { init, cond, update, body } => it.eval_for(init, cond, update, body, env, "")?,
+        .ForIn { left, right, body, of_loop } => it.eval_for_in(left, right, body, of_loop, env, "")?,
+        .Labeled { label, body } => it.eval_labeled(label, body, env)?,
+        .Jump { is_break, label } => {
+            Completion { kind: if is_break { .Break } else { .Continue }, label: label ?? "" }
+        },
+        .Break => Completion { kind: .Break },
+        .Continue => Completion { kind: .Continue },
+        .Switch { cond, cases } => it.eval_switch(cond, cases, env, "")?,
+        .Throw(e) => {
+            let v = it.eval_expr(e, env)?
+            fail Thrown { value: v }
+        },
+        .Try { block, catch_param, catch_body, finally_body } => it.eval_try(block, catch_param, catch_body, finally_body, env)?,
+        _ => normal(it.eval_expr(id, env)?),
+    }
+}
+
+/// Evaluates a statement list; stops at the first abrupt completion.
+pub fn Interp.eval_list(mut it: Interp, stmts: Vec<u32>, env: u32) -> Completion fails { Thrown } {
+    let last = Value.Undefined
+    for s in stmts {
+        let c = it.eval_stmt(s, env)?
+        if c.kind != .Normal { return c }
+        if !(c.value is .Undefined) || true {
+            // expression statements update the completion value; declarations do not
+            if it.node(s) is .ExprStmt(_) { last = c.value }
+            else if it.is_value_stmt(s) { last = c.value }
+        }
+    }
+    normal(last)
+}
+
+pub fn Interp.is_value_stmt(it: Interp, s: u32) -> bool {
+    match it.node(s) {
+        .If { .. } | .Block(_) | .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .Labeled { .. } | .Try { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn Interp.eval_block(mut it: Interp, stmts: Vec<u32>, env: u32) -> Completion fails { Thrown } {
+    let inner = it.rt.new_env(.Some(env), false)
+    it.hoist(stmts, inner, it.var_env(env))
+    it.eval_list(stmts, inner)?
+}
+
+pub fn Interp.eval_var_decl(mut it: Interp, kind: DeclKind, decls: Vec<Declarator>, env: u32) -> () fails { Thrown } {
+    for d in decls {
+        if d.init is .Some(init) {
+            let v = it.eval_expr(init, env)?
+            if kind == .Var {
+                it.set_ident(env, d.name, v)?
+            } else {
+                if it.rt.envs[env.to_u64()].vars.contains(d.name) {
+                    let mutable = kind != .Const
+                    let _ = it.rt.envs[env.to_u64()].vars.insert(d.name.clone(), Binding { value: v, mutable, initialized: true })
+                } else {
+                    // global lexical or nested: search
+                    it.init_lexical(env, d.name, v, kind != .Const)
+                }
+            }
+        } else if kind == .Let {
+            it.init_lexical(env, d.name, .Undefined, true)
+        }
+    }
+}
+
+/// Initializes a lexical binding, searching outward if it is not in `env`.
+priv fn Interp.init_lexical(mut it: Interp, env: u32, name: str, v: Value, mutable: bool) {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].vars.contains(name) {
+            let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value: v, mutable, initialized: true })
+            return
+        }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    it.create_binding(env, name, if mutable { .Mutable } else { .Constant }, v)
+}
+
+// ------------------------------------------------------------ loops
+
+/// Decides what a loop does with an abrupt completion.
+/// Returns .Some(completion to propagate) or .None to continue looping.
+/// `brk` is set when the loop should stop normally.
+enum LoopAction { Next, Stop, Propagate(Completion) }
+
+pub fn Interp.eval_while(mut it: Interp, cond: u32, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let last = Value.Undefined
+    loop {
+        it.tick()?
+        let c = it.eval_expr(cond, env)?
+        if !to_boolean(it.rt, c) { break }
+        let r = it.eval_stmt(body, env)?
+        if r.kind == .Return { return r }
+        if r.kind == .Break {
+            if r.label.is_empty() || r.label == label { break }
+            return r
+        }
+        if r.kind == .Continue {
+            if !(r.label.is_empty() || r.label == label) { return r }
+        }
+        if !(r.value is .Undefined) { last = r.value }
+    }
+    normal(last)
+}
+
+pub fn Interp.eval_do(mut it: Interp, body: u32, cond: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let last = Value.Undefined
+    loop {
+        it.tick()?
+        let r = it.eval_stmt(body, env)?
+        if r.kind == .Return { return r }
+        if r.kind == .Break {
+            if r.label.is_empty() || r.label == label { break }
+            return r
+        }
+        if r.kind == .Continue {
+            if !(r.label.is_empty() || r.label == label) { return r }
+        }
+        if !(r.value is .Undefined) { last = r.value }
+        let c = it.eval_expr(cond, env)?
+        if !to_boolean(it.rt, c) { break }
+    }
+    normal(last)
+}
+
+/// True if a loop should stop because of this break.
+priv fn breaks_here(r: Completion, label: str) -> bool {
+    r.kind == .Break && (r.label.is_empty() || r.label == label)
+}
+
+priv fn continues_here(r: Completion, label: str) -> bool {
+    r.kind == .Continue && (r.label.is_empty() || r.label == label)
+}
+
+pub fn Interp.eval_for(mut it: Interp, init: Option<u32>, cond: Option<u32>, update: Option<u32>, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let lexical = init is .Some(i) && it.is_lexical_decl(i)
+    let loop_env = if lexical { it.rt.new_env(.Some(env), false) } else { env }
+    if init is .Some(i) {
+        if it.node(i) is .VarDecl { kind, decls } {
+            if kind != .Var {
+                for d in decls { it.create_binding(loop_env, d.name, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined) }
+            }
+            it.eval_var_decl(kind, decls, loop_env)?
+        } else {
+            let _ = it.eval_expr(i, loop_env)?
+        }
+    }
+    let last = Value.Undefined
+    let per_iter = if lexical { it.lexical_names(init) } else { [] }
+    // `current` holds the loop bindings that the next iteration starts from.
+    let current = loop_env
+    loop {
+        it.tick()?
+        let body_env = current
+        if lexical {
+            // fresh per-iteration environment (CreatePerIterationEnvironment)
+            let e = it.rt.new_env(.Some(loop_env), false)
+            for n in per_iter {
+                if it.rt.envs[current.to_u64()].vars.get_view(n) is .Some(b) {
+                    let _ = it.rt.envs[e.to_u64()].vars.insert(n.clone(), b.to_owned())
+                }
+            }
+            body_env = e
+        }
+        if cond is .Some(c) {
+            let cv = it.eval_expr(c, body_env)?
+            if !to_boolean(it.rt, cv) { break }
+        }
+        let r = it.eval_stmt(body, body_env)?
+        if r.kind == .Return { return r }
+        if r.kind == .Break {
+            if breaks_here(r, label) { break }
+            return r
+        }
+        if r.kind == .Continue && !continues_here(r, label) { return r }
+        if !(r.value is .Undefined) { last = r.value }
+        // The increment runs in the next iteration's environment, so closures
+        // created in this body keep this iteration's values.
+        let next_env = body_env
+        if lexical {
+            let e = it.rt.new_env(.Some(loop_env), false)
+            for n in per_iter {
+                if it.rt.envs[body_env.to_u64()].vars.get_view(n) is .Some(b) {
+                    let _ = it.rt.envs[e.to_u64()].vars.insert(n.clone(), b.to_owned())
+                }
+            }
+            next_env = e
+        }
+        if update is .Some(u) {
+            let _ = it.eval_expr(u, next_env)?
+        }
+        current = next_env
+    }
+    normal(last)
+}
+
+pub fn Interp.is_lexical_decl(it: Interp, id: u32) -> bool {
+    if it.node(id) is .VarDecl { kind, .. } { return kind != .Var }
+    false
+}
+
+pub fn Interp.lexical_names(it: Interp, init: Option<u32>) -> Vec<str> {
+    let out: Vec<str> = []
+    if init is .Some(i) {
+        if it.node(i) is .VarDecl { decls, .. } {
+            for d in decls { out.push(d.name.clone()) }
+        }
+    }
+    out
+}
+
+pub fn Interp.eval_for_in(mut it: Interp, left: u32, right: u32, body: u32, of_loop: bool, env: u32, label: str) -> Completion fails { Thrown } {
+    let rv = it.eval_expr(right, env)?
+    let items: Vec<Value> = []
+    if of_loop {
+        items = it.iterate(rv)?
+    } else {
+        if rv is .Undefined || rv is .Null { return normal(.Undefined) }
+        let keys = it.enum_keys(rv)
+        for k in keys { items.push(it.rt.intern(k)) }
+    }
+    // loop variable target
+    let decl_kind: Option<DeclKind> = .None
+    let target = left
+    if it.node(left) is .VarDecl { kind, decls } {
+        decl_kind = .Some(kind)
+        let _ = decls
+    }
+    let lexical = decl_kind is .Some(.Let) || decl_kind is .Some(.Const)
+    let last = Value.Undefined
+    for item in items {
+        it.tick()?
+        let iter_env = if lexical { it.rt.new_env(.Some(env), false) } else { env }
+        if it.node(left) is .VarDecl { kind, decls } {
+            let name = decls[0].name.clone()
+            if kind == .Var {
+                it.set_ident(env, name, item)?
+            } else {
+                it.create_binding(iter_env, name, if kind == .Const { .Constant } else { .Mutable }, item)
+            }
+        } else {
+            let rf = it.eval_ref(target, iter_env)?
+            it.put_ref(rf, item)?
+        }
+        let r = it.eval_stmt(body, iter_env)?
+        if r.kind == .Return { return r }
+        if r.kind == .Break {
+            if breaks_here(r, label) { break }
+            return r
+        }
+        if r.kind == .Continue && !continues_here(r, label) { return r }
+        if !(r.value is .Undefined) { last = r.value }
+    }
+    normal(last)
+}
+
+/// Enumerable keys of an object and its prototypes, for for-in.
+pub fn Interp.enum_keys(mut it: Interp, v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    if v is .Str(s) {
+        let n = utf16_units(it.rt.s(s)).len()
+        for i in 0..n {
+            let k = ""
+            std.text.push_u64(mut k, i)
+            out.push(k)
+        }
+    }
+    let start: Option<u32> = if v is .Obj(o) { .Some(o) } else { .None }
+    let cur = start
+    let guard: u64 = 0
+    while cur is .Some(o) {
+        for k in it.rt.own_keys(o) {
+            let dup = seen.contains(k)
+            seen.push(k.clone())
+            if dup { continue }
+            if it.rt.own(o, k) is .Some(p) {
+                if p.enumerable { out.push(k.clone()) }
+            }
+        }
+        cur = it.rt.objects[o.to_u64()].proto
+        guard = guard + 1
+        if guard > 100000 { break }
+    }
+    out
+}
+
+// ------------------------------------------------------------ labels, try
+
+pub fn Interp.eval_labeled(mut it: Interp, label: str, body: u32, env: u32) -> Completion fails { Thrown } {
+    // find the loop inside labels
+    let target = body
+    loop {
+        if it.node(target) is .Labeled { body: b, .. } { target = b } else { break }
+    }
+    let r = match it.node(target) {
+        .While { cond, body: b } => it.eval_while(cond, b, env, label)?,
+        .DoWhile { body: b, cond } => it.eval_do(b, cond, env, label)?,
+        .For { init, cond, update, body: b } => it.eval_for(init, cond, update, b, env, label)?,
+        .ForIn { left, right, body: b, of_loop } => it.eval_for_in(left, right, b, of_loop, env, label)?,
+        _ => it.eval_stmt(body, env)?,
+    }
+    if r.kind == .Break && r.label == label {
+        return normal(r.value)
+    }
+    r
+}
+
+pub fn Interp.eval_try(mut it: Interp, block: u32, catch_param: Option<str>, catch_body: Option<u32>, finally_body: Option<u32>, env: u32) -> Completion fails { Thrown } {
+    let failed = false
+    let thrown = Value.Undefined
+    let result = normal(.Undefined)
+    match try { it.eval_stmt(block, env)? } {
+        .Ok(c) => result = c,
+        .Err(t) => {
+            failed = true
+            thrown = t.value
+        },
+    }
+    if failed {
+        if catch_body is .Some(cb) {
+            let cenv = it.rt.new_env(.Some(env), false)
+            if catch_param is .Some(p) {
+                it.create_binding(cenv, p, .Mutable, thrown)
+            }
+            failed = false
+            match try { it.eval_stmt(cb, cenv)? } {
+                .Ok(c) => result = c,
+                .Err(t) => {
+                    failed = true
+                    thrown = t.value
+                },
+            }
+        }
+    }
+    if finally_body is .Some(fb) {
+        match try { it.eval_stmt(fb, env)? } {
+            .Ok(fc) => {
+                if fc.kind != .Normal { return fc }
+            },
+            .Err(ft) => fail ft,
+        }
+    }
+    if failed { fail Thrown { value: thrown } }
+    result
+}
+
+/// switch: lexical declarations in all clauses share one block scope.
+pub fn Interp.eval_switch(mut it: Interp, cond: u32, cases: Vec<SwitchCase>, env: u32, label: str) -> Completion fails { Thrown } {
+    let d = it.eval_expr(cond, env)?
+    let inner = it.rt.new_env(.Some(env), false)
+    let all: Vec<u32> = []
+    for c in cases {
+        for s in c.body { all.push(s) }
+    }
+    it.hoist(all, inner, it.var_env(env))
+    let selected: i64 = -1
+    let default_idx: i64 = -1
+    for i in 0..cases.len() {
+        if cases[i].cond is .Some(t) {
+            if selected < 0 {
+                let v = it.eval_expr(t, inner)?
+                if it.strict_equals(d, v) { selected = i.to_i64() }
+            }
+        } else {
+            default_idx = i.to_i64()
+        }
+    }
+    if selected < 0 { selected = default_idx }
+    if selected < 0 { return normal(.Undefined) }
+    let last = Value.Undefined
+    for i in selected.to_u64()..cases.len() {
+        for s in cases[i].body {
+            let r = it.eval_stmt(s, inner)?
+            if r.kind == .Break {
+                if r.label.is_empty() || r.label == label { return normal(last) }
+                return r
+            }
+            if r.kind != .Normal { return r }
+            if it.node(s) is .ExprStmt(_) { last = r.value }
+        }
+    }
+    normal(last)
+}

@@ -1,0 +1,109 @@
+namespace sangre_js
+
+pub fn Rt.type_of(rt: Rt, v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Obj(o) => {
+            if rt.objects[o.to_u64()].callable is .Some(_) { "function" } else { "object" }
+        },
+    }
+}
+
+pub fn Rt.is_callable(rt: Rt, v: Value) -> bool {
+    if v is .Obj(o) { return rt.objects[o.to_u64()].callable is .Some(_) }
+    false
+}
+
+pub fn to_boolean(rt: Rt, v: Value) -> bool {
+    match v {
+        .Undefined | .Null => false,
+        .Bool(b) => b,
+        .Num(n) => !(n == 0.0 || std.f64.is_nan(n)),
+        .Str(s) => !rt.strings[s.to_u64()].is_empty(),
+        .Obj(_) => true,
+    }
+}
+
+/// ToNumber for strings.
+pub fn string_to_number(src: str) -> f64 {
+    let s = js_trim(src)
+    if s.is_empty() { return 0.0 }
+    if s == "Infinity" || s == "+Infinity" { return std.f64.INFINITY }
+    if s == "-Infinity" { return -std.f64.INFINITY }
+    if s.len() > 2 && s.byte(0) == '0' {
+        let p = s.byte(1) | 32
+        if p == 'x' || p == 'o' || p == 'b' {
+            let radix = if p == 'x' { 16.0 } else if p == 'o' { 8.0 } else { 2.0 }
+            let v = 0.0
+            for i in 2..s.len() {
+                let c = s.byte(i).to_u32()
+                let d = digit_value(c)
+                if d < 0 || d.to_f64() >= radix { return std.f64.NAN }
+                v = v * radix + d.to_f64()
+            }
+            if s.len() == 2 { return std.f64.NAN }
+            return v
+        }
+    }
+    // Validate decimal literal syntax before parsing.
+    let i: u64 = 0
+    if s.byte(i) == '+' || s.byte(i) == '-' { i = i + 1 }
+    let digits: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i = i + 1; digits = digits + 1 }
+    if i < s.len() && s.byte(i) == '.' {
+        i = i + 1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i = i + 1; digits = digits + 1 }
+    }
+    if digits == 0 { return std.f64.NAN }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i = i + 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i = i + 1 }
+        let ed: u64 = 0
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i = i + 1; ed = ed + 1 }
+        if ed == 0 { return std.f64.NAN }
+    }
+    if i != s.len() { return std.f64.NAN }
+    let body = s
+    let neg = false
+    if body.starts_with("+") { body = body[1..body.len()].clone() }
+    if body.starts_with("-") { neg = true }
+    let v = std.num.parse_f64(body) ?? std.f64.INFINITY
+    // parse_f64 may give NaN on overflow; JS gives Infinity.
+    if std.f64.is_nan(v) { v = std.f64.INFINITY }
+    if neg && !body.starts_with("-") { return -v }
+    v
+}
+
+priv fn digit_value(c: u32) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+priv fn is_js_space(c: u32) -> bool {
+    if c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 || c == 0xa0 || c == 0xfeff || c == 0x2028 || c == 0x2029 { return true }
+    if c < 128 { return false }
+    std.text.is_whitespace(as_char(c))
+}
+
+pub fn js_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !is_js_space(d.c.to_u64().to_u32()) { break }
+        start = start + d.len
+    }
+    let end = s.len()
+    while end > start {
+        let p = std.text.char_start_before(s, end)
+        let d = std.text.decode_char(s, p)
+        if !is_js_space(d.c.to_u64().to_u32()) { break }
+        end = p
+    }
+    s[start..end].clone()
+}

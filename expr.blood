@@ -1,0 +1,275 @@
+namespace sangre_js
+
+pub fn Interp.eval_expr(mut it: Interp, id: u32, env: u32) -> Value fails { Thrown } {
+    it.tick()?
+    match it.node(id) {
+        .Number(n) => .Num(n),
+        .Str(s) => it.rt.intern(s),
+        .Bool(b) => .Bool(b),
+        .Null => .Null,
+        .This => it.get_this(env),
+        .Ident(name) => it.get_ident(env, name)?,
+        .Template { quasis, exprs } => it.eval_template(quasis, exprs, env)?,
+        .Array(items) => it.eval_array(items, env)?,
+        .Object(props) => it.eval_object(props, env)?,
+        .FunctionExpr(f) => {
+            let _ = f
+            it.make_function(id, env, "")
+        },
+        .Unary { op, arg } => it.eval_unary(op, arg, env)?,
+        .Update { op, arg, prefix } => it.eval_update(op, arg, prefix, env)?,
+        .Binary { op, left, right } => it.eval_binary(op, left, right, env)?,
+        .Assign { op, target, value } => it.eval_assign(op, target, value, env)?,
+        .Cond { cond, cons, alt } => {
+            let c = it.eval_expr(cond, env)?
+            if to_boolean(it.rt, c) { it.eval_expr(cons, env)? } else { it.eval_expr(alt, env)? }
+        },
+        .Member { .. } => {
+            let rf = it.eval_ref(id, env)?
+            it.get_ref(rf)?
+        },
+        .Call { callee, args } => it.eval_call(callee, args, env)?,
+        .New { callee, args } => {
+            let f = it.eval_expr(callee, env)?
+            let a = it.eval_args(args, env)?
+            it.construct(f, a)?
+        },
+        .Seq(items) => {
+            let v = Value.Undefined
+            for e in items { v = it.eval_expr(e, env)? }
+            v
+        },
+        .Spread(_) => fail it.throw_error(3, "unexpected spread"),
+        _ => .Undefined,
+    }
+}
+
+pub fn Interp.eval_template(mut it: Interp, quasis: Vec<str>, exprs: Vec<u32>, env: u32) -> Value fails { Thrown } {
+    let out = ""
+    for i in 0..quasis.len() {
+        out.push(quasis[i])
+        if i < exprs.len() {
+            let v = it.eval_expr(exprs[i], env)?
+            out.push(it.to_string(v)?)
+        }
+    }
+    it.rt.intern(out)
+}
+
+pub fn Interp.eval_args(mut it: Interp, args: Vec<u32>, env: u32) -> Vec<Value> fails { Thrown } {
+    let out: Vec<Value> = []
+    for a in args {
+        if it.node(a) is .Spread(inner) {
+            let v = it.eval_expr(inner, env)?
+            let items = it.iterate(v)?
+            for x in items { out.push(x) }
+        } else {
+            out.push(it.eval_expr(a, env)?)
+        }
+    }
+    out
+}
+
+pub fn Interp.eval_array(mut it: Interp, items: Vec<Option<u32>>, env: u32) -> Value fails { Thrown } {
+    let o = it.new_array()
+    let n: u64 = 0
+    for item in items {
+        if item is .Some(e) {
+            if it.node(e) is .Spread(inner) {
+                let v = it.eval_expr(inner, env)?
+                let xs = it.iterate(v)?
+                for x in xs {
+                    let k = ""
+                    std.text.push_u64(mut k, n)
+                    it.rt.put_own(o, k, x)
+                    n = n + 1
+                }
+                continue
+            }
+            let v = it.eval_expr(e, env)?
+            let k = ""
+            std.text.push_u64(mut k, n)
+            it.rt.put_own(o, k, v)
+        }
+        n = n + 1
+    }
+    it.set_array_length(o, n)
+    .Obj(o)
+}
+
+pub fn Interp.eval_object(mut it: Interp, props: Vec<Prop>, env: u32) -> Value fails { Thrown } {
+    let o = it.rt.new_object(.Some(it.rt.object_proto))
+    for p in props {
+        if !p.computed && p.key == "..." {
+            if it.node(p.value) is .Spread(inner) {
+                let v = it.eval_expr(inner, env)?
+                it.copy_props(o, v)?
+                continue
+            }
+        }
+        let key = p.key.clone()
+        if p.kind == .Get || p.kind == .Set {
+            let f = it.make_function(p.value, env, "")
+            let existing = it.rt.own(o, key)
+            let getter = if p.kind == .Get { f } else { if existing is .Some(e) { e.getter } else { Value.Undefined } }
+            let setter = if p.kind == .Set { f } else { if existing is .Some(e) { e.setter } else { Value.Undefined } }
+            it.rt.define(o, key, Property { kind: .Accessor, getter, setter })
+            continue
+        }
+        let v = it.eval_expr(p.value, env)?
+        // __proto__: literal sets prototype
+        if !p.computed && p.key == "__proto__" && p.kind == .Init && !p.shorthand {
+            if v is .Obj(pp) { it.rt.objects[o.to_u64()].proto = .Some(pp) }
+            else if v is .Null { it.rt.objects[o.to_u64()].proto = .None }
+            continue
+        }
+        if p.kind == .Method {
+            it.rt.define(o, key, Property { value: v, enumerable: true })
+        } else {
+            it.rt.put_own(o, key, v)
+        }
+    }
+    .Obj(o)
+}
+
+/// Values of an iterable or array-like, for spread and for-of.
+pub fn Interp.iterate(mut it: Interp, v: Value) -> Vec<Value> fails { Thrown } {
+    let out: Vec<Value> = []
+    if v is .Str(s) {
+        // iterate by code points
+        let text = it.rt.s(s)
+        let i: u64 = 0
+        while i < text.len() {
+            let d = std.text.decode_char(text, i)
+            out.push(it.rt.intern(text[i..i + d.len].clone()))
+            i = i + d.len
+        }
+        return out
+    }
+    if v is .Obj(o) {
+        let lenv = it.get_property(v, "length")?
+        let n = it.to_length(lenv)?
+        let _ = o
+        for i in 0..n {
+            let k = ""
+            std.text.push_u64(mut k, i)
+            out.push(it.get_property(v, k)?)
+        }
+        return out
+    }
+    let d = it.describe(v)
+    let msg = d
+    msg.push(" is not iterable")
+    fail it.type_error(msg)
+}
+
+pub fn Interp.to_length(mut it: Interp, v: Value) -> u64 fails { Thrown } {
+    let n = it.to_integer(v)?
+    if n <= 0.0 { return 0 }
+    if n > 9007199254740991.0 { return 9007199254740991 }
+    n.to_u64()
+}
+
+/// Copies enumerable own properties (object spread / assign).
+pub fn Interp.copy_props(mut it: Interp, target: u32, src: Value) -> () fails { Thrown } {
+    if src is .Undefined || src is .Null { return }
+    if src is .Obj(o) {
+        let keys = it.rt.enumerable_keys(o)
+        for k in keys {
+            let v = it.get_property(src, k)?
+            it.set_property(.Obj(target), k, v)?
+        }
+        return
+    }
+    if src is .Str(s) {
+        let units = utf16_units(it.rt.s(s))
+        for i in 0..units.len() {
+            let k = ""
+            std.text.push_u64(mut k, i)
+            it.rt.put_own(target, k, it.rt.intern(utf16_to_string([units[i]])))
+        }
+    }
+}
+
+// ------------------------------------------------------------ references
+
+pub fn Interp.eval_ref(mut it: Interp, id: u32, env: u32) -> Ref fails { Thrown } {
+    match it.node(id) {
+        .Ident(name) => .Binding { name, env: it.resolve(env, name) },
+        .Member { object, property, computed } => {
+            let base = it.eval_expr(object, env)?
+            let key = if computed {
+                let kv = it.eval_expr(property, env)?
+                if base is .Undefined || base is .Null {
+                    let d = it.describe(base)
+                    let msg = "cannot read properties of "
+                    msg.push(d)
+                    fail it.type_error(msg)
+                }
+                it.to_key(kv)?
+            } else {
+                match it.node(property) {
+                    .Ident(n) => n,
+                    _ => "",
+                }
+            }
+            if base is .Undefined || base is .Null {
+                let d = it.describe(base)
+                let msg = "cannot read properties of "
+                msg.push(d)
+                let _ = msg
+            }
+            .Prop { base, key }
+        },
+        _ => {
+            let v = it.eval_expr(id, env)?
+            .Prop { base: v, key: "" }
+        },
+    }
+}
+
+pub fn Interp.get_ref(mut it: Interp, rf: Ref) -> Value fails { Thrown } {
+    match rf {
+        .Binding { name, env } => {
+            if env is .Some(e) { return it.get_binding(e, name)? }
+            // maybe global object
+            if it.rt.find_prop(it.rt.global, name) is .Some(_) {
+                return it.get_property(.Obj(it.rt.global), name)?
+            }
+            if name == "undefined" || name == "NaN" || name == "Infinity" {
+                return it.get_property(.Obj(it.rt.global), name)?
+            }
+            let msg = name.clone()
+            msg.push(" is not defined")
+            fail it.throw_error(4, msg)
+        },
+        .Prop { base, key } => it.get_property(base, key)?,
+    }
+}
+
+pub fn Interp.put_ref(mut it: Interp, rf: Ref, value: Value) -> () fails { Thrown } {
+    match rf {
+        .Binding { name, env } => {
+            if env is .Some(e) {
+                if it.rt.envs[e.to_u64()].vars.get_view(name) is .Some(b) {
+                    if !b.initialized {
+                        let msg = "cannot access '"
+                        msg.push(name)
+                        msg.push("' before initialization")
+                        fail it.throw_error(4, msg)
+                    }
+                    if !b.mutable {
+                        let msg = "assignment to constant variable '"
+                        msg.push(name)
+                        msg.push("'")
+                        fail it.type_error(msg)
+                    }
+                    let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value, mutable: b.mutable, initialized: true })
+                }
+                return
+            }
+            it.set_property(.Obj(it.rt.global), name, value)?
+        },
+        .Prop { base, key } => it.set_property(base, key, value)?,
+    }
+}

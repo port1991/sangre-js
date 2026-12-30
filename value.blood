@@ -1,0 +1,92 @@
+namespace sangre_js
+
+/// A JavaScript value. Heap strings and objects are integer handles.
+@derive(Copy, Eq)
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(u32),
+    Obj(u32),
+}
+
+@derive(Copy, Eq)
+pub enum SlotKind { Data, Accessor }
+
+@derive(Copy)
+pub struct Property {
+    pub value: Value = .Undefined,
+    pub getter: Value = .Undefined,
+    pub setter: Value = .Undefined,
+    pub kind: SlotKind = .Data,
+    pub writable: bool = true,
+    pub enumerable: bool = true,
+    pub configurable: bool = true,
+    pub dead: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum ObjClass { Ordinary, Array, Function, Arguments, Error }
+
+/// A user function or a native built-in.
+pub enum Callable {
+    User(UserFn),
+    Native { id: u32, name: str },
+}
+
+pub struct UserFn {
+    /// AST node of the function (Function, FunctionExpr).
+    pub node: u32,
+    /// Environment captured at creation.
+    pub env: u32,
+    pub arrow: bool = false,
+    /// Lexical `this` for arrows.
+    pub lexical_this: Value = .Undefined,
+    pub name: str = "",
+    /// Program (source) this function belongs to; functions keep their AST.
+    pub source: u32 = 0,
+}
+
+pub struct Obj {
+    pub class: ObjClass = .Ordinary,
+    pub proto: Option<u32> = .None,
+    /// Properties in creation order; deleted slots are marked dead.
+    pub props: Vec<(str, Property)> = [],
+    pub index: Map<str, u64> = Map.new<str, u64>(),
+    pub extensible: bool = true,
+    pub callable: Option<Callable> = .None,
+    pub is_constructor: bool = false,
+    /// Primitive value for boxed String/Number/Boolean objects.
+    pub primitive: Option<Value> = .None,
+    pub boxed: bool = false,
+    /// Bound function data: target, bound this, bound args.
+    pub bound: Option<(Value, Value, Vec<Value>)> = .None,
+}
+
+@derive(Copy)
+pub struct Binding {
+    pub value: Value = .Undefined,
+    pub mutable: bool = true,
+    pub initialized: bool = true,
+}
+
+pub struct Env {
+    pub parent: Option<u32> = .None,
+    pub vars: Map<str, Binding> = Map.new<str, Binding>(),
+    /// True for function and global variable environments (var target).
+    pub var_scope: bool = false,
+    /// `this` binding for function environments.
+    pub this_val: Option<Value> = .None,
+}
+
+/// A JavaScript exception: any thrown value.
+pub struct Thrown {
+    pub value: Value,
+    /// Message for syntax errors raised before a realm exists.
+    pub message_text: str = "",
+}
+
+/// How a new binding starts.
+@derive(Copy, Eq)
+pub enum BindMode { Mutable, Constant, LexicalUninit, ConstUninit }

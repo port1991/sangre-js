@@ -1,0 +1,186 @@
+namespace sangre_js
+
+/// The runtime state: programs, strings, objects and environments.
+pub struct Rt {
+    pub progs: Vec<Program> = [],
+    pub strings: Vec<str> = [],
+    pub objects: Vec<Obj> = [],
+    pub envs: Vec<Env> = [],
+    pub global: u32 = 0,
+    pub global_env: u32 = 0,
+    /// console output lines.
+    pub output: Vec<str> = [],
+    pub steps: u64 = 0,
+    pub step_limit: u64 = 200000000,
+    pub depth: u64 = 0,
+    pub max_depth: u64 = 400,
+    // well-known prototypes and constructors
+    pub object_proto: u32 = 0,
+    pub function_proto: u32 = 0,
+    pub array_proto: u32 = 0,
+    pub string_proto: u32 = 0,
+    pub number_proto: u32 = 0,
+    pub boolean_proto: u32 = 0,
+    pub error_protos: Vec<u32> = [],
+}
+
+// ------------------------------------------------------------ strings
+
+pub fn Rt.intern(mut rt: Rt, s: str) -> Value {
+    rt.strings.push(s.clone())
+    .Str((rt.strings.len() - 1).to_u32())
+}
+
+pub fn Rt.s(rt: Rt, id: u32) -> str { rt.strings[id.to_u64()].clone() }
+
+/// UTF-16 code units of a string.
+pub fn utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c.to_u64().to_u32()
+        if c >= 0x10000 {
+            let v = c - 0x10000
+            out.push(0xd800 + v / 1024)
+            out.push(0xdc00 + v % 1024)
+        } else {
+            out.push(c)
+        }
+        i = i + d.len
+    }
+    out
+}
+
+/// Builds a string from UTF-16 code units. Lone surrogates become U+FFFD.
+pub fn utf16_to_string(units: Vec<u32>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() && units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff {
+            std.text.push_scalar(mut out, 0x10000 + (u - 0xd800) * 1024 + (units[i + 1] - 0xdc00))
+            i = i + 2
+            continue
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            std.text.push_scalar(mut out, 0xfffd)
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+        i = i + 1
+    }
+    out
+}
+
+// ------------------------------------------------------------ objects
+
+pub fn Rt.new_object(mut rt: Rt, proto: Option<u32>) -> u32 {
+    rt.objects.push(Obj { proto })
+    (rt.objects.len() - 1).to_u32()
+}
+
+pub fn Rt.obj(rt: Rt, id: u32) -> Obj { rt.objects[id.to_u64()].clone() }
+
+/// Own property slot, if present.
+pub fn Rt.own(rt: Rt, id: u32, key: str) -> Option<Property> {
+    let o = rt.objects[id.to_u64()]
+    if o.index.get_view(key) is .Some(i) {
+        return .Some(o.props[i].1)
+    }
+    .None
+}
+
+pub fn Rt.has_own(rt: Rt, id: u32, key: str) -> bool {
+    rt.objects[id.to_u64()].index.contains(key)
+}
+
+/// Defines or replaces an own data property, keeping attributes when it exists
+/// unless `attrs` is given.
+pub fn Rt.put_own(mut rt: Rt, id: u32, key: str, value: Value) {
+    let o = id.to_u64()
+    if rt.objects[o].index.get_view(key) is .Some(i) {
+        let idx = i
+        rt.objects[o].props[idx].1.value = value
+        rt.objects[o].props[idx].1.kind = .Data
+        return
+    }
+    if !rt.objects[o].extensible { return }
+    rt.objects[o].props.push((key.clone(), Property { value }))
+    rt.objects[o].index.insert(key.clone(), rt.objects[o].props.len() - 1)
+}
+
+pub fn Rt.define(mut rt: Rt, id: u32, key: str, move p: Property) {
+    let o = id.to_u64()
+    if rt.objects[o].index.get_view(key) is .Some(i) {
+        let idx = i
+        rt.objects[o].props[idx].1 = p
+        return
+    }
+    rt.objects[o].props.push((key.clone(), p))
+    rt.objects[o].index.insert(key.clone(), rt.objects[o].props.len() - 1)
+}
+
+pub fn Rt.delete_own(mut rt: Rt, id: u32, key: str) -> bool {
+    let o = id.to_u64()
+    if rt.objects[o].index.get_view(key) is .Some(i) {
+        let idx = i
+        if !rt.objects[o].props[idx].1.configurable { return false }
+        let _ = rt.objects[o].index.remove(key)
+        // Keep the slot so other indices stay valid; dead slots are skipped.
+        rt.objects[o].props[idx].1.dead = true
+    }
+    true
+}
+
+/// True when key is a canonical array index, returning it.
+pub fn array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 { return .None }
+    if key.len() > 1 && key.byte(0) == '0' { return .None }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let v = std.num.parse_u64(key) ?? return .None
+    if v >= 4294967295 { return .None }
+    .Some(v)
+}
+
+/// Own keys in enumeration order: array indices ascending, then other keys
+/// in creation order. Includes non-enumerable keys.
+pub fn Rt.own_keys(rt: Rt, id: u32) -> Vec<str> {
+    let o = rt.objects[id.to_u64()]
+    let idx: Vec<(u64, str)> = []
+    let rest: Vec<str> = []
+    for (k, p) in o.props {
+        if p.dead { continue }
+        if array_index(k) is .Some(n) {
+            idx.push((n, k.clone()))
+        } else {
+            rest.push(k.clone())
+        }
+    }
+    idx.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<str> = [k.clone() for (_, k) in idx]
+    for k in rest { out.push(k.clone()) }
+    out
+}
+
+/// Enumerable own keys in enumeration order.
+pub fn Rt.enumerable_keys(rt: Rt, id: u32) -> Vec<str> {
+    let keys = rt.own_keys(id)
+    let out: Vec<str> = []
+    for k in keys {
+        if rt.own(id, k) is .Some(p) {
+            if p.enumerable { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ environments
+
+pub fn Rt.new_env(mut rt: Rt, parent: Option<u32>, var_scope: bool) -> u32 {
+    rt.envs.push(Env { parent, var_scope })
+    (rt.envs.len() - 1).to_u32()
+}

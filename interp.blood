@@ -1,0 +1,634 @@
+namespace sangre_js
+
+@derive(Copy, Eq)
+pub enum Abrupt { Normal, Return, Break, Continue }
+
+/// Result of evaluating a statement.
+pub struct Completion {
+    pub kind: Abrupt = .Normal,
+    pub value: Value = .Undefined,
+    pub label: str = "",
+}
+
+/// A resolved reference (environment binding or object property).
+pub enum Ref {
+    Binding { name: str, env: Option<u32> },
+    Prop { base: Value, key: str },
+}
+
+
+pub struct Interp {
+    pub rt: Rt,
+    /// Program whose nodes are currently being evaluated.
+    pub src: u32 = 0,
+    pub rng: u64 = 88172645463325252,
+}
+
+// ------------------------------------------------------------ errors
+
+/// Error kinds, index into rt.error_protos: Error, TypeError, RangeError,
+/// SyntaxError, ReferenceError.
+pub fn Rt.make_error(mut rt: Rt, kind: u64, message: str) -> Value {
+    let proto = if kind < rt.error_protos.len() { rt.error_protos[kind] } else { rt.object_proto }
+    let o = rt.new_object(.Some(proto))
+    rt.objects[o.to_u64()].class = .Error
+    if !message.is_empty() {
+        let m = rt.intern(message)
+        rt.define(o, "message", Property { value: m, enumerable: false })
+    }
+    .Obj(o)
+}
+
+pub fn Interp.throw_error(mut it: Interp, kind: u64, message: str) -> Thrown {
+    Thrown { value: it.rt.make_error(kind, message) }
+}
+
+pub fn Interp.type_error(mut it: Interp, message: str) -> Thrown { it.throw_error(1, message) }
+
+pub fn Interp.describe(it: Interp, v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Obj(o) => {
+            if it.rt.objects[o.to_u64()].callable is .Some(_) { return "function" }
+            "object"
+        },
+        _ => it.to_string_lossy(v),
+    }
+}
+
+priv fn Interp.to_string_lossy(it: Interp, v: Value) -> str {
+    match v {
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => number_to_string(n),
+        .Str(s) => it.rt.s(s),
+        _ => "",
+    }
+}
+
+// ------------------------------------------------------------ conversions
+
+/// ToPrimitive with default hint (number, except Date which we don't have).
+pub fn Interp.to_primitive(mut it: Interp, v: Value, prefer_string: bool) -> Value fails { Thrown } {
+    if v is .Obj(o) {
+        // Try valueOf/toString in order.
+        let first = if prefer_string { "toString" } else { "valueOf" }
+        let second = if prefer_string { "valueOf" } else { "toString" }
+        let a = it.get_property(v, first)?
+        if it.rt.is_callable(a) {
+            let r = it.call_value(a, v, [])?
+            if r is .Obj(_) {} else { return r }
+        }
+        let b = it.get_property(v, second)?
+        if it.rt.is_callable(b) {
+            let r = it.call_value(b, v, [])?
+            if r is .Obj(_) {} else { return r }
+        }
+        let _ = o
+        fail it.type_error("cannot convert object to primitive value")
+    }
+    v
+}
+
+pub fn Interp.to_number(mut it: Interp, v: Value) -> f64 fails { Thrown } {
+    match v {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Num(n) => n,
+        .Str(s) => string_to_number(it.rt.s(s)),
+        .Obj(_) => {
+            let p = it.to_primitive(v, false)?
+            it.to_number(p)?
+        },
+    }
+}
+
+pub fn Interp.to_string(mut it: Interp, v: Value) -> str fails { Thrown } {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => number_to_string(n),
+        .Str(s) => it.rt.s(s),
+        .Obj(_) => {
+            let p = it.to_primitive(v, true)?
+            it.to_string(p)?
+        },
+    }
+}
+
+pub fn Interp.to_str_value(mut it: Interp, v: Value) -> Value fails { Thrown } {
+    let s = it.to_string(v)?
+    it.rt.intern(s)
+}
+
+/// ToPropertyKey (symbols not supported).
+pub fn Interp.to_key(mut it: Interp, v: Value) -> str fails { Thrown } {
+    it.to_string(v)?
+}
+
+pub fn Interp.to_integer(mut it: Interp, v: Value) -> f64 fails { Thrown } {
+    let n = it.to_number(v)?
+    if std.f64.is_nan(n) { return 0.0 }
+    std.f64.trunc(n)
+}
+
+// ------------------------------------------------------------ property access
+
+/// OrdinaryGet: finds a property along the prototype chain.
+pub fn Rt.find_prop(rt: Rt, obj: u32, key: str) -> Option<(u32, Property)> {
+    let cur = Option.Some(obj)
+    let guard: u64 = 0
+    while cur is .Some(o) {
+        if rt.own(o, key) is .Some(p) { return .Some((o, p)) }
+        cur = rt.objects[o.to_u64()].proto
+        guard = guard + 1
+        if guard > 100000 { break }
+    }
+    .None
+}
+
+pub fn Interp.box_primitive(mut it: Interp, v: Value) -> u32 fails { Thrown } {
+    match v {
+        .Str(_) => {
+            let o = it.rt.new_object(.Some(it.rt.string_proto))
+            it.rt.objects[o.to_u64()].primitive = .Some(v)
+            it.rt.objects[o.to_u64()].boxed = true
+            o
+        },
+        .Num(_) => {
+            let o = it.rt.new_object(.Some(it.rt.number_proto))
+            it.rt.objects[o.to_u64()].primitive = .Some(v)
+            it.rt.objects[o.to_u64()].boxed = true
+            o
+        },
+        .Bool(_) => {
+            let o = it.rt.new_object(.Some(it.rt.boolean_proto))
+            it.rt.objects[o.to_u64()].primitive = .Some(v)
+            it.rt.objects[o.to_u64()].boxed = true
+            o
+        },
+        _ => {
+            let d = it.describe(v)
+            let msg = "cannot read properties of "
+            msg.push(d)
+            fail it.type_error(msg)
+        },
+    }
+}
+
+/// Get property `key` of value `base`.
+pub fn Interp.get_property(mut it: Interp, base: Value, key: str) -> Value fails { Thrown } {
+    let obj = if base is .Obj(o) { o } else { it.box_primitive(base)? }
+    // String exotic: indices and length.
+    if it.rt.objects[obj.to_u64()].boxed {
+        if it.rt.objects[obj.to_u64()].primitive is .Some(.Str(sid)) {
+            if key == "length" {
+                return .Num(utf16_units(it.rt.s(sid)).len().to_f64())
+            }
+            if array_index(key) is .Some(i) {
+                let units = utf16_units(it.rt.s(sid))
+                if i < units.len() {
+                    let ch = utf16_to_string([units[i]])
+                    return it.rt.intern(ch)
+                }
+                return .Undefined
+            }
+        }
+    }
+    if it.rt.objects[obj.to_u64()].class == .Array && key == "length" {
+        if it.rt.own(obj, "length") is .Some(p) { return p.value }
+    }
+    if it.rt.find_prop(obj, key) is .Some((holder, p)) {
+        let _ = holder
+        if p.kind == .Accessor {
+            if p.getter is .Undefined { return .Undefined }
+            return it.call_value(p.getter, base, [])?
+        }
+        return p.value
+    }
+    .Undefined
+}
+
+/// Set property `key` of object `obj`.
+pub fn Interp.set_property(mut it: Interp, base: Value, key: str, value: Value) -> () fails { Thrown } {
+    if base is .Obj(o) {
+        // setter in chain?
+        if it.rt.find_prop(o, key) is .Some((_, p)) {
+            if p.kind == .Accessor {
+                if p.setter is .Undefined {
+                    fail it.type_error("cannot set property which has only a getter")
+                }
+                let _ = it.call_value(p.setter, base, [value])?
+                return
+            }
+        }
+        if it.rt.objects[o.to_u64()].class == .Array {
+            it.array_set(o, key, value)?
+            return
+        }
+        if it.rt.own(o, key) is .Some(p) {
+            if !p.writable { return }
+            it.rt.put_own(o, key, value)
+            return
+        }
+        // inherited setter?
+        it.rt.put_own(o, key, value)
+        return
+    }
+    if base is .Undefined || base is .Null {
+        let d = it.describe(base)
+        let msg = "cannot set properties of "
+        msg.push(d)
+        fail it.type_error(msg)
+    }
+    // primitives: ignore in sloppy mode (setter on prototype ignored for simplicity)
+}
+
+pub fn Interp.array_length(it: Interp, o: u32) -> u64 {
+    if it.rt.own(o, "length") is .Some(p) {
+        if p.value is .Num(n) { return n.to_u64() }
+    }
+    0
+}
+
+pub fn Interp.set_array_length(mut it: Interp, o: u32, n: u64) {
+    it.rt.define(o, "length", Property { value: .Num(n.to_f64()), enumerable: false, configurable: false })
+}
+
+priv fn Interp.array_set(mut it: Interp, o: u32, key: str, value: Value) -> () fails { Thrown } {
+    if key == "length" {
+        let n = it.to_number(value)?
+        let new_len = to_uint32(n)
+        if new_len.to_f64() != n {
+            fail it.throw_error(2, "invalid array length")
+        }
+        let old = it.array_length(o)
+        if new_len.to_u64() < old {
+            let keys = it.rt.own_keys(o)
+            for k in keys {
+                if array_index(k) is .Some(i) {
+                    if i >= new_len.to_u64() { let _ = it.rt.delete_own(o, k) }
+                }
+            }
+        }
+        it.set_array_length(o, new_len.to_u64())
+        return
+    }
+    if it.rt.own(o, key) is .Some(p) {
+        if !p.writable { return }
+    }
+    it.rt.put_own(o, key, value)
+    if array_index(key) is .Some(i) {
+        if i >= it.array_length(o) { it.set_array_length(o, i + 1) }
+    }
+}
+
+pub fn Interp.new_array(mut it: Interp) -> u32 {
+    let o = it.rt.new_object(.Some(it.rt.array_proto))
+    it.rt.objects[o.to_u64()].class = .Array
+    it.rt.define(o, "length", Property { value: .Num(0.0), enumerable: false, configurable: false })
+    o
+}
+
+// ------------------------------------------------------------ environments
+
+pub fn Interp.get_this(it: Interp, env: u32) -> Value {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].this_val is .Some(t) { return t }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    .Obj(it.rt.global)
+}
+
+/// Finds the environment holding `name`, if any.
+pub fn Interp.resolve(it: Interp, env: u32, name: str) -> Option<u32> {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].vars.contains(name) { return .Some(e) }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    .None
+}
+
+pub fn Interp.get_binding(mut it: Interp, e: u32, name: str) -> Value fails { Thrown } {
+    if it.rt.envs[e.to_u64()].vars.get_view(name) is .Some(b) {
+        if !b.initialized {
+            let msg = "cannot access '"
+            msg.push(name)
+            msg.push("' before initialization")
+            fail it.throw_error(4, msg)
+        }
+        return b.value
+    }
+    .Undefined
+}
+
+pub fn Interp.get_ident(mut it: Interp, env: u32, name: str) -> Value fails { Thrown } {
+    if it.resolve(env, name) is .Some(e) { return it.get_binding(e, name)? }
+    if it.rt.has_own(it.rt.global, name) || it.rt.find_prop(it.rt.global, name) is .Some(_) {
+        return it.get_property(.Obj(it.rt.global), name)?
+    }
+    let msg = name.clone()
+    msg.push(" is not defined")
+    fail it.throw_error(4, msg)
+}
+
+pub fn Interp.set_ident(mut it: Interp, env: u32, name: str, value: Value) -> () fails { Thrown } {
+    if it.resolve(env, name) is .Some(e) {
+        if it.rt.envs[e.to_u64()].vars.get_view(name) is .Some(b) {
+            if !b.initialized {
+                let msg = "cannot access '"
+                msg.push(name)
+                msg.push("' before initialization")
+                fail it.throw_error(4, msg)
+            }
+            if !b.mutable {
+                let msg = "assignment to constant variable '"
+                msg.push(name)
+                msg.push("'")
+                fail it.type_error(msg)
+            }
+        }
+        let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value, mutable: it.binding_mutable(e, name), initialized: true })
+        return
+    }
+    // sloppy mode: assignment to an unresolvable name creates a global property
+    it.set_property(.Obj(it.rt.global), name, value)?
+}
+
+pub fn Interp.binding_mutable(it: Interp, e: u32, name: str) -> bool {
+    if it.rt.envs[e.to_u64()].vars.get_view(name) is .Some(b) { return b.mutable }
+    true
+}
+
+/// Creates a binding. Lexical bindings start uninitialized (TDZ).
+pub fn Interp.create_binding(mut it: Interp, e: u32, name: str, mode: BindMode, value: Value) {
+    let mutable = mode != .Constant
+    let initialized = mode != .LexicalUninit
+    let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value, mutable, initialized })
+}
+
+/// Nearest variable environment (function or global).
+pub fn Interp.var_env(it: Interp, env: u32) -> u32 {
+    let cur = env
+    loop {
+        if it.rt.envs[cur.to_u64()].var_scope { return cur }
+        if it.rt.envs[cur.to_u64()].parent is .Some(p) { cur = p } else { return cur }
+    }
+}
+
+pub fn Interp.node(it: Interp, id: u32) -> Node {
+    it.rt.progs[it.src.to_u64()].node(id)
+}
+
+pub fn Interp.tick(mut it: Interp) -> () fails { Thrown } {
+    it.rt.steps = it.rt.steps + 1
+    if it.rt.steps > it.rt.step_limit {
+        fail it.throw_error(2, "script exceeded the step limit")
+    }
+}
+
+// ------------------------------------------------------------ functions
+
+/// Creates a function object for a function node.
+pub fn Interp.make_function(mut it: Interp, node: u32, env: u32, name: str) -> Value {
+    let f = match it.node(node) {
+        .Function(f) => f,
+        .FunctionExpr(f) => f,
+        _ => Func { body: node },
+    }
+    let o = it.rt.new_object(.Some(it.rt.function_proto))
+    it.rt.objects[o.to_u64()].class = .Function
+    let arrow = f.arrow
+    let lt = if arrow { it.get_this(env) } else { Value.Undefined }
+    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, lexical_this: lt, name: name.clone(), source: it.src }))
+    it.rt.objects[o.to_u64()].is_constructor = !arrow
+    let fname = if name.is_empty() { f.name.clone() } else { name.clone() }
+    it.rt.define(o, "name", Property { value: it.rt.intern(fname), writable: false, enumerable: false })
+    it.rt.define(o, "length", Property { value: .Num(f.params.len().to_f64()), writable: false, enumerable: false })
+    if !arrow {
+        let proto = it.rt.new_object(.Some(it.rt.object_proto))
+        it.rt.define(proto, "constructor", Property { value: .Obj(o), enumerable: false })
+        it.rt.define(o, "prototype", Property { value: .Obj(proto), enumerable: false })
+    }
+    .Obj(o)
+}
+
+/// Calls a callable value.
+pub fn Interp.call_value(mut it: Interp, callee: Value, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    if callee is .Obj(o) {
+        if it.rt.objects[o.to_u64()].callable.clone() is .Some(c) {
+            it.rt.depth = it.rt.depth + 1
+            if it.rt.depth > it.rt.max_depth {
+                it.rt.depth = it.rt.depth - 1
+                fail it.throw_error(2, "maximum call stack size exceeded")
+            }
+            let r = try {
+                match c {
+                    .Native { id, name } => {
+                        let _ = name
+                        it.call_native(id, o, this_val, args, false)?
+                    },
+                    .User(f) => it.call_user(o, f, this_val, args)?,
+                }
+            }
+            it.rt.depth = it.rt.depth - 1
+            match r {
+                .Ok(v) => return v,
+                .Err(t) => fail t,
+            }
+        }
+    }
+    let d = it.describe(callee)
+    let msg = d
+    msg.push(" is not a function")
+    fail it.type_error(msg)
+}
+
+priv fn Interp.call_user(mut it: Interp, fo: u32, f: UserFn, this_val: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    let saved = it.src
+    it.src = f.source
+    let func = match it.node(f.node) {
+        .Function(g) => g,
+        .FunctionExpr(g) => g,
+        _ => Func { body: f.node },
+    }
+    let env = it.rt.new_env(.Some(f.env), true)
+    if f.arrow {
+        it.rt.envs[env.to_u64()].this_val = .Some(f.lexical_this)
+    } else {
+        let t = if this_val is .Undefined || this_val is .Null { Value.Obj(it.rt.global) } else { it.box_this(this_val)? }
+        it.rt.envs[env.to_u64()].this_val = .Some(t)
+    }
+    for i in 0..func.params.len() {
+        let v = if i < args.len() { args[i] } else { Value.Undefined }
+        it.create_binding(env, func.params[i], .Mutable, v)
+    }
+    if !f.arrow {
+        let a = it.make_arguments(args)
+        if !it.rt.envs[env.to_u64()].vars.contains("arguments") {
+            it.create_binding(env, "arguments", .Mutable, a)
+        }
+    }
+    let result = if func.expression_body {
+        it.eval_expr(func.body, env)?
+    } else {
+        it.run_function_body(func.body, env)?
+    }
+    it.src = saved
+    let _ = fo
+    result
+}
+
+priv fn Interp.box_this(mut it: Interp, v: Value) -> Value fails { Thrown } {
+    if v is .Obj(_) { return v }
+    .Obj(it.box_primitive(v)?)
+}
+
+pub fn Interp.make_arguments(mut it: Interp, args: Vec<Value>) -> Value {
+    let o = it.rt.new_object(.Some(it.rt.object_proto))
+    it.rt.objects[o.to_u64()].class = .Arguments
+    for i in 0..args.len() {
+        let k = ""
+        std.text.push_u64(mut k, i)
+        it.rt.put_own(o, k, args[i])
+    }
+    it.rt.define(o, "length", Property { value: .Num(args.len().to_f64()), enumerable: false })
+    .Obj(o)
+}
+
+/// Runs a function body block and turns completions into a return value.
+pub fn Interp.run_function_body(mut it: Interp, body: u32, env: u32) -> Value fails { Thrown } {
+    let stmts = match it.node(body) {
+        .Block(s) => s,
+        _ => {
+            let one: Vec<u32> = [body]
+            one
+        },
+    }
+    it.hoist(stmts, env, env)
+    for s in stmts {
+        let c = it.eval_stmt(s, env)?
+        if c.kind == .Return { return c.value }
+    }
+    .Undefined
+}
+
+/// Constructs with `new`.
+pub fn Interp.construct(mut it: Interp, callee: Value, args: Vec<Value>) -> Value fails { Thrown } {
+    if callee is .Obj(o) {
+        if it.rt.objects[o.to_u64()].is_constructor {
+            if it.rt.objects[o.to_u64()].callable.clone() is .Some(c) {
+                match c {
+                    .Native { id, name } => {
+                        let _ = name
+                        it.rt.depth = it.rt.depth + 1
+                        let r = try { it.call_native(id, o, .Undefined, args, true)? }
+                        it.rt.depth = it.rt.depth - 1
+                        match r {
+                            .Ok(v) => return v,
+                            .Err(t) => fail t,
+                        }
+                    },
+                    .User(f) => {
+                        let proto = it.get_property(callee, "prototype")?
+                        let p: Option<u32> = if proto is .Obj(pp) { .Some(pp) } else { .Some(it.rt.object_proto) }
+                        let obj = it.rt.new_object(p)
+                        let r = it.call_value(callee, .Obj(obj), args)?
+                        let _ = f
+                        if r is .Obj(_) { return r }
+                        return .Obj(obj)
+                    },
+                }
+            }
+        }
+    }
+    let d = it.describe(callee)
+    let msg = d
+    msg.push(" is not a constructor")
+    fail it.type_error(msg)
+}
+
+// ------------------------------------------------------------ hoisting
+
+/// Collects `var` names declared in a statement list (not entering functions).
+pub fn collect_vars(prog: Program, stmts: Vec<u32>, mut out: Vec<str>) {
+    for s in stmts { collect_vars_node(prog, s, mut out) }
+}
+
+priv fn collect_vars_node(prog: Program, id: u32, mut out: Vec<str>) {
+    match prog.node(id) {
+        .VarDecl { kind, decls } => {
+            if kind == .Var {
+                for d in decls { out.push(d.name.clone()) }
+            }
+        },
+        .Block(s) => collect_vars(prog, s, mut out),
+        .If { cons, alt, .. } => {
+            collect_vars_node(prog, cons, mut out)
+            if alt is .Some(a) { collect_vars_node(prog, a, mut out) }
+        },
+        .While { body, .. } => collect_vars_node(prog, body, mut out),
+        .DoWhile { body, .. } => collect_vars_node(prog, body, mut out),
+        .For { init, body, .. } => {
+            if init is .Some(i) { collect_vars_node(prog, i, mut out) }
+            collect_vars_node(prog, body, mut out)
+        },
+        .ForIn { left, body, .. } => {
+            collect_vars_node(prog, left, mut out)
+            collect_vars_node(prog, body, mut out)
+        },
+        .Try { block, catch_body, finally_body, .. } => {
+            collect_vars_node(prog, block, mut out)
+            if catch_body is .Some(c) { collect_vars_node(prog, c, mut out) }
+            if finally_body is .Some(f) { collect_vars_node(prog, f, mut out) }
+        },
+        .Labeled { body, .. } => collect_vars_node(prog, body, mut out),
+        .Switch { cases, .. } => {
+            for c in cases { collect_vars(prog, c.body, mut out) }
+        },
+        _ => {},
+    }
+}
+
+/// Instantiates declarations for a scope.
+/// `lex` is the lexical environment for let/const/function declarations,
+/// `venv` the variable environment for `var`.
+pub fn Interp.hoist(mut it: Interp, stmts: Vec<u32>, lex: u32, venv: u32) -> () {
+    let vars: Vec<str> = []
+    collect_vars(it.rt.progs[it.src.to_u64()], stmts, mut vars)
+    let global_vars = venv == it.rt.global_env
+    for name in vars {
+        if global_vars {
+            if !it.rt.has_own(it.rt.global, name) {
+                it.rt.put_own(it.rt.global, name, .Undefined)
+            }
+        } else if !it.rt.envs[venv.to_u64()].vars.contains(name) {
+            it.create_binding(venv, name, .Mutable, .Undefined)
+        }
+    }
+    // lexical declarations: create TDZ bindings
+    for s in stmts {
+        if it.node(s) is .VarDecl { kind, decls } {
+            if kind != .Var {
+                for d in decls {
+                    it.create_binding(lex, d.name, if kind == .Const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+                }
+            }
+        }
+    }
+    // function declarations are instantiated
+    for s in stmts {
+        if it.node(s) is .Function(f) {
+            let fv = it.make_function(s, lex, f.name)
+            if lex == it.rt.global_env {
+                it.rt.put_own(it.rt.global, f.name, fv)
+            } else {
+                it.create_binding(lex, f.name, .Mutable, fv)
+            }
+        }
+    }
+}

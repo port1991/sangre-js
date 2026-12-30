@@ -1,0 +1,93 @@
+namespace sangre_js
+
+/// Number::toString for radix 10, following ECMA-262.
+pub fn number_to_string(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x < 0.0 {
+        let rest = number_to_string(-x)
+        let out = "-"
+        out.push(rest)
+        return out
+    }
+    if std.f64.is_infinite(x) { return "Infinity" }
+    // Blood prints the shortest round-trip digits; rewrite them in JS form.
+    let raw = "${x}"
+    let mantissa = raw.clone()
+    let exp: i64 = 0
+    let e = raw.find("e") ?? raw.len()
+    if e < raw.len() {
+        mantissa = raw[0..e].clone()
+        let es = raw[e + 1..raw.len()]
+        let neg = es.starts_with("-")
+        let digits = if neg || es.starts_with("+") { es[1..es.len()] } else { es }
+        let v = std.num.parse_i64(digits) ?? 0
+        exp = if neg { -v } else { v }
+    }
+    let int_part = mantissa.clone()
+    let frac_part = ""
+    let d = mantissa.find(".") ?? mantissa.len()
+    if d < mantissa.len() {
+        int_part = mantissa[0..d].clone()
+        frac_part = mantissa[d + 1..mantissa.len()].clone()
+    }
+    if frac_part == "0" { frac_part = "" }
+    // digits: concatenation, n: position of decimal point relative to digit start
+    let digits = int_part.clone()
+    digits.push(frac_part)
+    let n = int_part.len().to_i64() + exp
+    // strip leading zeros
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits.byte(lead) == '0' {
+        lead = lead + 1
+        n = n - 1
+    }
+    digits = digits[lead..digits.len()].clone()
+    // strip trailing zeros
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end = end - 1 }
+    digits = digits[0..end].clone()
+    let k = digits.len().to_i64()
+    if k <= n && n <= 21 {
+        let out = digits
+        for _ in 0..(n - k).to_u64() { out.push("0") }
+        return out
+    }
+    if 0 < n && n <= 21 {
+        let out = digits[0..n.to_u64()].clone()
+        out.push(".")
+        out.push(digits[n.to_u64()..digits.len()])
+        return out
+    }
+    if -6 < n && n <= 0 {
+        let out = "0."
+        for _ in 0..(-n).to_u64() { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    let out = digits[0..1].clone()
+    if k > 1 {
+        out.push(".")
+        out.push(digits[1..digits.len()])
+    }
+    out.push("e")
+    let e = n - 1
+    if e >= 0 { out.push("+") }
+    std.text.push_i64(mut out, e)
+    out
+}
+
+/// ToInt32.
+pub fn to_int32(x: f64) -> i64 {
+    if !std.f64.is_finite(x) || x == 0.0 { return 0 }
+    let t = std.f64.trunc(x)
+    let m = t - 4294967296.0 * std.f64.floor(t / 4294967296.0)
+    if m >= 2147483648.0 { return (m - 4294967296.0).to_i64() }
+    m.to_i64()
+}
+
+pub fn to_uint32(x: f64) -> i64 {
+    let v = to_int32(x)
+    if v < 0 { return v + 4294967296 }
+    v
+}

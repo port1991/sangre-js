@@ -1,0 +1,77 @@
+namespace sangre_js
+
+/// Result of running a script.
+pub struct RunResult {
+    pub output: Vec<str> = [],
+    pub error: str = "",
+    pub ok: bool = true,
+}
+
+/// Parses and runs a script in this realm. Returns the completion value.
+pub fn Interp.eval_script(mut it: Interp, src: str) -> Value fails { Thrown } {
+    let prog = match try { parse(src)? } {
+        .Ok(p) => p,
+        .Err(e) => {
+            let m = SyntaxError.format(e)
+            if m.starts_with("SyntaxError: ") { m = m[13..m.len()].clone() }
+            fail Thrown { value: it.rt.make_error(3, m) }
+        },
+    }
+    it.rt.progs.push(prog)
+    let saved = it.src
+    it.src = (it.rt.progs.len() - 1).to_u32()
+    let stmts = match it.node(it.rt.progs[it.src.to_u64()].root) {
+        .Program(s) => s,
+        _ => [],
+    }
+    let env = it.rt.global_env
+    let r = try { it.run_script_body(stmts, env)? }
+    it.src = saved
+    match r {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
+}
+
+pub fn Interp.run_script_body(mut it: Interp, stmts: Vec<u32>, env: u32) -> Value fails { Thrown } {
+    it.hoist(stmts, env, env)
+    let last = Value.Undefined
+    for s in stmts {
+        let c = it.eval_stmt(s, env)?
+        if c.kind != .Normal {
+            if c.kind == .Return { return c.value }
+            fail it.throw_error(3, "illegal break or continue statement")
+        }
+        if it.node(s) is .ExprStmt(_) { last = c.value }
+    }
+    last
+}
+
+/// Runs source in a fresh realm and collects console output.
+pub fn run_source(src: str) -> RunResult {
+    let it = Interp.new()
+    let r = try { it.eval_script(src)? }
+    let res = RunResult { output: it.rt.output.clone() }
+    if r is .Err(t) {
+        res.ok = false
+        res.error = it.format_thrown(t.value)
+    }
+    res
+}
+
+pub fn Interp.format_thrown(mut it: Interp, v: Value) -> str {
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .Error {
+            let r = try { it.inspect(v, [])? }
+            if r is .Ok(s) { return s }
+        }
+    }
+    let r = try { let quoted: Vec<u32> = [4294967295]
+        it.inspect(v, quoted)? }
+    if r is .Ok(s) {
+        let out = "uncaught "
+        out.push(s)
+        return out
+    }
+    "uncaught exception"
+}
