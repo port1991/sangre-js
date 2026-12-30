@@ -1,0 +1,79 @@
+namespace sangre_js
+
+/// Text between the first `open` marker and the next `close` marker.
+priv fn between(s: str, open: str, close: str) -> str {
+    let a: u64 = 0
+    if open != "" {
+        if try { std.text.find(s, open)? } is .Ok(i) { a = i + open.len() } else { return "" }
+    }
+    let rest = s[a..s.len()].clone()
+    if try { std.text.find(rest, close)? } is .Ok(j) { return rest[0..j].clone() }
+    ""
+}
+
+priv fn text_by_id(h: FakeHost, id: str) -> str {
+    if h.by_id(id) is .Some(n) { return h.text_of(n.index) }
+    "<missing>"
+}
+
+/// Rows of the expected table: count, total, default prevented.
+priv fn expected_rows(md: str) -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = []
+    for line in md.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("|") { continue }
+        let cells: Vec<str> = []
+        for c in l.split("|") { cells.push(c.trim().replace("`", "")) }
+        if cells.len() < 6 { continue }
+        if cells[1] == "Step" || cells[1].starts_with("---") { continue }
+        rows.push((cells[3].clone(), cells[4].clone(), cells[5].clone()))
+    }
+    rows
+}
+
+/// Loads tests/pages/click-counter.html into the fake Host: body markup through
+/// the parser, the inline script through eval, then run_microtasks. Dispatches
+/// the click sequence and checks every row of click-counter.expected.md.
+test "click counter acceptance page" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("tests/pages/click-counter.html")?
+        let expected = std.sys.Fs.read_text("tests/pages/click-counter.expected.md")?
+        let body = between(page, "<body>", "</body>")
+        let script = between(body, "<script>", "</script>")
+        let markup = between(body, "", "<script>")
+        assert script.trim() != ""
+        assert markup.contains("id=\"panel\"")
+
+        let h = FakeHost.new_page()
+        let b = h.body_index()
+        for root in h.parse_fragment(markup) { h.attach(b, root) }
+        let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/click-counter.html" })
+        let c = r.eval(mut h, script, "click-counter.html")
+        assert c is .Value(_)
+        let micro = r.run_microtasks(mut h)
+        assert micro.len() == 0
+
+        let rows = expected_rows(expected)
+        assert rows.len() == 9
+        assert text_by_id(h, "count") == rows[0].0
+        assert text_by_id(h, "total") == rows[0].1
+
+        let clicks = ["inc", "inc", "inc", "plus10", "inc", "inc", "reset", "inc"]
+        for step in 0..clicks.len() {
+            let target = h.by_id(clicks[step])
+            let assert .Some(t) = target
+            let d = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+            assert d.errors.len() == 0
+            let m = r.run_microtasks(mut h)
+            assert m.len() == 0
+            let row = rows[step + 1]
+            assert text_by_id(h, "count") == row.0
+            assert text_by_id(h, "total") == row.1
+            let prevented = if d.default_prevented { "true" } else { "false" }
+            assert prevented == row.2
+        }
+        assert text_by_id(h, "count") == "1"
+        assert text_by_id(h, "total") == "8"
+        assert r.output().len() == 0
+    }
+}

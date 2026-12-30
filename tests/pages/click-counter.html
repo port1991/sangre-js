@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Click counter</title>
+</head>
+<body>
+  <div id="panel">
+    <button id="inc" type="button">Increment</button>
+    <button id="reset" type="button">Reset</button>
+    <button id="plus10" type="button" onclick="addTen(event)">Add 10</button>
+    <p>Count: <span id="count">0</span></p>
+    <p>Total clicks: <span id="total">0</span></p>
+  </div>
+  <script>
+    var count = 0
+    var total = 0
+    var countEl = document.getElementById('count')
+    var totalEl = document.getElementById('total')
+
+    function show() {
+      countEl.textContent = String(count)
+    }
+
+    function addTen(event) {
+      count += 10
+      show()
+    }
+
+    document.getElementById('inc').addEventListener('click', function (event) {
+      count += 1
+      show()
+    })
+
+    document.getElementById('reset').addEventListener('click', function (event) {
+      event.preventDefault()
+      count = 0
+      show()
+    })
+
+    document.getElementById('panel').addEventListener('click', function (event) {
+      total += 1
+      totalEl.textContent = String(total)
+    })
+  </script>
+</body>
+</html>
