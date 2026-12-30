@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os, re, subprocess, sys, json
 import pathlib
+import atexit, tempfile
 ROOT = str(pathlib.Path(__file__).resolve().parent.parent / "test262")          # test262 checkout or vendored dir
 BIN = str(pathlib.Path(__file__).resolve().parent.parent / "sangre_js")
 DIRS = ['test']
@@ -50,6 +51,11 @@ else:
                 if f.endswith('.js') and not f.endswith('_FIXTURE.js'):
                     files.append(os.path.join(dp, f))
 files.sort()
+# Each run uses its own temp file so concurrent runs do not interfere.
+_fd, tmp = tempfile.mkstemp(prefix='t262_case_', suffix='.js')
+os.close(_fd)
+atexit.register(lambda: os.path.exists(tmp) and os.remove(tmp))
+
 passed = failed = skipped = 0
 fails = []
 for path in files:
@@ -71,8 +77,8 @@ for path in files:
             parts.append(harness[i])
     parts.append(src)
     code = '\n'.join(parts)
-    tmp = '/tmp/t262_case.js'
-    open(tmp, 'w', encoding='utf-8').write(code)
+    with open(tmp, 'w', encoding='utf-8') as out:
+        out.write(code)
     try:
         p = subprocess.run([BIN, tmp], capture_output=True, text=True, timeout=20)
         rc, err = p.returncode, p.stderr.strip()
