@@ -12,6 +12,8 @@ pub struct Rt {
     pub output: Vec<str> = [],
     pub steps: u64 = 0,
     pub step_limit: u64 = 200000000,
+    /// Set when the step limit stopped the current entry; cleared when the next one starts.
+    pub aborted: bool = false,
     pub depth: u64 = 0,
     pub max_depth: u64 = 400,
     // well-known prototypes and constructors

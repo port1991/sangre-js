@@ -216,12 +216,16 @@ pub struct Event {
 pub struct Dispatched {
     pub default_prevented: bool = false
     pub errors: Vec<Exception> = []
+    /// The step limit stopped a listener.
+    pub aborted: bool = false
 }
 
 pub struct TaskRun {
     pub ran: bool
     pub errors: Vec<Exception> = []
     pub queued: u64 = 0
+    /// The step limit stopped the task or a microtask it started.
+    pub aborted: bool = false
 }
 
 @derive(Copy)

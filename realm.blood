@@ -56,11 +56,14 @@ pub fn Interp.out_of<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: 
 
 pub fn Realm.eval<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, source: str, origin: str) -> sangre_js.binding.Completion {
     let _ = origin
-    r.it.rt.steps = 0
+    r.begin()
     let res = try { r.it.eval_script(mut host, source)? }
     match res {
         .Ok(v) => sangre_js.binding.Completion.Value { v: r.it.out_of(mut host, v) },
         .Err(t) => {
+            if r.it.rt.aborted {
+                return sangre_js.binding.Completion.Aborted { why: "step limit" }
+            }
             if t.message_text == "script exceeded the step limit" {
                 return sangre_js.binding.Completion.Aborted { why: "step limit" }
             }
@@ -70,6 +73,7 @@ pub fn Realm.eval<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, source: 
 }
 
 pub fn Realm.run_microtasks<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> Vec<sangre_js.binding.Exception> {
+    r.begin()
     let out: Vec<sangre_js.binding.Exception> = []
     for t in r.it.drain_jobs(mut host) { out.push(r.it.exception_of(mut host, t)) }
     out
@@ -87,12 +91,14 @@ pub fn Realm.run_task<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> s
         return sangre_js.binding.TaskRun { ran: false, queued: 0 }
     }
     let t = r.it.take_task()
+    let stopped = false
     let errors: Vec<sangre_js.binding.Exception> = []
-    r.it.rt.steps = 0
+    r.begin()
     match t {
         .Script { source, origin } => {
             let c = r.eval(mut host, source, origin)
-            if c is .Thrown(e) { errors.push(e) }
+            if c is .Thrown(e) { errors.push(e.clone()) }
+            if c is .Aborted(_) { stopped = true }
         },
         .Timer { id, cb } => {
             let f = r.it.callback_fn(cb)
@@ -144,7 +150,7 @@ pub fn Realm.run_task<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> s
         },
     }
     for t2 in r.it.drain_jobs(mut host) { errors.push(r.it.exception_of(mut host, t2)) }
-    sangre_js.binding.TaskRun { ran: true, errors, queued: r.it.rt.dom.tasks.len() }
+    sangre_js.binding.TaskRun { ran: true, errors, queued: r.it.rt.dom.tasks.len(), aborted: stopped || r.it.rt.aborted }
 }
 
 pub fn Interp.take_task(mut it: Interp) -> sangre_js.binding.Task {
@@ -171,6 +177,7 @@ pub fn sangre_js.binding.Task.clone_task(t: sangre_js.binding.Task) -> sangre_js
 }
 
 pub fn Realm.dispatch_event<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, target: sangre_js.binding.NodeId, event: sangre_js.binding.Event) -> sangre_js.binding.Dispatched {
+    r.begin()
     let eo = r.it.new_event(mut host, event)
     let errors: Vec<sangre_js.binding.Exception> = []
     let res = try { r.it.dispatch_dom_event(mut host, target, eo)? }
@@ -178,7 +185,7 @@ pub fn Realm.dispatch_event<H: sangre_js.binding.Host>(mut r: Realm, mut host: H
         for e in errs { errors.push(r.it.exception_of(mut host, e)) }
     }
     if res is .Err(e) { errors.push(r.it.exception_of(mut host, e)) }
-    sangre_js.binding.Dispatched { default_prevented: r.it.event_state(eo).prevented, errors }
+    sangre_js.binding.Dispatched { default_prevented: r.it.event_state(eo).prevented, errors, aborted: r.it.rt.aborted }
 }
 
 pub fn Realm.nodes_destroyed(mut r: Realm, nodes: [sangre_js.binding.NodeId]) {
@@ -230,3 +237,19 @@ pub fn Realm.collect<H: sangre_js.binding.Host>(mut r: Realm, host: H) -> sangre
 
 /// Console output collected by the realm, for tests and the CLI.
 pub fn Realm.output(r: Realm) -> Vec<str> { r.it.rt.output.clone() }
+
+/// The error a step-limit stop raises. While the stop is in effect, every step
+/// raises it again, so a JS catch block cannot resume the script.
+pub fn Interp.stop_error<H: sangre_js.binding.Host>(mut it: Interp, mut host: H) -> Thrown {
+    it.throw_error(mut host, 2, "script exceeded the step limit")
+}
+
+/// Starts an engine entry: fresh step budget, no pending stop.
+priv fn Realm.begin(mut r: Realm) {
+    r.it.rt.steps = 0
+    r.it.rt.aborted = false
+}
+
+/// Whether the last engine entry (eval, run_task, dispatch_event or
+/// run_microtasks) was stopped by the step limit.
+pub fn Realm.aborted(r: Realm) -> bool { r.it.rt.aborted }

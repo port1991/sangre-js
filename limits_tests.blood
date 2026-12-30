@@ -1,0 +1,88 @@
+namespace sangre_js
+
+fn limited(n: u64) -> (Realm, FakeHost) {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "t", limits: sangre_js.binding.Limits { steps_per_task: n } })
+    (move r, move h)
+}
+
+test "eval step limit is Aborted even when JS catches it" {
+    let (r, h) = limited(2000)
+    let c = r.eval(mut h, "try { while (true) {} } catch (e) { console.log('caught') } finally { console.log('finally') }", "t")
+    assert c is .Aborted(_)
+    assert r.aborted()
+    let c2 = r.eval(mut h, "try { while (true) {} } catch (e) {}", "t")
+    assert c2 is .Aborted(_)
+    let c3 = r.eval(mut h, "1 + 1", "t")
+    assert c3 is .Value(_)
+    assert !r.aborted()
+}
+
+test "eval thrown errors stay Thrown" {
+    let (r, h) = limited(100000)
+    let c = r.eval(mut h, "throw new RangeError('x')", "t")
+    assert c is .Thrown(_)
+    assert !r.aborted()
+}
+
+test "script task step limit is reported" {
+    let (r, h) = limited(2000)
+    r.queue_task(sangre_js.binding.Task.Script { source: "try { while (true) {} } catch (e) {}", origin: "s" })?
+    let t = r.run_task(mut h)
+    assert t.ran
+    assert t.aborted
+    r.queue_task(sangre_js.binding.Task.Script { source: "console.log('ok')", origin: "s" })?
+    let t2 = r.run_task(mut h)
+    assert !t2.aborted
+    assert r.output() == ["ok"]
+}
+
+test "timer task step limit is reported" {
+    let (r, h) = limited(3000)
+    let _ = r.eval(mut h, "setTimeout(function () { try { while (true) {} } catch (e) {} }, 0)", "t")
+    assert h.timers.len() == 1
+    let t = h.timers[0]
+    r.queue_task(sangre_js.binding.Task.Timer { id: sangre_js.binding.TimerId { v: t.id }, cb: t.cb })?
+    let run = r.run_task(mut h)
+    assert run.ran
+    assert run.aborted
+}
+
+test "dispatch step limit is reported" {
+    let (r, h) = limited(3000)
+    let b = h.body_index()
+    let e = h.add_element(b, "button", "b", "")
+    let _ = r.eval(mut h, "document.getElementById('b').addEventListener('click', function () { try { while (true) {} } catch (e) {} })", "t")
+    let d = r.dispatch_event(mut h, h.id_of(e), sangre_js.binding.Event { kind: "click" })
+    assert d.aborted
+    let d2 = r.dispatch_event(mut h, h.id_of(e), sangre_js.binding.Event { kind: "other" })
+    assert !d2.aborted
+}
+
+test "microtask step limit is reported" {
+    let (r, h) = limited(3000)
+    let c = r.eval(mut h, "Promise.resolve().then(function () { try { while (true) {} } catch (e) {} })", "t")
+    assert c is .Value(_)
+    let _ = r.run_microtasks(mut h)
+    assert r.aborted()
+    let _ = r.run_microtasks(mut h)
+    assert !r.aborted()
+}
+
+test "each entry starts with a fresh step budget" {
+    let (r, h) = limited(20000)
+    for i in 0..50 {
+        let _ = i
+        let c = r.eval(mut h, "let s = 0; for (let k = 0; k < 300; k++) { s += k } s", "t")
+        assert c is .Value(_)
+    }
+    let b = h.body_index()
+    let e = h.add_element(b, "button", "b", "")
+    let _ = r.eval(mut h, "document.getElementById('b').addEventListener('click', function () { let s = 0; for (let k = 0; k < 300; k++) { s += k } })", "t")
+    for i in 0..50 {
+        let _ = i
+        let d = r.dispatch_event(mut h, h.id_of(e), sangre_js.binding.Event { kind: "click" })
+        assert !d.aborted
+        assert d.errors.len() == 0
+    }
+}
