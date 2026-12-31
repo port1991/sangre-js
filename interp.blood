@@ -473,7 +473,7 @@ pub fn Interp.binding_mutable<H: sangre_js.binding.Host>(it: Interp, mut host: H
 /// Creates a binding. Lexical bindings start uninitialized (TDZ).
 pub fn Interp.create_binding<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, e: u32, name: str, mode: BindMode, value: Value) {
     let mutable = mode != .Constant
-    let initialized = mode != .LexicalUninit
+    let initialized = mode != .LexicalUninit && mode != .ConstUninit
     let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value, mutable, initialized })
 }
 
