@@ -230,3 +230,25 @@ test "generators and async/await: suspension, unwinding, yield*, intrinsics, mic
     src.push("\n")
     assert run_out(src) == "s1 {\"value\":0,\"done\":false}\ngot 0 a\ns2 {\"value\":1,\"done\":false}\nfin\ns3 {\"value\":99,\"done\":false}\nfin-got b\ns4 {\"value\":\"R\",\"done\":true}\ns5 {\"done\":true}\nstart-ret {\"value\":\"early\",\"done\":true}\nafter-ret {\"done\":true}\nstart-throw RangeError boom\nreenter TypeError\nreenter-res {\"value\":1,\"done\":false}\nct1 {\"value\":\"a\",\"done\":false}\nct2 {\"value\":\"caught:err\",\"done\":false}\nct3 {\"done\":true}\ninner-fin\nys-spread 10,20,31\nys-ret1 {\"value\":10,\"done\":false}\ninner-fin\nys-ret2 {\"value\":\"STOP\",\"done\":true}\nobj-gen 0,2,4\ncls-gen 5,6\nintrinsics GeneratorFunction AsyncFunction [object Generator] [object GeneratorFunction] [object AsyncFunction]\ndyn-gen 7,8\nbad-param TypeError p\nobj-async 42\ncls-async 10\narrow-async 123\ndyn-async 27\norder f1,f2:A,t1,caught:E,afin,t2,fthen:A!,t3\n"
 }
+
+test "gen_vm: yield in destructuring patterns and iterator close" {
+    let src = ""
+    src.push("let a, obj = {}, closed = 0;\n")
+    src.push("function* g1() {\n")
+    src.push("  [a = yield] = [];\n")
+    src.push("  ({ p: obj[yield] = yield } = {});\n")
+    src.push("  let iter = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return { done: true }; } }; } };\n")
+    src.push("  for ([obj[yield]] of [iter]) {}\n")
+    src.push("}\n")
+    src.push("const it = g1();\n")
+    src.push("it.next();\n")
+    src.push("it.next(42);\n")
+    src.push("it.next('k');\n")
+    src.push("it.next(99);\n")
+    src.push("it.return('stop');\n")
+    src.push("console.log(a, obj.k, closed);\n")
+    let r = run_source(src)
+    assert r.ok
+    assert r.output.len() == 1
+    assert r.output[0] == "42 99 1"
+}

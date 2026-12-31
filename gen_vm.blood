@@ -18,7 +18,16 @@ pub enum Op {
     HoistBlock(Vec<u32>),
     CloneLoopEnv(Vec<str>),
     Bind { name: str, mode: BindMode },
+    BindName { name: str, kind: BindKind },
     BindPattern { pat: u32, kind: BindKind },
+    ToPropKey,
+    CheckCoercible,
+    Dup2nd,
+    ObjExclPush,
+    ObjRestCopy,
+    DestrIterStep,
+    DestrIterDrain,
+    DestrIterClose,
     GetVar(str),
     SetVar { name: str, op: str },
 
@@ -52,6 +61,7 @@ pub enum Op {
     JumpIfFalseKeep(u64),
     JumpIfTrueKeep(u64),
     JumpIfNotNullishKeep(u64),
+    JumpIfNotUndefKeep(u64),
     StrictEqCase(u64),
     UnwindJump { target: u64, handler_depth: u64, env_depth: u64 },
 
@@ -313,6 +323,7 @@ priv fn GenCompiler.patch_jump(mut c: GenCompiler, idx: u64, target: u64) {
         .JumpIfFalseKeep(_) => c.code[idx] = .JumpIfFalseKeep(target),
         .JumpIfTrueKeep(_) => c.code[idx] = .JumpIfTrueKeep(target),
         .JumpIfNotNullishKeep(_) => c.code[idx] = .JumpIfNotNullishKeep(target),
+        .JumpIfNotUndefKeep(_) => c.code[idx] = .JumpIfNotUndefKeep(target),
         .StrictEqCase(_) => c.code[idx] = .StrictEqCase(target),
         .ForOfNext(_) => c.code[idx] = .ForOfNext(target),
         .ForAwaitOfStep(_) => c.code[idx] = .ForAwaitOfStep(target),
@@ -678,7 +689,7 @@ priv fn GenCompiler.compile_var_decl(mut c: GenCompiler, kind: DeclKind, decls: 
                     let _ = c.emit(.Bind { name: d.name.clone(), mode: bmode })
                 }
             } else if d.target != 0 {
-                let _ = c.emit(.BindPattern { pat: d.target, kind: bkind })
+                c.compile_pattern(d.target, bkind)
             } else {
                 let _ = c.emit(.Pop)
             }
@@ -687,7 +698,7 @@ priv fn GenCompiler.compile_var_decl(mut c: GenCompiler, kind: DeclKind, decls: 
             if !d.name.is_empty() {
                 let _ = c.emit(.Bind { name: d.name.clone(), mode: bmode })
             } else if d.target != 0 {
-                let _ = c.emit(.BindPattern { pat: d.target, kind: bkind })
+                c.compile_pattern(d.target, bkind)
             } else {
                 let _ = c.emit(.Pop)
             }
@@ -717,7 +728,7 @@ priv fn GenCompiler.compile_for_in_bind(mut c: GenCompiler, left: u32) -> bool {
                         let _ = c.emit(.Bind { name: d.name, mode: bmode })
                     }
                 } else if d.target != 0 {
-                    let _ = c.emit(.BindPattern { pat: d.target, kind: bkind })
+                    c.compile_pattern(d.target, bkind)
                 } else {
                     let _ = c.emit(.Pop)
                 }
@@ -732,12 +743,177 @@ priv fn GenCompiler.compile_for_in_bind(mut c: GenCompiler, left: u32) -> bool {
             false
         },
         .PatArray(_) | .PatObject(_) => {
-            let _ = c.emit(.BindPattern { pat: left, kind: .Assign })
+            c.compile_pattern(left, .Assign)
             false
         },
         _ => {
             let _ = c.emit(.Pop)
             false
+        },
+    }
+}
+
+/// Compiles a destructuring pattern whose value is on top of the stack (consuming it).
+/// Pure subtrees without yield/await delegate to BindPattern for speed.
+priv fn GenCompiler.compile_pattern(mut c: GenCompiler, pat: u32, kind: BindKind) {
+    if !node_has_suspend(c.prog, pat) {
+        let _ = c.emit(.BindPattern { pat, kind })
+        return
+    }
+    match c.prog.node(pat) {
+        .PatIdent(name) | .Ident(name) => {
+            let _ = c.emit(.BindName { name, kind })
+        },
+        .Member { object, property, computed } => {
+            // Stack has [val]. Reorder to [obj, (key,) val] and SetProp.
+            c.compile_expr(object)
+            let _ = c.emit(.Swap)
+            if computed {
+                c.compile_expr(property)
+                let _ = c.emit(.ToPropKey)
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.SetProp { computed: true, name: "", op: "=" })
+            } else {
+                let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                let _ = c.emit(.SetProp { computed: false, name: pname, op: "=" })
+            }
+            let _ = c.emit(.Pop)
+        },
+        .PatArray(elems) => {
+            let _ = c.emit(.ForOfInit)
+            c.handler_depth = c.handler_depth + 1
+            for e in elems {
+                match e {
+                    .None => {
+                        let _ = c.emit(.DestrIterStep)
+                        let _ = c.emit(.Pop)
+                    },
+                    .Some(el) => {
+                        if el.rest {
+                            if c.prog.node(el.target) is .Member { object, property, computed } {
+                                c.compile_expr(object)
+                                if computed {
+                                    c.compile_expr(property)
+                                    let _ = c.emit(.ToPropKey)
+                                    let _ = c.emit(.DestrIterDrain)
+                                    let _ = c.emit(.SetProp { computed: true, name: "", op: "=" })
+                                } else {
+                                    let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                                    let _ = c.emit(.DestrIterDrain)
+                                    let _ = c.emit(.SetProp { computed: false, name: pname, op: "=" })
+                                }
+                                let _ = c.emit(.Pop)
+                            } else {
+                                let _ = c.emit(.DestrIterDrain)
+                                c.compile_pattern(el.target, kind)
+                            }
+                        } else if c.prog.node(el.target) is .Member { object, property, computed } {
+                            // Evaluate member target reference BEFORE IteratorStep per spec.
+                            c.compile_expr(object)
+                            if computed {
+                                c.compile_expr(property)
+                                let _ = c.emit(.ToPropKey)
+                            }
+                            let _ = c.emit(.DestrIterStep)
+                            if el.default is .Some(def_id) {
+                                let j = c.emit(.JumpIfNotUndefKeep(0))
+                                c.compile_expr(def_id)
+                                c.patch_jump(j, c.code.len())
+                            }
+                            if computed {
+                                let _ = c.emit(.SetProp { computed: true, name: "", op: "=" })
+                            } else {
+                                let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                                let _ = c.emit(.SetProp { computed: false, name: pname, op: "=" })
+                            }
+                            let _ = c.emit(.Pop)
+                        } else {
+                            let _ = c.emit(.DestrIterStep)
+                            if el.default is .Some(def_id) {
+                                let j = c.emit(.JumpIfNotUndefKeep(0))
+                                c.compile_expr(def_id)
+                                c.patch_jump(j, c.code.len())
+                            }
+                            c.compile_pattern(el.target, kind)
+                        }
+                    },
+                }
+            }
+            let _ = c.emit(.DestrIterClose)
+            c.handler_depth = c.handler_depth - 1
+        },
+        .PatObject(elems) => {
+            let _ = c.emit(.CheckCoercible)
+            let has_rest = false
+            for el in elems { if el.rest { has_rest = true } }
+            if has_rest {
+                let _ = c.emit(.NewEmptyArray)
+            }
+            for el in elems {
+                if el.rest {
+                    let _ = c.emit(.ObjRestCopy)
+                    c.compile_pattern(el.target, kind)
+                    continue
+                }
+                if has_rest {
+                    let _ = c.emit(.Dup2nd)
+                    if el.computed {
+                        c.compile_expr(el.key_expr)
+                        let _ = c.emit(.ToPropKey)
+                        let _ = c.emit(.ObjExclPush)
+                        let _ = c.emit(.GetProp { computed: true, name: "" })
+                    } else {
+                        let _ = c.emit(.PushStr(el.key.clone()))
+                        let _ = c.emit(.ObjExclPush)
+                        let _ = c.emit(.Pop)
+                        let _ = c.emit(.GetProp { computed: false, name: el.key.clone() })
+                    }
+                } else {
+                    let _ = c.emit(.Dup)
+                    if el.computed {
+                        c.compile_expr(el.key_expr)
+                        let _ = c.emit(.ToPropKey)
+                        let _ = c.emit(.GetProp { computed: true, name: "" })
+                    } else {
+                        let _ = c.emit(.GetProp { computed: false, name: el.key.clone() })
+                    }
+                }
+                if c.prog.node(el.target) is .Member { object, property, computed } {
+                    // Stack: [..., src, (excl,) val] -> evaluate member ref before default.
+                    c.compile_expr(object)
+                    let _ = c.emit(.Swap)
+                    if computed {
+                        c.compile_expr(property)
+                        let _ = c.emit(.ToPropKey)
+                        let _ = c.emit(.Swap)
+                    }
+                    if el.default is .Some(def_id) {
+                        let j = c.emit(.JumpIfNotUndefKeep(0))
+                        c.compile_expr(def_id)
+                        c.patch_jump(j, c.code.len())
+                    }
+                    if computed {
+                        let _ = c.emit(.SetProp { computed: true, name: "", op: "=" })
+                    } else {
+                        let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+                        let _ = c.emit(.SetProp { computed: false, name: pname, op: "=" })
+                    }
+                    let _ = c.emit(.Pop)
+                } else {
+                    if el.default is .Some(def_id) {
+                        let j = c.emit(.JumpIfNotUndefKeep(0))
+                        c.compile_expr(def_id)
+                        c.patch_jump(j, c.code.len())
+                    }
+                    c.compile_pattern(el.target, kind)
+                }
+            }
+            if !has_rest {
+                let _ = c.emit(.Pop)
+            }
+        },
+        _ => {
+            let _ = c.emit(.BindPattern { pat, kind })
         },
     }
 }
@@ -875,7 +1051,7 @@ priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
                 .PatArray(_) | .PatObject(_) => {
                     c.compile_expr(value)
                     let _ = c.emit(.Dup)
-                    let _ = c.emit(.BindPattern { pat: target, kind: .Assign })
+                    c.compile_pattern(target, .Assign)
                 },
                 _ => { let _ = c.emit(.EvalExpr(id)) },
             }
@@ -1078,15 +1254,17 @@ pub fn Interp.gen_unwind<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 if ilen > 0 {
                     let rec = it.rt.gens[g].iters[ilen - 1]
                     it.rt.gens[g].iters.truncate(ilen - 1)
-                    let abrupt: Option<Thrown> = match cur {
-                        .Throw(tv) => .Some(Thrown { value: tv }),
-                        _ => .None,
-                    }
-                    let closed = try { it.iterator_close(mut host, rec, abrupt)? }
-                    if closed is .Err(e) {
-                        // For Throw, iterator_close already preserved the original throw;
-                        // for Return/Jump, a throw from return() replaces the completion.
-                        cur = .Throw(e.value)
+                    if !rec.done {
+                        let abrupt: Option<Thrown> = match cur {
+                            .Throw(tv) => .Some(Thrown { value: tv }),
+                            _ => .None,
+                        }
+                        let closed = try { it.iterator_close(mut host, rec, abrupt)? }
+                        if closed is .Err(e) {
+                            // For Throw, iterator_close already preserved the original throw;
+                            // for Return/Jump, a throw from return() replaces the completion.
+                            cur = .Throw(e.value)
+                        }
                     }
                 }
                 continue
@@ -1224,9 +1402,148 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             let v = it.gen_pop(gid)
             it.create_binding(mut host, env, name, mode, v)
         },
+        .BindName { name, kind } => {
+            let v = it.gen_pop(gid)
+            it.bind_name(mut host, name, v, env, kind)?
+        },
         .BindPattern { pat, kind } => {
             let v = it.gen_pop(gid)
             it.bind_pattern(mut host, pat, v, env, kind)?
+        },
+        .ToPropKey => {
+            let kv = it.gen_pop(gid)
+            let k = it.to_key(mut host, kv)?
+            match k {
+                .Str(ks) => it.rt.gens[g].stack.push(it.rt.intern(ks)),
+                .Sym(sid) => it.rt.gens[g].stack.push(.Sym(sid)),
+            }
+        },
+        .CheckCoercible => {
+            let n = it.rt.gens[g].stack.len()
+            let v = if n > 0 { it.rt.gens[g].stack[n - 1] } else { Value.Undefined }
+            if v is .Undefined || v is .Null {
+                let d = it.describe(mut host, v)
+                let msg = "cannot destructure "
+                msg.push(d)
+                fail it.type_error(mut host, msg)
+            }
+        },
+        .Dup2nd => {
+            let n = it.rt.gens[g].stack.len()
+            let v = if n >= 2 { it.rt.gens[g].stack[n - 2] } else { Value.Undefined }
+            it.rt.gens[g].stack.push(v)
+        },
+        .ObjExclPush => {
+            let n = it.rt.gens[g].stack.len()
+            if n >= 3 {
+                let kv = it.rt.gens[g].stack[n - 1]
+                if it.rt.gens[g].stack[n - 3] is .Obj(excl) {
+                    let elen = it.array_length(mut host, excl)
+                    let ks = ""
+                    std.text.push_u64(mut ks, elen)
+                    it.rt.put_own(excl, ks, kv)
+                    it.set_array_length(mut host, excl, elen + 1)
+                }
+            }
+        },
+        .ObjRestCopy => {
+            let excl_val = it.gen_pop(gid)
+            let src_val = it.gen_pop(gid)
+            let used: Vec<PropKey> = []
+            if excl_val is .Obj(excl) {
+                let elen = it.array_length(mut host, excl)
+                for i in 0..elen {
+                    let ks = ""
+                    std.text.push_u64(mut ks, i)
+                    let kv = it.get_property(mut host, .Obj(excl), ks)?
+                    used.push(it.to_key(mut host, kv)?)
+                }
+            }
+            let obj = it.rt.new_object(.Some(it.rt.object_proto))
+            let src = if src_val is .Obj(o) { o } else { it.box_primitive(mut host, src_val)? }
+            for k in it.rt.enumerable_keys(src) {
+                if used.contains(.Str(k.clone())) { continue }
+                let v = it.get_property(mut host, src_val, k)?
+                it.rt.put_own(obj, k, v)
+            }
+            for sid in it.rt.enumerable_symbols(src) {
+                if used.contains(.Sym(sid)) { continue }
+                let v = it.get_prop_key(mut host, src_val, .Sym(sid))?
+                it.rt.put_own_key(obj, .Sym(sid), v)
+            }
+            it.rt.gens[g].stack.push(.Obj(obj))
+        },
+        .DestrIterStep => {
+            let ilen = it.rt.gens[g].iters.len()
+            if ilen == 0 {
+                it.rt.gens[g].stack.push(.Undefined)
+            } else {
+                let rec = it.rt.gens[g].iters[ilen - 1]
+                if rec.done {
+                    it.rt.gens[g].stack.push(.Undefined)
+                } else {
+                    let step_res = try { it.iterator_step(mut host, mut rec)? }
+                    match step_res {
+                        .Ok(.Some(v)) => {
+                            it.rt.gens[g].iters[ilen - 1] = rec
+                            it.rt.gens[g].stack.push(v)
+                        },
+                        .Ok(.None) => {
+                            rec.done = true
+                            it.rt.gens[g].iters[ilen - 1] = rec
+                            it.rt.gens[g].stack.push(.Undefined)
+                        },
+                        .Err(e) => {
+                            rec.done = true
+                            it.rt.gens[g].iters[ilen - 1] = rec
+                            fail e.clone()
+                        },
+                    }
+                }
+            }
+        },
+        .DestrIterDrain => {
+            let rest = it.new_array(mut host)
+            let ilen = it.rt.gens[g].iters.len()
+            let n: u64 = 0
+            if ilen > 0 {
+                let rec = it.rt.gens[g].iters[ilen - 1]
+                while !rec.done {
+                    it.tick(mut host)?
+                    let step_res = try { it.iterator_step(mut host, mut rec)? }
+                    match step_res {
+                        .Ok(.Some(v)) => {
+                            let ks = ""
+                            std.text.push_u64(mut ks, n)
+                            it.rt.put_own(rest, ks, v)
+                            n = n + 1
+                        },
+                        .Ok(.None) => {
+                            rec.done = true
+                        },
+                        .Err(e) => {
+                            rec.done = true
+                            it.rt.gens[g].iters[ilen - 1] = rec
+                            fail e.clone()
+                        },
+                    }
+                }
+                it.rt.gens[g].iters[ilen - 1] = rec
+            }
+            it.set_array_length(mut host, rest, n)
+            it.rt.gens[g].stack.push(.Obj(rest))
+        },
+        .DestrIterClose => {
+            let hn = it.rt.gens[g].handlers.len()
+            if hn > 0 { it.rt.gens[g].handlers.truncate(hn - 1) }
+            let ilen = it.rt.gens[g].iters.len()
+            if ilen > 0 {
+                let rec = it.rt.gens[g].iters[ilen - 1]
+                it.rt.gens[g].iters.truncate(ilen - 1)
+                if !rec.done {
+                    it.iterator_close(mut host, rec, .None)?
+                }
+            }
         },
         .GetVar(name) => {
             let v = it.get_ident(mut host, env, name)?
@@ -1467,6 +1784,15 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         .JumpIfTrueKeep(target) => {
             let v = it.gen_peek(gid)
             if to_boolean(it.rt, v) { it.rt.gens[g].pc = target }
+        },
+        .JumpIfNotUndefKeep(target) => {
+            let n = it.rt.gens[g].stack.len()
+            let v = if n > 0 { it.rt.gens[g].stack[n - 1] } else { Value.Undefined }
+            if !(v is .Undefined) {
+                it.rt.gens[g].pc = target
+            } else {
+                let _ = it.gen_pop(gid)
+            }
         },
         .JumpIfNotNullishKeep(target) => {
             let v = it.gen_peek(gid)

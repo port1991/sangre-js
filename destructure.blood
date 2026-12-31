@@ -32,7 +32,7 @@ pub fn Interp.bind_pattern<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     }
 }
 
-priv fn Interp.bind_name<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, name: str, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
+pub fn Interp.bind_name<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, name: str, value: Value, env: u32, kind: BindKind) -> () fails { Thrown } {
     match kind {
         .Assign | .Var => it.set_ident(mut host, env, name, value)?,
         .LexInit => it.init_pattern_lexical(mut host, env, name, value, true),
