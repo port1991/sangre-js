@@ -512,8 +512,12 @@ pub struct Chunk {
     pub arrow: bool = false,
     pub is_script: bool = false,
     pub has_tdz: bool = false,
-    /// True if the function observes 'arguments' (strict unmapped only; sloppy falls back).
+    /// True if the function observes 'arguments'.
     pub needs_arguments: bool = false,
+    /// True if 'arguments' is sloppy mapped (simple params, non-strict).
+    pub mapped_args: bool = false,
+    /// Parameter names for sloppy mapped 'arguments' (parallel to param indices).
+    pub mapped_param_names: Vec<str> = [],
     pub arguments_reg: u32 = 0,
     pub arguments_cell: Option<u32> = .None,
     pub source: u32 = 0,
@@ -538,6 +542,8 @@ pub struct VmFrame {
     pub outer_env: u32 = 0,
     /// True when outer_env is not global_env, so unresolved names must check outer_env.
     pub has_outer_env: bool = false,
+    /// Backing Env for sloppy mapped 'arguments' (if chunk.mapped_args).
+    pub mapped_args_env: Option<u32> = .None,
     /// Local closure cells owned by this frame (indices into Rt.vm_cells).
     pub local_cells: Vec<u32> = [],
     /// Captured upvalue cells (indices into Rt.vm_cells).

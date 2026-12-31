@@ -145,6 +145,11 @@ priv fn GcState.mark_vm_cell_state(mut st: GcState, rt: Rt, cid: u32) {
     if idx >= st.mark_vm_cell.len() || st.mark_vm_cell[idx] { return }
     st.mark_vm_cell[idx] = true
     st.mark_val(rt.vm_cells[idx].value)
+    if !rt.vm_cell_arg_sync.is_empty() {
+        if rt.vm_cell_arg_sync.get_view(cid) is .Some(entry) {
+            st.mark_e(entry.0)
+        }
+    }
 }
 
 priv fn GcState.mark_upval_list_state(mut st: GcState, rt: Rt, uid: u32) {
@@ -240,6 +245,11 @@ priv fn GcState.trace_env(mut st: GcState, rt: Rt, id: u32) {
     st.mark_val(e.new_target)
     if e.home_obj is .Some(h) { st.mark_o(h) }
     if e.active_fn is .Some(af) { st.mark_o(af) }
+    if !rt.vm_mapped_arg_envs.is_empty() {
+        if rt.vm_mapped_arg_envs.get_view(id) is .Some(pairs) {
+            for (_, cid) in pairs { st.mark_vm_cell_state(rt, cid) }
+        }
+    }
     for (_, pe) in e.priv_names {
         st.mark_val(pe.value)
         st.mark_val(pe.getter)
@@ -378,6 +388,7 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         st.mark_val(fr.callee)
         st.mark_val(fr.new_target)
         st.mark_e(fr.outer_env)
+        if fr.mapped_args_env is .Some(me) { st.mark_e(me) }
         for c in fr.local_cells { st.mark_vm_cell_state(rt, c) }
         for c in fr.upvals { st.mark_vm_cell_state(rt, c) }
     }
@@ -473,6 +484,9 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
             rt.envs[i] = Env {}
             rt.env_free[i] = true
             rt.free_envs.push(i.to_u32())
+            if !rt.vm_mapped_arg_envs.is_empty() {
+                let _ = rt.vm_mapped_arg_envs.remove(i.to_u32())
+            }
         }
     }
     while rt.str_free.len() < rt.strings.len() { rt.str_free.push(false) }
@@ -520,6 +534,9 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
             rt.vm_cells[i] = VmCell {}
             rt.vm_cell_free[i] = true
             rt.free_vm_cells.push(i.to_u32())
+            if !rt.vm_cell_arg_sync.is_empty() {
+                let _ = rt.vm_cell_arg_sync.remove(i.to_u32())
+            }
         }
     }
     while rt.vm_upval_list_free.len() < rt.vm_upval_lists.len() { rt.vm_upval_list_free.push(false) }

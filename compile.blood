@@ -2414,9 +2414,12 @@ priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: 
     }
     let scan = scan_func(prog, g.params, g.body)
     if scan.has_direct_eval { return .None }
-    // JS Engine review decision #5:
+    // Stage 3B: sloppy mapped arguments (simple params, non-strict) and unmapped arguments
+    // (strict, or non-simple params with default/rest/destructuring).
     let needs_args = !g.arrow && scan.mentions_arguments
-    if needs_args && (!strict || has_default) { return .None }
+    let param_named_args = for pn in all_param_names { if pn == "arguments" { break true } } else { false }
+    if needs_args && param_named_args { return .None }
+    let mapped_args = needs_args && !strict && all_simple && !has_default && !has_rest
 
     // If any parameter has a default, fall back only if a default references a
     // body-declared var/function (separate param scope shadowing edge case).
@@ -2445,12 +2448,21 @@ priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: 
     c.chunk.name = g.name.clone()
     c.chunk.param_len = param_len
     c.chunk.needs_arguments = needs_args
+    c.chunk.mapped_args = mapped_args
+    if mapped_args {
+        c.chunk.mapped_param_names = all_param_names.clone()
+    }
 
     // Collect identifiers referenced by nested functions/arrows (including inside param defaults).
     for p in g.params {
         if p.default is .Some(d) { collect_nested_refs(prog, d, false, mut c.nested_refs) }
     }
     collect_nested_refs(prog, g.body, false, mut c.nested_refs)
+    if mapped_args {
+        for pn in all_param_names {
+            let _ = c.nested_refs.insert(pn.clone(), true)
+        }
+    }
 
     // Named function expression binding (const, immutable, sloppy-mode write ignored).
     // Shadowed if a parameter, arguments, hoisted var/function, or top-level lexical has the same name.

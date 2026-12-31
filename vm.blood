@@ -37,6 +37,21 @@ priv fn Interp.vm_prepare_this<H: sangre_js.binding.Host>(mut it: Interp, mut ho
     .Obj(it.box_primitive(mut host, this_val)?)
 }
 
+priv fn Interp.vm_sync_cell_to_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, cell_id: u32, val: Value) {
+    let eid: u32 = 0
+    let pn = ""
+    let found = false
+    if it.rt.vm_cell_arg_sync.get_view(cell_id) is .Some(entry) {
+        eid = entry.0
+        pn = entry.1.clone()
+        found = true
+    }
+    if found {
+        let _ = it.rt.envs[eid.to_u64()].vars.insert(pn.clone(), Binding { value: val, mutable: true, initialized: true })
+        it.sync_param_to_args(mut host, eid, pn)
+    }
+}
+
 priv fn Interp.vm_make_strict_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>) -> Value {
     let a = it.make_arguments(mut host, args)
     if a is .Obj(o) {
@@ -117,7 +132,8 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
         local_cells[cslot.to_u64()] = it.rt.new_vm_cell(VmCell { value: pv, initialized: true, mutable: true })
     }
 
-    // If strict function observes 'arguments', create unmapped arguments object
+    // If function observes 'arguments', create mapped (sloppy simple params) or unmapped arguments object
+    let mapped_args_env: Option<u32> = .None
     if needs_args {
         let av: Vec<Value> = match args_vec {
             .Some(v) => v,
@@ -127,7 +143,30 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
                 tmp
             },
         }
-        let arg_obj = it.vm_make_strict_args(mut host, av)
+        let arg_obj = if it.rt.chunks[chunk_id.to_u64()].mapped_args {
+            let raw = it.make_arguments(mut host, av)
+            let me = it.rt.new_env(.None, false)
+            it.rt.envs[me.to_u64()].active_fn = .Some(fo)
+            let _ = it.rt.envs[me.to_u64()].vars.insert("arguments", Binding { value: raw, mutable: true, initialized: true })
+            let mnames = it.rt.chunks[chunk_id.to_u64()].mapped_param_names.clone()
+            let pairs: Vec<(str, u32)> = []
+            for (pidx, cslot) in cap_params {
+                if pidx.to_u64() < mnames.len() {
+                    let pn = mnames[pidx.to_u64()].clone()
+                    let cid = local_cells[cslot.to_u64()]
+                    let pv = it.rt.vm_cells[cid.to_u64()].value
+                    let _ = it.rt.envs[me.to_u64()].vars.insert(pn.clone(), Binding { value: pv, mutable: true, initialized: true })
+                    pairs.push((pn.clone(), cid))
+                    let _ = it.rt.vm_cell_arg_sync.insert(cid, (me, pn))
+                }
+            }
+            let _ = it.rt.vm_mapped_arg_envs.insert(me, pairs)
+            it.init_arguments(mut host, me, raw)
+            mapped_args_env = .Some(me)
+            raw
+        } else {
+            it.vm_make_strict_args(mut host, av)
+        }
         if it.rt.chunks[chunk_id.to_u64()].arguments_cell is .Some(cs) {
             local_cells[cs.to_u64()] = it.rt.new_vm_cell(VmCell { value: arg_obj, initialized: true, mutable: true })
         } else {
@@ -161,6 +200,7 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
         new_target: if f.arrow { f.lexical_new_target } else { new_target },
         outer_env: f.env,
         has_outer_env: f.env != it.rt.global_env,
+        mapped_args_env,
         local_cells: move local_cells,
         upvals: move upvals,
         reg_init: move reg_init,
@@ -348,13 +388,21 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
         if op == 12 { // SetLocalCell
             let cell_id = it.rt.vm_frames[top].local_cells[a].to_u64()
-            it.rt.vm_cells[cell_id].value = it.rt.vm_regs[base + b]
+            let v = it.rt.vm_regs[base + b]
+            it.rt.vm_cells[cell_id].value = v
+            if !it.rt.vm_cell_arg_sync.is_empty() {
+                it.vm_sync_cell_to_args(mut host, cell_id.to_u32(), v)
+            }
             continue
         }
         if op == 13 { // SetLocalCellInit
             let cell_id = it.rt.vm_frames[top].local_cells[a].to_u64()
-            it.rt.vm_cells[cell_id].value = it.rt.vm_regs[base + b]
+            let v = it.rt.vm_regs[base + b]
+            it.rt.vm_cells[cell_id].value = v
             it.rt.vm_cells[cell_id].initialized = true
+            if !it.rt.vm_cell_arg_sync.is_empty() {
+                it.vm_sync_cell_to_args(mut host, cell_id.to_u32(), v)
+            }
             continue
         }
         if op == 15 { // GetUpval
@@ -364,7 +412,11 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
         if op == 16 { // SetUpval
             let cell_id = it.rt.vm_frames[top].upvals[a].to_u64()
-            it.rt.vm_cells[cell_id].value = it.rt.vm_regs[base + b]
+            let v = it.rt.vm_regs[base + b]
+            it.rt.vm_cells[cell_id].value = v
+            if !it.rt.vm_cell_arg_sync.is_empty() {
+                it.vm_sync_cell_to_args(mut host, cell_id.to_u32(), v)
+            }
             continue
         }
         if op == 63 { // Jump

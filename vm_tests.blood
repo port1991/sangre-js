@@ -51,11 +51,17 @@ test "vm: compiler, disassembler, arguments elision, and eval fallback" {
             }
         }
     }
-    // Sloppy function mentioning 'arguments' must fall back to tree-walker (mapped arguments)
+    // Sloppy function mentioning 'arguments' now compiles with mapped_args = true (Stage 3B)
     let sloppy_v = try { it.get_property(mut host, .Obj(it.rt.global), "usesArgsSloppy")? }
     if sloppy_v is .Ok(.Obj(fo)) {
         if it.rt.objects[fo.to_u64()].callable is .Some(.User(u)) {
-            assert u.code == .Some(COMPILE_FALLBACK)
+            if u.code is .Some(cid) {
+                assert cid != COMPILE_FALLBACK
+                assert it.rt.chunks[cid.to_u64()].needs_arguments
+                assert it.rt.chunks[cid.to_u64()].mapped_args
+            } else {
+                assert false
+            }
         }
     }
     // Strict function mentioning 'arguments' compiles with needs_arguments = true
@@ -616,6 +622,76 @@ test "vm stage3a: tagged templates, arrow new.target, switch lexicals, block fun
 
     let it_v = Interp.new()
     it_v.rt.exec_mode = .Vm
+    let hv = NoHost {}
+    let rv = try { it_v.eval_script(mut hv, src)? }
+    assert rv is .Ok(_)
+    assert it_v.rt.vm_fallback_count == 0
+    assert it_t.rt.output.len() == it_v.rt.output.len()
+    for i in 0..it_t.rt.output.len() {
+        assert it_t.rt.output[i] == it_v.rt.output[i]
+    }
+}
+
+
+test "vm stage3b: sloppy mapped arguments and default-param unmapped arguments" {
+    let src = "
+        // 1. Two-way sloppy mapped arguments
+        function m1(a, b) {
+            arguments[0] = 10;
+            b = 20;
+            return [a, b, arguments[0], arguments[1], arguments.callee === m1].join(',');
+        }
+        console.log(m1(1, 2));
+
+        // 2. Unpassed param stays unmapped
+        function m2(a, b) {
+            arguments[1] = 99;
+            return [a, b, arguments[1]].join(',');
+        }
+        console.log(m2(5));
+
+        // 3. Closure + mapped arguments two-way sync
+        function m3(x) {
+            var get = () => x;
+            var set = (v) => { x = v; };
+            arguments[0] = 33;
+            var r1 = get();
+            set(44);
+            var r2 = arguments[0];
+            return r1 + ',' + r2;
+        }
+        console.log(m3(7));
+
+        // 4. Delete and defineProperty unmapping
+        function m4(a) {
+            delete arguments[0];
+            arguments[0] = 88;
+            return a + ',' + arguments[0];
+        }
+        function m5(a) {
+            Object.defineProperty(arguments, '0', { value: 50, writable: false });
+            a = 60;
+            return a + ',' + arguments[0];
+        }
+        console.log(m4(3), m5(4));
+
+        // 5. Default param => unmapped arguments + poison callee
+        function d1(a = 1, b = arguments.length) {
+            arguments[0] = 99;
+            var calleeThrew = false;
+            try { void arguments.callee; } catch (e) { calleeThrew = e instanceof TypeError; }
+            return [a, b, arguments[0], calleeThrew].join(',');
+        }
+        console.log(d1(10), d1());
+    "
+    let it_t = Interp.new()
+    let ht = NoHost {}
+    let rt = try { it_t.eval_script(mut ht, src)? }
+    assert rt is .Ok(_)
+
+    let it_v = Interp.new()
+    it_v.rt.exec_mode = .Vm
+    it_v.rt.gc_stress = true
     let hv = NoHost {}
     let rv = try { it_v.eval_script(mut hv, src)? }
     assert rv is .Ok(_)

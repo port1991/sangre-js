@@ -207,6 +207,19 @@ priv fn Interp.sync_args_to_param(mut it: Interp, o: u32, key: str, value: Value
             if it.rt.envs[e.to_u64()].vars.get_view(nm) is .Some(b) {
                 let _ = it.rt.envs[e.to_u64()].vars.insert(nm.clone(), Binding { value, mutable: b.mutable, initialized: true })
             }
+            if !it.rt.vm_mapped_arg_envs.is_empty() {
+                if it.rt.vm_mapped_arg_envs.get_view(e) is .Some(pairs) {
+                    let cids: Vec<u32> = []
+                    for (pn, cid) in pairs {
+                        if pn == nm { cids.push(cid) }
+                    }
+                    for cid in cids {
+                        if cid.to_u64() < it.rt.vm_cells.len() {
+                            it.rt.vm_cells[cid.to_u64()].value = value
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -142,6 +142,10 @@ pub struct Rt {
     pub temp_roots: Vec<Value> = [],
     /// Active tree-walker frames; mid-run GC runs only when tree_depth == 0.
     pub tree_depth: u64 = 0,
+    /// Sloppy mapped-arguments sync: backing env_id -> [(param_name, vm_cell_id)].
+    pub vm_mapped_arg_envs: Map<u32, Vec<(str, u32)>> = Map.new(),
+    /// Sloppy mapped-arguments reverse sync: vm_cell_id -> (backing env_id, param_name).
+    pub vm_cell_arg_sync: Map<u32, (u32, str)> = Map.new(),
     pub vm_compiled_count: u64 = 0,
     pub vm_fallback_count: u64 = 0,
 }
