@@ -1,0 +1,315 @@
+bench/loop.js runs=4 samples=3578
+== self ==
+ 16.60%    594  std.seek
+ 11.99%    429  Interp.eval_expr
+  8.47%    303  std.str_eq
+  8.24%    295  Interp.eval_ref
+  7.52%    269  Interp.set_property
+  4.30%    154  Interp.eval_assign
+  4.08%    146  Obj.prop_slot
+  3.75%    134  std.hash_bytes
+  3.21%    115  Interp.get_property
+  2.79%    100  Interp.eval_for
+  2.74%     98  Interp.eval_binary
+  2.66%     95  Interp.tick
+  2.40%     86  Interp.eval_stmt
+  2.29%     82  __blood_rehome_t_Node
+  2.01%     72  __blood_retain_t_Node
+  1.79%     64  Interp.to_number
+== inclusive ==
+100.00%   3578  ?
+ 99.94%   3576  sangre_js_cli_sangre_js_cli.main
+ 99.94%   3576  main
+ 99.94%   3576  run_source
+ 99.78%   3570  Interp.eval_stmt
+ 98.32%   3518  Interp.eval_for
+ 90.27%   3230  Interp.eval_expr
+ 39.71%   1421  Interp.eval_assign
+ 30.38%   1087  Obj.prop_slot
+ 24.43%    874  Interp.eval_update
+ 21.55%    771  Interp.put_ref
+ 20.04%    717  Interp.set_property
+ 16.88%    604  Interp.eval_binary
+ 16.60%    594  std.seek
+ 13.50%    483  Interp.get_ref
+ 12.91%    462  Interp.get_ident
+bench/prop.js runs=4 samples=3417
+== self ==
+ 14.37%    491  Interp.eval_expr
+  9.36%    320  Rt.new_env
+  8.87%    303  std.seek
+  6.47%    221  ?
+  6.18%    211  std.str_eq
+  3.78%    129  __blood_retain_t_Node
+  3.63%    124  Interp.set_property
+  3.39%    116  Obj.prop_slot
+  3.34%    114  std.seek_slow
+  3.07%    105  Interp.eval_stmt
+  2.84%     97  Interp.eval_ref
+  2.78%     95  __blood_rehome_t_Node
+  2.75%     94  Interp.eval_assign
+  2.63%     90  std.hash_bytes
+  2.63%     90  Interp.get_property
+  2.22%     76  Interp.eval_binary
+== inclusive ==
+ 99.94%   3415  ?
+ 96.08%   3283  sangre_js_cli_sangre_js_cli.main
+ 96.08%   3283  run_source
+ 96.08%   3283  main
+ 93.97%   3211  Interp.eval_stmt
+ 93.44%   3193  Interp.eval_for
+ 70.56%   2411  Interp.eval_expr
+ 57.97%   1981  Interp.eval_list
+ 51.19%   1749  Interp.eval_assign
+ 33.95%   1160  Interp.eval_binary
+ 22.39%    765  Obj.prop_slot
+ 15.51%    530  Interp.get_ident
+ 11.91%    407  Interp.get_property
+ 11.06%    378  Interp.put_ref
+ 10.71%    366  Interp.set_property
+  9.39%    321  Rt.new_env
+bench/forof.js runs=4 samples=1014
+== self ==
+ 15.88%    161  std.seek
+  9.47%     96  Interp.eval_for_of
+  8.68%     88  std.str_eq
+  8.28%     84  std.seek_slow
+  8.28%     84  Interp.set_property
+  4.54%     46  Interp.eval_expr
+  4.34%     44  Interp.eval_ref
+  4.34%     44  Interp.eval_assign
+  4.04%     41  std.hash_bytes
+  3.65%     37  Interp.get_property
+  3.16%     32  Interp.eval_stmt
+  2.96%     30  Obj.prop_slot
+  2.56%     26  __blood_retain_t_Node
+  1.97%     20  Interp.iterator_step
+  1.87%     19  Rt.find_prop
+  1.18%     12  std.push_u64_large
+== inclusive ==
+ 99.90%   1013  ?
+ 99.61%   1010  main
+ 99.61%   1010  run_source
+ 99.61%   1010  sangre_js_cli_sangre_js_cli.main
+ 99.11%   1005  Interp.eval_stmt
+ 99.01%   1004  Interp.eval_for
+ 98.13%    995  Interp.eval_for_in
+ 98.13%    995  Interp.eval_list
+ 96.55%    979  Interp.eval_for_of
+ 51.48%    522  Interp.eval_expr
+ 47.24%    479  Interp.eval_assign
+ 35.70%    362  Obj.prop_slot
+ 28.01%    284  Interp.set_property
+ 15.88%    161  std.seek
+ 15.88%    161  Interp.get_property
+ 14.99%    152  Interp.set_ident
+bench/fib.js runs=4 samples=3133
+== self ==
+ 39.74%   1245  ?
+ 19.18%    601  Rt.new_object
+  4.09%    128  Interp.eval_expr
+  2.33%     73  Rt.new_env
+  1.92%     60  __blood_drop_t_Str
+  1.82%     57  std.rt.buf_regrow_empty_miss
+  1.69%     53  std.seek
+  1.50%     47  std.rt.slab_fresh
+  1.28%     40  Interp.eval_call
+  1.24%     39  Interp.call_value
+  1.24%     39  std.rt.cache_drain_batch_small
+  1.24%     39  __blood_drop_t_Buf_u32
+  1.12%     35  __blood_retain_t_Node
+  1.12%     35  std.str_eq
+  1.09%     34  Interp.call_user_ex
+  1.09%     34  std.rt.buf_free_bytes
+== inclusive ==
+ 52.22%   1636  Interp.eval_stmt
+ 52.19%   1635  Interp.eval_call
+ 52.19%   1635  Interp.run_function_body
+ 52.19%   1635  Interp.eval_binary
+ 52.19%   1635  Interp.eval_expr
+ 52.19%   1635  Interp.call_value
+ 52.19%   1635  Interp.call_user_ex
+ 49.44%   1549  ?
+ 25.79%    808  Interp.make_arguments
+ 19.18%    601  Rt.new_object
+ 11.33%    355  main
+ 11.14%    349  run_source
+ 11.11%    348  sangre_js_cli_sangre_js_cli.main
+  9.93%    311  __blood_drop_t_Rt
+  6.99%    219  __blood_drop_t_Buf_Obj
+  6.70%    210  std.Map.put_slow
+bench/calls.js runs=4 samples=2188
+== self ==
+ 37.29%    816  ?
+ 16.09%    352  Rt.new_object
+  3.43%     75  Interp.eval_expr
+  2.97%     65  std.seek
+  2.56%     56  __blood_drop_t_Str
+  2.15%     47  std.rt.buf_regrow_empty_miss
+  1.97%     43  std.str_eq
+  1.60%     35  __blood_drop_t_Buf_u32
+  1.33%     29  std.rt.slab_fresh
+  1.23%     27  std.rt.cache_drain_batch_small
+  1.23%     27  Rt.new_env
+  1.23%     27  __blood_retain_t_Node
+  1.19%     26  std.rt.buf_copy_val_aligned
+  1.14%     25  std.rt.buf_free_bytes
+  1.14%     25  std.hash_bytes
+  0.96%     21  Interp.eval_assign
+== inclusive ==
+100.00%   2188  ?
+ 64.58%   1413  main
+ 64.35%   1408  run_source
+ 64.31%   1407  sangre_js_cli_sangre_js_cli.main
+ 53.15%   1163  Interp.eval_stmt
+ 53.06%   1161  Interp.eval_for
+ 51.55%   1128  Interp.eval_expr
+ 44.01%    963  Interp.eval_assign
+ 41.04%    898  Interp.eval_named
+ 38.85%    850  Interp.eval_call
+ 34.60%    757  Interp.call_value
+ 33.78%    739  Interp.call_user_ex
+ 21.48%    470  Interp.make_arguments
+ 16.09%    352  Rt.new_object
+ 11.06%    242  __blood_drop_t_Rt
+  7.45%    163  __blood_drop_t_Buf_Obj
+bench/closure.js runs=4 samples=1910
+== self ==
+ 42.83%    818  ?
+ 16.23%    310  Rt.new_object
+  3.09%     59  std.seek
+  2.62%     50  Interp.eval_expr
+  2.09%     40  std.rt.buf_regrow_empty_miss
+  1.88%     36  std.str_eq
+  1.88%     36  Interp.eval_ref
+  1.62%     31  std.rt.slab_fresh
+  1.57%     30  Rt.new_env
+  1.47%     28  Interp.eval_stmt
+  1.31%     25  __blood_retain_t_Node
+  1.20%     23  Interp.eval_assign
+  1.10%     21  std.hash_bytes
+  0.89%     17  __blood_drop_t_Buf_u64
+  0.89%     17  Interp.set_property
+  0.89%     17  __blood_drop_t_Buf_u32
+== inclusive ==
+100.00%   1910  ?
+ 59.01%   1127  main
+ 58.69%   1121  sangre_js_cli_sangre_js_cli.main
+ 58.69%   1121  run_source
+ 50.89%    972  Interp.eval_for
+ 50.89%    972  Interp.eval_stmt
+ 49.32%    942  Interp.eval_expr
+ 42.15%    805  Interp.eval_assign
+ 39.16%    748  Interp.eval_named
+ 38.12%    728  Interp.eval_call
+ 35.13%    671  Interp.call_value
+ 34.71%    663  Interp.call_user_ex
+ 20.37%    389  Interp.make_arguments
+ 16.28%    311  Rt.new_object
+  7.70%    147  Interp.run_function_body
+  7.59%    145  __blood_drop_t_Rt
+bench/closure_create.js runs=4 samples=2714
+== self ==
+ 33.46%    908  ?
+ 25.02%    679  Rt.new_object
+  3.10%     84  __blood_drop_t_Str
+  2.32%     63  __blood_drop_t_Buf_u32
+  2.28%     62  Rt.new_env
+  1.77%     48  std.seek
+  1.73%     47  __blood_drop_t_Buf_u64
+  1.69%     46  Interp.eval_expr
+  1.40%     38  __blood_retain_t_Node
+  1.07%     29  std.rt.buf_regrow_empty_miss
+  1.07%     29  Interp.eval_stmt
+  0.99%     27  Interp.hoist
+  0.99%     27  std.str_eq
+  0.88%     24  std.rt.slab_fresh
+  0.88%     24  std.rt.buf_free_bytes
+  0.88%     24  __blood_drop_t_Option_Callable
+== inclusive ==
+ 99.96%   2713  ?
+ 68.17%   1850  main
+ 67.94%   1844  sangre_js_cli_sangre_js_cli.main
+ 67.94%   1844  run_source
+ 54.27%   1473  Interp.eval_stmt
+ 54.24%   1472  Interp.eval_for
+ 47.83%   1298  Interp.eval_expr
+ 47.61%   1292  Interp.eval_list
+ 43.44%   1179  Interp.eval_named
+ 42.67%   1158  Interp.eval_call
+ 41.12%   1116  Interp.call_value
+ 40.68%   1104  Interp.call_user_ex
+ 30.40%    825  Interp.eval_var_decl
+ 25.02%    679  Rt.new_object
+ 20.34%    552  Interp.run_function_body
+ 15.29%    415  Interp.eval_assign
+bench/strcat_small.js runs=4 samples=117
+== self ==
+ 17.09%     20  ?
+  9.40%     11  Interp.eval_ref
+  8.55%     10  Interp.eval_assign
+  7.69%      9  std.seek
+  5.98%      7  std.str_eq
+  5.13%      6  Interp.eval_expr
+  5.13%      6  std.hash_bytes
+  3.42%      4  Interp.set_property
+  3.42%      4  Interp.add
+  3.42%      4  Rt.new_object
+  3.42%      4  Rt.intern
+  2.56%      3  Interp.eval_update
+  2.56%      3  priv._own.s96e58fe9d91ea6accf42d89f70701ad1e4ed9989db3cf63a3f479
+  1.71%      2  std.rt.buf_class_span_flags
+  1.71%      2  __blood_drop_t_Ref
+  1.71%      2  __blood_rehome_t_Node
+== inclusive ==
+100.00%    117  ?
+ 85.47%    100  run_source
+ 85.47%    100  sangre_js_cli_sangre_js_cli.main
+ 85.47%    100  main
+ 80.34%     94  Interp.eval_stmt
+ 80.34%     94  Interp.eval_for
+ 79.49%     93  Interp.eval_list
+ 76.92%     90  Interp.eval_expr
+ 41.88%     49  Interp.eval_assign
+ 17.95%     21  Obj.prop_slot
+ 17.95%     21  Interp.eval_update
+ 12.82%     15  Interp.add
+ 10.26%     12  Interp.put_ref
+ 10.26%     12  Interp.set_property
+  9.40%     11  Interp.get_ref
+  9.40%     11  Interp.eval_ref
+bench/dom_click.js runs=4 samples=1178
+== self ==
+ 22.75%    268  ?
+  4.58%     54  Interp.eval_expr
+  2.97%     35  Rt.new_object
+  2.72%     32  __blood_drop_t_Str
+  2.72%     32  Interp.get_property
+  2.38%     28  Interp.call_value
+  2.38%     28  __blood_drop_t_Buf_u64
+  2.38%     28  Interp.event_state
+  2.21%     26  std.seek
+  1.78%     21  std.rt.buf_free_bytes
+  1.70%     20  __blood_retain_t_Node
+  1.61%     19  std.rt.block_new
+  1.61%     19  __blood_drop_t_Buf_Str
+  1.44%     17  Obj.prop_slot
+  1.44%     17  __blood_drop_t_Buf_u32
+  1.36%     16  Interp.invoke_listeners
+== inclusive ==
+100.00%   1178  ?
+ 85.57%   1008  main
+ 85.14%   1003  sangre_js_cli_sangre_js_cli.main
+ 63.58%    749  Interp.dispatch_dom_event
+ 60.70%    715  Interp.invoke_listeners
+ 55.94%    659  Interp.call_value
+ 54.67%    644  Interp.call_user_ex
+ 38.12%    449  Interp.run_function_body
+ 35.57%    419  Interp.eval_stmt
+ 34.89%    411  Interp.eval_expr
+ 22.84%    269  Interp.eval_call
+ 11.46%    135  Interp.eval_args
+ 11.29%    133  Interp.make_arguments
+ 10.95%    129  Interp.eval_assign
+ 10.10%    119  Realm.maybe_gc
+  9.00%    106  Rt.collect_gc
