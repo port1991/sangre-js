@@ -1,0 +1,116 @@
+namespace sangre_js_cli
+
+// Build and run with tools/dom_bench/run.py.
+// Usage: dom_bench listeners clicks depth mixed|listeners|inline|none
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("usage: dom_bench listeners clicks depth mixed|listeners|inline|none")
+        return 2
+    }
+    let n = std.text.parse_u64(args[0]) ?? 0
+    let clicks = std.text.parse_u64(args[1]) ?? 0
+    let depth = std.text.parse_u64(args[2]) ?? 1
+    let mode = args[3].clone()
+    if depth == 0 { return 2 }
+    let h = sangre_js.FakeHost.new_page()
+    let body = h.body_index()
+    let cur = body
+    let _ = h.add_element(body, "p", "out", "")
+    for i in 0..depth {
+        let name = "n"
+        std.text.push_u64(mut name, i)
+        cur = h.add_element(cur, "div", name, "")
+        if mode == "mixed" || mode == "inline" {
+            if i + 1 == depth || i % 10 == 0 {
+                h.nodes[cur.to_u64()].attrs.push(("onclick", "inlineCount = inlineCount + 1;".clone()))
+            }
+        }
+    }
+    let target = h.id_of(cur)
+    let r = sangre_js.Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://bench.example/" })
+    r.set_limits(sangre_js.binding.Limits { heap_bytes: 536870912 })
+    let src = "var count = 0; var other = 0; var inlineCount = 0; "
+    src.push("var out = document.getElementById('out'); ")
+    src.push("var counter = function(e) { count = count + 1; out.textContent = 'Clicked ' + count + ' times'; }; ")
+    src.push("var simple = function(e) { other = other + e.eventPhase; }; ")
+    if mode == "mixed" || mode == "listeners" {
+        src.push("document.getElementById('n")
+        std.text.push_u64(mut src, depth - 1)
+        src.push("').addEventListener('click', counter); ")
+        for i in 0..n {
+            add_listener(mut src, i, depth)
+        }
+    }
+    src.push("function report() { console.log('RESULT count=' + count + ' other=' + other + ' inline=' + inlineCount); }")
+    let c = r.eval(mut h, src, "bench.js")
+    if c is .Thrown(e) {
+        std.sys.Stdio.eprintln(e.message)
+        return 1
+    }
+    let _ = r.run_microtasks(mut h)
+    let _ = r.collect(h)
+    let before = r.heap_stats()
+    let objects0 = r.it.rt.objects.len()
+    let envs0 = r.it.rt.envs.len()
+    let strings0 = r.it.rt.strings.len()
+    let progs0 = r.it.rt.progs.len()
+    let grow: u64 = 0
+    let steps: u64 = 0
+    let errors: u64 = 0
+    let timer = std.time.Timer.start()
+    for _ in 0..clicks {
+        let h0 = r.it.rt.heap_bytes
+        let g0 = r.it.rt.gc_collections
+        let d = r.dispatch_event(mut h, target, sangre_js.binding.Event { kind: "click" })
+        errors = errors + d.errors.len()
+        steps = steps + r.steps_used()
+        let m = r.run_microtasks(mut h)
+        errors = errors + m.len()
+        steps = steps + r.steps_used()
+        if r.it.rt.gc_collections == g0 && r.it.rt.heap_bytes >= h0 {
+            grow = grow + (r.it.rt.heap_bytes - h0)
+        } else {
+            grow = grow + r.it.rt.heap_bytes
+        }
+        if d.aborted { std.sys.Stdio.eprintln("aborted"); return 1 }
+    }
+    let ns = timer.elapsed_ns()
+    let after = r.heap_stats()
+    let ms = ns.to_f64() / 1000000.0
+    let gc = after.collections - before.collections
+    let hb = after.used_bytes
+    let pg = r.it.rt.progs.len() - progs0
+    let objects1 = r.it.rt.objects.len()
+    let envs1 = r.it.rt.envs.len()
+    let strings1 = r.it.rt.strings.len()
+    let og = if objects1 >= objects0 { objects1 - objects0 } else { 0 }
+    let eg = if envs1 >= envs0 { envs1 - envs0 } else { 0 }
+    let sg = if strings1 >= strings0 { strings1 - strings0 } else { 0 }
+    let _ = r.eval(mut h, "report()", "report.js")
+    for line in r.output() {
+        std.sys.Stdio.write_out("${line}\n") ?? return 1
+    }
+    std.sys.Stdio.write_out("RESULT listeners=${n} clicks=${clicks} depth=${depth} mode=${mode}\n") ?? return 1
+    std.sys.Stdio.write_out("RESULT wall_ms=${ms} steps=${steps} errors=${errors} gc=${gc}\n") ?? return 1
+    std.sys.Stdio.write_out("RESULT heap_growth_bytes_approx=${grow} heap_after=${hb} programs_added=${pg}\n") ?? return 1
+    std.sys.Stdio.write_out("RESULT arena_objects=${og} arena_envs=${eg} arena_strings=${sg}\n") ?? return 1
+    if errors > 0 { return 1 }
+    0
+}
+
+priv fn add_listener(mut src: str, i: u64, depth: u64) {
+    src.push("document.getElementById('n")
+    std.text.push_u64(mut src, i % depth)
+    src.push("').addEventListener(")
+    // One fifth of the listeners are for click; the rest are other event types.
+    if i % 5 == 0 {
+        src.push("'click', simple")
+        if i % 20 == 0 { src.push(", true") }
+    } else {
+        src.push("'other")
+        std.text.push_u64(mut src, i % 5)
+        src.push("', simple")
+    }
+    src.push("); ")
+}
