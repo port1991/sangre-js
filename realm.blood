@@ -209,7 +209,10 @@ pub fn Realm.nodes_destroyed(mut r: Realm, nodes: [sangre_js.binding.NodeId]) {
     r.it.rt.dom.wrappers = keep
     for i in 0..r.it.rt.dom.listeners.len() {
         for n in nodes {
-            if node_eq(r.it.rt.dom.listeners[i].node, n) { r.it.rt.dom.listeners[i].removed = true }
+            if node_eq(r.it.rt.dom.listeners[i].node, n) {
+                r.it.rt.dom.listeners[i].removed = true
+                r.it.rt.dom.listener_removed_since_index = true
+            }
         }
     }
 }

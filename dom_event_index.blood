@@ -14,16 +14,19 @@ pub struct TypeListenerIndex {
 }
 
 /// Brings the listener index up to date. Listeners are appended during normal
-/// execution; a collection may compact the vector, so the index is rebuilt
-/// after every collection. Removed listeners stay indexed until then and are
+/// execution; a collection compacts the vector if listeners were removed,
+/// so the index is rebuilt after such a collection. Removed listeners stay indexed until then and are
 /// ignored by lookups.
 pub fn Interp.sync_listener_index(mut it: Interp) {
     let len = it.rt.dom.listeners.len()
     if it.rt.dom.listener_index_gc != it.rt.gc_collections || it.rt.dom.listener_indexed > len {
         it.rt.dom.listener_index_gc = it.rt.gc_collections
-        it.rt.dom.listener_types.clear()
-        it.rt.dom.listener_index = []
-        it.rt.dom.listener_indexed = 0
+        if it.rt.dom.listener_removed_since_index || it.rt.dom.listener_indexed > len {
+            it.rt.dom.listener_types.clear()
+            it.rt.dom.listener_index = []
+            it.rt.dom.listener_indexed = 0
+            it.rt.dom.listener_removed_since_index = false
+        }
     }
     let start = it.rt.dom.listener_indexed
     for i in start..len {
@@ -113,6 +116,7 @@ pub fn Interp.invalidate_inline_attribute(mut it: Interp, n: sangre_js.binding.N
     let kind = name[2..name.len()].clone()
     if it.indexed_inline(n, kind) is .Some(c) {
         it.rt.dom.listeners[c].removed = true
+        it.rt.dom.listener_removed_since_index = true
         it.rt.dom.listeners[c].cb = .Undefined
     }
 }

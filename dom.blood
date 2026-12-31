@@ -72,6 +72,8 @@ pub struct Dom {
     pub listener_index: Vec<TypeListenerIndex> = [],
     pub listener_indexed: u64 = 0,
     pub listener_index_gc: u64 = 0,
+    /// A collection compacts the listener vector only if a listener was removed.
+    pub listener_removed_since_index: bool = false,
     pub callbacks: Vec<CallbackSlot> = [],
     pub timers: Vec<TimerRec> = [],
     pub fetches: Vec<FetchRec> = [],

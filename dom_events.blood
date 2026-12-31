@@ -96,6 +96,7 @@ pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
                 }
                 if same {
                     it.rt.dom.listeners[i].removed = true
+                    it.rt.dom.listener_removed_since_index = true
                     break true
                 }
             } else { false }
@@ -268,6 +269,7 @@ priv fn Interp.invoke_listeners_for<H: sangre_js.binding.Host>(mut it: Interp, m
         if l_removed { continue }
         if l_once {
             it.rt.dom.listeners[i].removed = true
+            it.rt.dom.listener_removed_since_index = true
         }
         it.set_event_current(eo, node, phase)
         let recv = it.wrap_node(mut host, node)
@@ -285,6 +287,7 @@ priv fn Interp.invoke_listeners_for<H: sangre_js.binding.Host>(mut it: Interp, m
             // The attribute was removed: release the cached handler.
             if it.indexed_inline(node, kind) is .Some(c) {
                 it.rt.dom.listeners[c].removed = true
+                it.rt.dom.listener_removed_since_index = true
                 it.rt.dom.listeners[c].cb = .Undefined
             }
         }
@@ -346,6 +349,7 @@ priv fn Interp.run_inline_handler_for<H: sangre_js.binding.Host>(mut it: Interp,
             }
         }
         it.rt.dom.listeners[c].removed = true
+        it.rt.dom.listener_removed_since_index = true
         it.rt.dom.listeners[c].cb = .Undefined
     }
     let src = "(function(event) {\n"
