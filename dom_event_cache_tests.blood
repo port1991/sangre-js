@@ -136,3 +136,24 @@ test "dom indexed dispatch preserves listener changes and wrapper identity" {
 test "dom indexed dispatch preserves listener changes and wrapper identity under gc stress" {
     indexed_dispatch_scenario(2)
 }
+
+test "dom inline handler cache keeps its program until the attribute is removed" {
+    let h = page_with_button()
+    let assert .Some(b) = h.by_id("btn")
+    h.nodes[b.index.to_u64()].attrs.push(("onclick", "console.log('cached program');"))
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    r.set_gc_mode(2)
+    let _ = click(mut r, mut h, "btn")
+    let pid = r.it.rt.progs.len() - 1
+    let _ = r.eval(mut h, "var later = 1;", "later")
+    let _ = r.collect(h)
+    assert r.it.rt.progs[pid].nodes.len() > 0
+    let d = click(mut r, mut h, "btn")
+    assert d.errors.len() == 0
+    assert r.output() == ["cached program", "cached program"]
+    let _ = r.eval(mut h, "document.getElementById('btn').removeAttribute('onclick');", "remove")
+    let _ = r.collect(h)
+    assert r.it.rt.progs[pid].nodes.len() == 0
+    let _ = click(mut r, mut h, "btn")
+    assert r.output() == ["cached program", "cached program"]
+}
