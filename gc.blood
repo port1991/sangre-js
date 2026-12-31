@@ -363,8 +363,9 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         st.mark_o(f.promise)
     }
 
-    // 4b. Root live VM frames, register window, and pending exception.
+    // 4b. Root live VM frames, register window, temp_roots, and pending exception.
     st.mark_val(rt.vm_pending_ex)
+    for v in rt.temp_roots { st.mark_val(v) }
     for v in rt.vm_regs { st.mark_val(v) }
     for vi in rt.vm_iters {
         st.mark_o(vi.obj)
@@ -561,7 +562,7 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
 }
 
 /// Bytes held by one program's AST nodes, including spare capacity.
-fn program_bytes(p: Program) -> u64 {
+pub fn program_bytes(p: Program) -> u64 {
     p.nodes.cap() * std.mem.size_of<Node>()
 }
 
@@ -573,7 +574,13 @@ fn Rt.release_dead_programs(mut rt: Rt, mark_obj: Vec<bool>, mark_gen: Vec<bool>
     let n = rt.progs.len()
     if n == 0 { return 0 }
     let live: Vec<bool> = [false for _ in 0..n]
-    live[n - 1] = true
+    if rt.active_progs.is_empty() {
+        live[n - 1] = true
+    } else {
+        for pid in rt.active_progs {
+            if pid.to_u64() < n { live[pid.to_u64()] = true }
+        }
+    }
     for i in 0..rt.objects.len() {
         if i < mark_obj.len() && mark_obj[i] {
             let o = rt.objects[i]

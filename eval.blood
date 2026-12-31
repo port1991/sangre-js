@@ -125,12 +125,15 @@ priv fn Interp.perform_eval<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     if stmts.is_empty() { return .Undefined }
     let strict_eval = (direct && strict_caller) || list_has_use_strict(prog, stmts)
 
-    it.rt.progs.push(prog)
-    let pid = (it.rt.progs.len() - 1).to_u32()
+    let pid = it.rt.push_program(move prog)
     let saved = it.src
     it.src = pid
+    let ap_len = it.rt.active_progs.len()
+    it.rt.active_progs.push(pid)
     let r = try { it.run_eval_program(mut host, stmts, strict_eval, direct, caller_env)? }
+    it.rt.active_progs.truncate(ap_len)
     it.src = saved
+    it.rt.release_program(pid)
     match r {
         .Ok(v) => v,
         .Err(t) => fail t,

@@ -28,9 +28,9 @@ pub fn Interp.eval_stmt<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
             if alt is .Some(a) { return it.eval_stmt(mut host, a, env)? }
             normal(.Undefined)
         },
-        .While { cond, body } => it.eval_while(mut host, cond, body, env, "")?,
-        .DoWhile { body, cond } => it.eval_do(mut host, body, cond, env, "")?,
-        .For { init, cond, update, body } => it.eval_for(mut host, init, cond, update, body, env, "")?,
+        .While { cond, body } => it.eval_while(mut host, id, cond, body, env, "")?,
+        .DoWhile { body, cond } => it.eval_do(mut host, id, body, cond, env, "")?,
+        .For { init, cond, update, body } => it.eval_for(mut host, id, init, cond, update, body, env, "")?,
         .ForIn { left, right, body, of_loop } => it.eval_for_in(mut host, left, right, body, of_loop, env, "")?,
         .Labeled { label, body } => it.eval_labeled(mut host, label, body, env)?,
         .Jump { is_break, label } => {
@@ -126,9 +126,43 @@ priv fn Interp.init_lexical<H: sangre_js.binding.Host>(mut it: Interp, mut host:
 /// `brk` is set when the loop should stop normally.
 enum LoopAction { Next, Stop, Propagate(Completion) }
 
-pub fn Interp.eval_while<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, cond: u32, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+priv fn Interp.is_safepoint_loop(it: Interp, loop_id: u32) -> bool {
+    let si = it.src.to_u64()
+    if si >= it.rt.progs.len() { return false }
+    let li = loop_id.to_u64()
+    li < it.rt.progs[si].safepoint_loops.len() && it.rt.progs[si].safepoint_loops[li]
+}
+
+priv fn Interp.tree_safepoint<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, env: u32) {
+    if it.rt.tree_depth == 1 && env == it.rt.global_env && it.is_safepoint_loop(loop_id) {
+        if it.rt.gc_stress || (it.rt.gc_enabled && it.rt.heap_bytes >= it.rt.gc_threshold) {
+            let col = it.rt.collect_gc(host)
+            for n in col.released {
+                if it.rt.dom.pending_released_set.get_view(n) is .None {
+                    it.rt.dom.pending_released_set.insert(n, true)
+                    it.rt.dom.pending_released.push(n)
+                }
+            }
+        }
+    }
+}
+
+pub fn Interp.eval_while<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, cond: u32, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let sp = it.rt.tree_depth == 1 && env == it.rt.global_env && it.is_safepoint_loop(loop_id)
+    let ridx = it.rt.temp_roots.len()
+    if sp { it.rt.temp_roots.push(.Undefined) }
+    let res = try { it.eval_while_inner(mut host, loop_id, cond, body, env, label, sp, ridx)? }
+    if sp { it.rt.temp_roots.truncate(ridx) }
+    match res {
+        .Ok(c) => c,
+        .Err(t) => fail t,
+    }
+}
+
+priv fn Interp.eval_while_inner<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, cond: u32, body: u32, env: u32, label: str, sp: bool, ridx: u64) -> Completion fails { Thrown } {
     let last = Value.Undefined
     loop {
+        if sp { it.tree_safepoint(mut host, loop_id, env) }
         it.tick(mut host)?
         let c = it.eval_expr(mut host, cond, env)?
         if !to_boolean(it.rt, c) { break }
@@ -141,14 +175,30 @@ pub fn Interp.eval_while<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         if r.kind == .Continue {
             if !(r.label.is_empty() || r.label == label) { return r }
         }
-        if !(r.value is .Undefined) { last = r.value }
+        if !(r.value is .Undefined) {
+            last = r.value
+            if sp { it.rt.temp_roots[ridx] = last }
+        }
     }
     normal(last)
 }
 
-pub fn Interp.eval_do<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, body: u32, cond: u32, env: u32, label: str) -> Completion fails { Thrown } {
+pub fn Interp.eval_do<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, body: u32, cond: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let sp = it.rt.tree_depth == 1 && env == it.rt.global_env && it.is_safepoint_loop(loop_id)
+    let ridx = it.rt.temp_roots.len()
+    if sp { it.rt.temp_roots.push(.Undefined) }
+    let res = try { it.eval_do_inner(mut host, loop_id, body, cond, env, label, sp, ridx)? }
+    if sp { it.rt.temp_roots.truncate(ridx) }
+    match res {
+        .Ok(c) => c,
+        .Err(t) => fail t,
+    }
+}
+
+priv fn Interp.eval_do_inner<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, body: u32, cond: u32, env: u32, label: str, sp: bool, ridx: u64) -> Completion fails { Thrown } {
     let last = Value.Undefined
     loop {
+        if sp { it.tree_safepoint(mut host, loop_id, env) }
         it.tick(mut host)?
         let r = it.eval_stmt(mut host, body, env)?
         if r.kind == .Return { return r }
@@ -159,7 +209,10 @@ pub fn Interp.eval_do<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, bo
         if r.kind == .Continue {
             if !(r.label.is_empty() || r.label == label) { return r }
         }
-        if !(r.value is .Undefined) { last = r.value }
+        if !(r.value is .Undefined) {
+            last = r.value
+            if sp { it.rt.temp_roots[ridx] = last }
+        }
         let c = it.eval_expr(mut host, cond, env)?
         if !to_boolean(it.rt, c) { break }
     }
@@ -175,7 +228,19 @@ priv fn continues_here(r: Completion, label: str) -> bool {
     r.kind == .Continue && (r.label.is_empty() || r.label == label)
 }
 
-pub fn Interp.eval_for<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, init: Option<u32>, cond: Option<u32>, update: Option<u32>, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+pub fn Interp.eval_for<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, init: Option<u32>, cond: Option<u32>, update: Option<u32>, body: u32, env: u32, label: str) -> Completion fails { Thrown } {
+    let sp = it.rt.tree_depth == 1 && env == it.rt.global_env && it.is_safepoint_loop(loop_id)
+    let ridx = it.rt.temp_roots.len()
+    if sp { it.rt.temp_roots.push(.Undefined) }
+    let res = try { it.eval_for_inner(mut host, loop_id, init, cond, update, body, env, label, sp, ridx)? }
+    if sp { it.rt.temp_roots.truncate(ridx) }
+    match res {
+        .Ok(c) => c,
+        .Err(t) => fail t,
+    }
+}
+
+priv fn Interp.eval_for_inner<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, init: Option<u32>, cond: Option<u32>, update: Option<u32>, body: u32, env: u32, label: str, sp: bool, ridx: u64) -> Completion fails { Thrown } {
     let lexical = init is .Some(i) && it.is_lexical_decl(mut host, i)
     let loop_env = if lexical { it.rt.new_env(.Some(env), false) } else { env }
     if init is .Some(i) {
@@ -203,6 +268,7 @@ pub fn Interp.eval_for<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, i
     // `current` holds the loop bindings that the next iteration starts from.
     let current = loop_env
     loop {
+        if sp && !lexical { it.tree_safepoint(mut host, loop_id, env) }
         it.tick(mut host)?
         let body_env = current
         if lexical {
@@ -226,7 +292,10 @@ pub fn Interp.eval_for<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, i
             return r
         }
         if r.kind == .Continue && !continues_here(r, label) { return r }
-        if !(r.value is .Undefined) { last = r.value }
+        if !(r.value is .Undefined) {
+            last = r.value
+            if sp { it.rt.temp_roots[ridx] = last }
+        }
         // The increment runs in the next iteration's environment, so closures
         // created in this body keep this iteration's values.
         let next_env = body_env
@@ -368,9 +437,9 @@ pub fn Interp.eval_labeled<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         if it.node(mut host, target) is .Labeled { body: b, .. } { target = b } else { break }
     }
     let r = match it.node(mut host, target) {
-        .While { cond, body: b } => it.eval_while(mut host, cond, b, env, label)?,
-        .DoWhile { body: b, cond } => it.eval_do(mut host, b, cond, env, label)?,
-        .For { init, cond, update, body: b } => it.eval_for(mut host, init, cond, update, b, env, label)?,
+        .While { cond, body: b } => it.eval_while(mut host, target, cond, b, env, label)?,
+        .DoWhile { body: b, cond } => it.eval_do(mut host, target, b, cond, env, label)?,
+        .For { init, cond, update, body: b } => it.eval_for(mut host, target, init, cond, update, b, env, label)?,
         .ForIn { left, right, body: b, of_loop } => it.eval_for_in(mut host, left, right, b, of_loop, env, label)?,
         _ => it.eval_stmt(mut host, body, env)?,
     }

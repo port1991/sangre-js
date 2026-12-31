@@ -268,3 +268,94 @@ test "gc stress: DOM unit scenarios (events, inline handlers, timers, fetch, sta
     assert output_of(r) == "start\nfetch sangre\ntimer 3\ncaught InvalidStateError\n"
     assert r.heap_stats().collections >= 8
 }
+
+
+test "gc stress: tree-walker back-edge safepoints and ineligible loop edges" {
+    // 1. Loop in finally with pending exception (ineligible, pending exception preserved)
+    let it1 = Interp.new()
+    it1.rt.gc_stress = true
+    let h1 = NoHost {}
+    let r1 = try { it1.eval_script(mut h1, "
+        var out = '';
+        try {
+            try { throw { tag: 'boom' }; }
+            finally {
+                var i = 0;
+                while (i < 5) { out += i; i++; }
+            }
+        } catch (e) {
+            console.log(e.tag, out);
+        }
+    ")? }
+    assert r1 is .Ok(_)
+    assert it1.rt.output.len() == 1 && it1.rt.output[0] == "boom 01234"
+
+    // 2. Loop in switch case (ineligible)
+    let it2 = Interp.new()
+    it2.rt.gc_stress = true
+    let h2 = NoHost {}
+    let r2 = try { it2.eval_script(mut h2, "
+        var s = 0;
+        switch (1) {
+            case 1:
+                for (var i = 0; i < 6; i++) s += i;
+                break;
+        }
+        console.log(s);
+    ")? }
+    assert r2 is .Ok(_)
+    assert it2.rt.output.len() == 1 && it2.rt.output[0] == "15"
+
+    // 3. Nested top-level loops checking script completion value (ExprStmt object survives GC)
+    let it3 = Interp.new()
+    it3.rt.gc_stress = true
+    let h3 = NoHost {}
+    let r3 = try { it3.eval_script(mut h3, "
+        ({ keep: 'alive' });
+        var i = 0;
+        while (i < 4) {
+            i++;
+            for (var j = 0; j < 3; j++) {
+                ({ tag: 'v_' + i + '_' + j });
+            }
+        }
+    ")? }
+    assert r3 is .Ok(_)
+    assert it3.rt.gc_collections > 0
+    if r3 is .Ok(v3) {
+        let prop = try { it3.get_property(mut h3, v3, "keep")? }
+        assert prop is .Ok(pv) && pv is .Str(s) && it3.rt.strings[s.to_u64()] == "alive"
+    }
+
+    // 4. eval('for(...){...}') returns right completion value & releases unpinned eval Program
+    let it4 = Interp.new()
+    it4.rt.gc_stress = true
+    let h4 = NoHost {}
+    let r4 = try { it4.eval_script(mut h4, "
+        var res = eval('var acc = 0; for (var k = 1; k <= 5; k++) { acc += k; acc; }');
+        var fn = eval('(function() { return 42; })');
+        console.log(res, fn());
+    ")? }
+    assert r4 is .Ok(_)
+    assert it4.rt.output.len() == 1 && it4.rt.output[0] == "15 42"
+    assert it4.rt.progs.len() >= 3
+    assert it4.rt.progs[1].nodes.is_empty()
+    assert !it4.rt.progs[2].nodes.is_empty()
+
+    // 5. Top-level loop allocating closures used afterwards under GC stress
+    let it5 = Interp.new()
+    it5.rt.gc_stress = true
+    let h5 = NoHost {}
+    let r5 = try { it5.eval_script(mut h5, "
+        var fns = [];
+        for (var i = 0; i < 8; i++) {
+            fns.push((function(x) { return function() { return x * 2; }; })(i));
+        }
+        var sum = 0;
+        for (var i = 0; i < fns.length; i++) sum += fns[i]();
+        console.log(sum);
+    ")? }
+    assert r5 is .Ok(_)
+    assert it5.rt.output.len() == 1 && it5.rt.output[0] == "56"
+    assert it5.rt.gc_collections > 0
+}

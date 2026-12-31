@@ -176,6 +176,9 @@ pub struct SwitchCase {
 pub struct Program {
     pub nodes: Vec<Node>,
     pub root: u32,
+    /// Loops eligible for tree-walker back-edge GC safepoints (indexed by AST NodeId).
+    /// Computed statically for Script programs only; empty for eval programs.
+    pub safepoint_loops: Vec<bool> = [],
 }
 
 pub fn Program.node(p: Program, id: u32) -> Node { p.nodes[id.to_u64()].clone() }

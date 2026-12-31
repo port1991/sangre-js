@@ -202,7 +202,7 @@ priv fn Interp.call_generator_fn<H: sangre_js.binding.Host>(mut it: Interp, mut 
     let gs = it.prepare_suspendable(mut host, fo, f, this_val, args, new_target)?
     let proto = it.coll_proto_from_ctor(mut host, .Obj(fo), it.rt.gen_proto)?
     let o = it.rt.new_object(.Some(proto))
-    it.rt.gens.push(gs)
+    if gs.source.to_u64() < it.rt.prog_pinned.len() { it.rt.prog_pinned[gs.source.to_u64()] = true }; it.rt.gens.push(gs)
     let gid = (it.rt.gens.len() - 1).to_u32()
     it.rt.objects[o.to_u64()].gen_id = .Some(gid)
     .Obj(o)
@@ -212,7 +212,7 @@ priv fn Interp.call_async_generator_fn<H: sangre_js.binding.Host>(mut it: Interp
     let gs = it.prepare_suspendable(mut host, fo, f, this_val, args, new_target)?
     let proto = it.coll_proto_from_ctor(mut host, .Obj(fo), it.rt.async_gen_proto)?
     let o = it.rt.new_object(.Some(proto))
-    it.rt.gens.push(gs)
+    if gs.source.to_u64() < it.rt.prog_pinned.len() { it.rt.prog_pinned[gs.source.to_u64()] = true }; it.rt.gens.push(gs)
     let gid = (it.rt.gens.len() - 1).to_u32()
     it.rt.objects[o.to_u64()].gen_id = .Some(gid)
     .Obj(o)
@@ -228,7 +228,7 @@ priv fn Interp.call_async_fn<H: sangre_js.binding.Host>(mut it: Interp, mut host
         },
         .Ok(gs) => {
             gs.async_promise = p
-            it.rt.gens.push(gs)
+            if gs.source.to_u64() < it.rt.prog_pinned.len() { it.rt.prog_pinned[gs.source.to_u64()] = true }; it.rt.gens.push(gs)
             let gid = (it.rt.gens.len() - 1).to_u32()
             it.async_step(mut host, gid, 0, .Undefined)
             return .Obj(p)

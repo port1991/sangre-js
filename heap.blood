@@ -3,6 +3,10 @@ namespace sangre_js
 /// The runtime state: programs, strings, objects and environments.
 pub struct Rt {
     pub progs: Vec<Program> = [],
+    /// True once any surviving closure, generator, class init, or VM chunk references progs[i].
+    pub prog_pinned: Vec<bool> = [],
+    /// Program ids currently executing on the stack (kept live by GC).
+    pub active_progs: Vec<u32> = [],
     /// AST bytes currently counted in heap_bytes.
     pub ast_bytes: u64 = 0,
     pub strings: Vec<str> = [],
@@ -134,6 +138,8 @@ pub struct Rt {
     pub vm_regs: Vec<Value> = [],
     pub vm_iters: Vec<VmIter> = [],
     pub vm_pending_ex: Value = .Undefined,
+    /// Temporary GC roots for top-level tree-walker loop completion values.
+    pub temp_roots: Vec<Value> = [],
     /// Active tree-walker frames; mid-run GC runs only when tree_depth == 0.
     pub tree_depth: u64 = 0,
     pub vm_compiled_count: u64 = 0,
@@ -145,6 +151,9 @@ pub struct Rt {
 pub fn Rt.new_chunk(mut rt: Rt, move ch: Chunk) -> u32 {
     let est = 128 + ch.code.len() * 4 + ch.consts.len() * 16
     rt.account_alloc(est)
+    if ch.source.to_u64() < rt.prog_pinned.len() {
+        rt.prog_pinned[ch.source.to_u64()] = true
+    }
     let n = rt.free_chunks.len()
     if n > 0 {
         let id = rt.free_chunks[n - 1]
@@ -189,6 +198,28 @@ pub fn Rt.new_vm_upval_list(mut rt: Rt, move cells: Vec<u32>) -> u32 {
 }
 
 // ------------------------------------------------------------ strings
+
+/// Pushes a parsed Program, accounting its AST bytes in heap_bytes and ast_bytes.
+pub fn Rt.push_program(mut rt: Rt, move prog: Program) -> u32 {
+    let b = program_bytes(prog)
+    rt.progs.push(move prog)
+    rt.prog_pinned.push(false)
+    rt.ast_bytes = rt.ast_bytes + b
+    rt.account_alloc(b)
+    (rt.progs.len() - 1).to_u32()
+}
+
+/// Immediately frees an unpinned Program (e.g. a transient eval AST) and updates heap_bytes.
+pub fn Rt.release_program(mut rt: Rt, pid: u32) {
+    let i = pid.to_u64()
+    if i >= rt.progs.len() { return }
+    if i < rt.prog_pinned.len() && rt.prog_pinned[i] { return }
+    if rt.progs[i].nodes.is_empty() { return }
+    let b = program_bytes(rt.progs[i])
+    rt.progs[i] = Program { nodes: [], root: 0 }
+    if b >= rt.ast_bytes { rt.ast_bytes = 0 } else { rt.ast_bytes = rt.ast_bytes - b }
+    if b >= rt.heap_bytes { rt.heap_bytes = 0 } else { rt.heap_bytes = rt.heap_bytes - b }
+}
 
 pub fn Rt.account_alloc(mut rt: Rt, bytes: u64) {
     rt.heap_bytes = rt.heap_bytes + bytes

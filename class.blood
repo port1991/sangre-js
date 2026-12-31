@@ -251,6 +251,9 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
 
     // Attach instance initializer data if needed.
     if has_inst_brand || inst_fields.len() > 0 {
+        if it.src.to_u64() < it.rt.prog_pinned.len() {
+            it.rt.prog_pinned[it.src.to_u64()] = true
+        }
         it.rt.class_inits.push(ClassInitData {
             inst_brand_id,
             has_inst_brand,

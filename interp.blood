@@ -517,6 +517,9 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         _ => Func { body: node },
     }
     let fn_proto = if f.is_generator && f.is_async { it.rt.async_gen_fn_proto } else if f.is_generator { it.rt.gen_fn_proto } else if f.is_async { it.rt.async_fn_proto } else { it.rt.function_proto }
+    if it.src.to_u64() < it.rt.prog_pinned.len() {
+        it.rt.prog_pinned[it.src.to_u64()] = true
+    }
     let o = it.rt.new_object(.Some(fn_proto))
     it.rt.objects[o.to_u64()].class = .Function
     let arrow = f.arrow

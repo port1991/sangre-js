@@ -17,15 +17,23 @@ pub fn Interp.eval_script<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
             fail Thrown { value: it.rt.make_error(3, m) }
         },
     }
-    it.rt.progs.push(prog)
+    let top_stmts = match prog.node(prog.root) {
+        .Program(s) => s,
+        _ => [],
+    }
+    mark_script_safepoint_loops(mut prog, top_stmts)
+    let pid = it.rt.push_program(move prog)
     let saved = it.src
-    it.src = (it.rt.progs.len() - 1).to_u32()
+    it.src = pid
+    let ap_len = it.rt.active_progs.len()
+    it.rt.active_progs.push(pid)
     let stmts = match it.node(mut host, it.rt.progs[it.src.to_u64()].root) {
         .Program(s) => s,
         _ => [],
     }
     let env = it.rt.global_env
     let r = try { it.run_script_body(mut host, stmts, env)? }
+    it.rt.active_progs.truncate(ap_len)
     it.src = saved
     match r {
         .Ok(v) => v,
@@ -49,7 +57,69 @@ pub fn Interp.run_script_body<H: sangre_js.binding.Host>(mut it: Interp, mut hos
     }
 }
 
+priv fn block_has_lexical(prog: Program, stmts: Vec<u32>) -> bool {
+    for s in stmts {
+        match prog.node(s) {
+            .VarDecl { kind, .. } => { if kind != .Var { return true } },
+            .ClassDecl(_) | .Function(_) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn mark_safepoint_stmt(mut prog: Program, id: u32) {
+    match prog.node(id) {
+        .Block(bs) => {
+            if !block_has_lexical(prog, bs) {
+                for s in bs { mark_safepoint_stmt(mut prog, s) }
+            }
+        },
+        .Labeled { body, .. } => mark_safepoint_stmt(mut prog, body),
+        .If { cons, alt, .. } => {
+            mark_safepoint_stmt(mut prog, cons)
+            if alt is .Some(a) { mark_safepoint_stmt(mut prog, a) }
+        },
+        .While { body, .. } | .DoWhile { body, .. } => {
+            prog.safepoint_loops[id.to_u64()] = true
+            mark_safepoint_stmt(mut prog, body)
+        },
+        .For { init, body, .. } => {
+            let is_lex = match init {
+                .Some(i) => match prog.node(i) {
+                    .VarDecl { kind, .. } => kind != .Var,
+                    _ => false,
+                },
+                .None => false,
+            }
+            if !is_lex {
+                prog.safepoint_loops[id.to_u64()] = true
+                mark_safepoint_stmt(mut prog, body)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn mark_script_safepoint_loops(mut prog: Program, stmts: Vec<u32>) {
+    prog.safepoint_loops = [false for _ in 0..prog.nodes.len()]
+    for s in stmts {
+        mark_safepoint_stmt(mut prog, s)
+    }
+}
+
 priv fn Interp.run_script_body_tree<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, env: u32) -> Value fails { Thrown } {
+    let ridx = it.rt.temp_roots.len()
+    it.rt.temp_roots.push(.Undefined)
+    let r = try { it.run_script_body_tree_inner(mut host, stmts, env, ridx)? }
+    it.rt.temp_roots.truncate(ridx)
+    match r {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
+}
+
+priv fn Interp.run_script_body_tree_inner<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, env: u32, ridx: u64) -> Value fails { Thrown } {
     let last = Value.Undefined
     for s in stmts {
         let c = it.eval_stmt(mut host, s, env)?
@@ -57,7 +127,10 @@ priv fn Interp.run_script_body_tree<H: sangre_js.binding.Host>(mut it: Interp, m
             if c.kind == .Return { return c.value }
             fail it.throw_error(mut host, 3, "illegal break or continue statement")
         }
-        if it.node(mut host, s) is .ExprStmt(_) { last = c.value }
+        if it.node(mut host, s) is .ExprStmt(_) {
+            last = c.value
+            it.rt.temp_roots[ridx] = last
+        }
     }
     last
 }
