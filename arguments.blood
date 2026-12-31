@@ -1,0 +1,259 @@
+namespace sangre_js
+
+// Arguments objects (ECMA-262 10.4.4).
+//
+// The call path creates a plain arguments object. It is completed lazily, the
+// first time the arguments binding is read: at that point the parameter
+// bindings exist, and every later use of the object goes through a read of
+// that binding or through a property operation on the object itself.
+//
+// Mapped arguments (sloppy mode, simple parameter list) keep their indices in
+// sync with the parameter bindings in both directions. The link is kept in the
+// object's internal bound slot, which is otherwise only used by callable
+// objects and is traced by the collector:
+//   bound.0: a holder object whose callable carries the parameter environment,
+//            so the environment stays alive as long as the arguments object
+//   bound.1: the callee function
+//   bound.2: one entry per index; the mapped parameter name, or "" if unmapped
+// Unmapped arguments objects only get their callee accessor.
+
+priv const N_THROW_TYPE_ERROR: u32 = 434
+
+/// %ThrowTypeError%: throws a TypeError whenever it is called.
+pub fn Interp.throw_type_error_fn(mut it: Interp) -> Value {
+    .Obj(it.rt.native("", N_THROW_TYPE_ERROR, 0, false))
+}
+
+priv fn index_of_key(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 { return .None }
+    if key.len() > 1 && key[0..1] == "0" { return .None }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        let c = key[i..i + 1]
+        if c < "0" || c > "9" { return .None }
+        n = n * 10 + (key.byte(i).to_u64() - 48)
+    }
+    if n > 4294967294 { return .None }
+    .Some(n)
+}
+
+priv fn Interp.args_state(it: Interp, o: u32) -> Option<(Value, Value, Vec<Value>)> {
+    if it.rt.objects[o.to_u64()].class != .Arguments { return .None }
+    it.rt.objects[o.to_u64()].bound.clone()
+}
+
+/// Parameter environment of a mapped arguments object.
+priv fn Interp.args_env(it: Interp, o: u32) -> Option<u32> {
+    if it.args_state(o) is .Some((h, _, _)) {
+        if h is .Obj(ho) {
+            if it.rt.objects[ho.to_u64()].callable.clone() is .Some(.User(u)) { return .Some(u.env) }
+        }
+    }
+    .None
+}
+
+/// Mapped parameter name for key of arguments object o, if mapped.
+priv fn Interp.mapped_name(it: Interp, o: u32, key: str) -> Option<str> {
+    if index_of_key(key) is .Some(i) {
+        if it.args_state(o) is .Some((_, _, names)) {
+            if i < names.len() {
+                if names[i] is .Str(sid) {
+                    let n = it.rt.s(sid)
+                    if !n.is_empty() { return .Some(n.clone()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Interp.unmap_index(mut it: Interp, o: u32, key: str) {
+    if index_of_key(key) is .Some(i) {
+        if it.rt.objects[o.to_u64()].class == .Arguments {
+            if it.rt.objects[o.to_u64()].bound.clone() is .Some((h, c, names)) {
+                if i < names.len() {
+                    let ns = names
+                    ns[i] = it.rt.intern("")
+                    it.rt.objects[o.to_u64()].bound = .Some((h, c, ns))
+                }
+            }
+        }
+    }
+}
+
+/// Finds the function object and its strictness for the environment that
+/// holds an arguments binding.
+priv fn Interp.env_function(it: Interp, e: u32) -> Option<(u32, bool)> {
+    let cur = Option.Some(e)
+    while cur is .Some(x) {
+        if it.rt.envs[x.to_u64()].active_fn is .Some(fo) {
+            return .Some((fo, it.rt.envs[x.to_u64()].strict))
+        }
+        cur = it.rt.envs[x.to_u64()].parent
+    }
+    .None
+}
+
+priv fn Interp.install_poison(mut it: Interp, o: u32, key: str) {
+    let t = it.throw_type_error_fn()
+    it.rt.define(o, key, Property { kind: .Accessor, getter: t, setter: t, writable: false, enumerable: false, configurable: false })
+}
+
+/// Completes an arguments object on first read of its binding.
+pub fn Interp.init_arguments<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, e: u32, v: Value) {
+    let o = 0
+    if v is .Obj(vo) { o = vo } else { return }
+    if it.rt.objects[o.to_u64()].class != .Arguments { return }
+    if it.rt.objects[o.to_u64()].bound is .Some(_) { return }
+    let fo = 0
+    let strict = false
+    if it.env_function(e) is .Some((f, s)) { fo = f; strict = s }
+    if fo == 0 {
+        it.install_poison(o, "callee")
+        it.rt.objects[o.to_u64()].bound = .Some((.Undefined, .Undefined, []))
+        return
+    }
+    // Strictness is inherited from the defining code.
+    let mut_strict = strict
+    let fnode = 0
+    let fsrc = 0
+    let mut_arrow = false
+    if it.rt.objects[fo.to_u64()].callable.clone() is .Some(.User(u)) {
+        mut_strict = mut_strict || u.strict || it.in_strict(mut host, u.env)
+        fnode = u.node
+        fsrc = u.source
+        mut_arrow = u.arrow
+    } else {
+        mut_strict = true
+    }
+    let func = match it.rt.progs[fsrc.to_u64()].node(fnode) {
+        .Function(g) => g,
+        .FunctionExpr(g) => g,
+        _ => Func { body: fnode },
+    }
+    let simple = true
+    let names: Vec<str> = []
+    for p in func.params {
+        if p.rest || p.default is .Some(_) { simple = false }
+        match it.rt.progs[fsrc.to_u64()].node(p.pattern) {
+            .PatIdent(n) => names.push(n),
+            .Ident(n) => names.push(n),
+            _ => { simple = false; names.push("") },
+        }
+    }
+    if mut_strict || !simple || mut_arrow {
+        it.install_poison(o, "callee")
+        it.rt.objects[o.to_u64()].bound = .Some((.Undefined, .Undefined, []))
+        return
+    }
+    // Mapped: index i maps to the last parameter named like parameter i.
+    let len = 0
+    if it.rt.own(o, "length") is .Some(lp) { if lp.value is .Num(n) { len = n.to_u64() } }
+    let map: Vec<Value> = []
+    let count = if len < names.len() { len } else { names.len() }
+    for i in 0..count {
+        let nm = names[i].clone()
+        let last = true
+        for j in (i + 1)..names.len() { if names[j] == nm { last = false } }
+        if nm.is_empty() || !last { nm = "" }
+        map.push(it.rt.intern(nm))
+    }
+    let holder = it.rt.new_object(.None)
+    it.rt.objects[holder.to_u64()].callable = .Some(.User(UserFn { node: 0, env: e }))
+    it.rt.objects[o.to_u64()].bound = .Some((.Obj(holder), .Obj(fo), map))
+    it.rt.define(o, "callee", Property { value: .Obj(fo), writable: true, enumerable: false, configurable: true })
+}
+
+/// After a parameter binding changes, copy the new value to mapped indices.
+pub fn Interp.sync_param_to_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, e: u32, name: str) {
+    if name == "arguments" { return }
+    // The arguments object may not have been read yet; complete it first.
+    if it.rt.envs[e.to_u64()].vars.get_view("arguments") is .Some(pre) {
+        if pre.value is .Obj(po) {
+            if it.rt.objects[po.to_u64()].class == .Arguments && it.rt.objects[po.to_u64()].bound is .None {
+                it.init_arguments(mut host, e, pre.value)
+            }
+        }
+    }
+    if it.rt.envs[e.to_u64()].vars.get_view("arguments") is .Some(ab) {
+        if ab.value is .Obj(o) {
+            if it.args_env(o) is .Some(pe) && pe == e {
+                if it.args_state(o) is .Some((_, _, names)) {
+                    let v = Value.Undefined
+                    if it.rt.envs[e.to_u64()].vars.get_view(name) is .Some(b) { v = b.value }
+                    for i in 0..names.len() {
+                        if names[i] is .Str(sid) && it.rt.s(sid) == name {
+                            let k = ""
+                            std.text.push_u64(mut k, i)
+                            if it.rt.own(o, k) is .Some(p) {
+                                if p.kind == .Data {
+                                    let q = p
+                                    q.value = v
+                                    it.rt.define(o, k, q)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// After an arguments index is assigned, copy the value to its parameter.
+priv fn Interp.sync_args_to_param(mut it: Interp, o: u32, key: str, value: Value) {
+    if it.mapped_name(o, key) is .Some(nm) {
+        if it.args_env(o) is .Some(e) {
+            if it.rt.envs[e.to_u64()].vars.get_view(nm) is .Some(b) {
+                let _ = it.rt.envs[e.to_u64()].vars.insert(nm.clone(), Binding { value, mutable: b.mutable, initialized: true })
+            }
+        }
+    }
+}
+
+/// Property set hook for arguments objects.
+pub fn Interp.args_after_set(mut it: Interp, base: Value, key: str, value: Value) {
+    if base is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .Arguments {
+            it.sync_args_to_param(o, key, value)
+        }
+    }
+}
+
+/// DefineOwnProperty hook for arguments objects, called after the ordinary
+/// definition succeeded.
+pub fn Interp.args_after_define(mut it: Interp, o: u32, key: str, d: Desc) {
+    if it.rt.objects[o.to_u64()].class != .Arguments { return }
+    if it.mapped_name(o, key) is .None { return }
+    if d.has_get || d.has_set {
+        it.unmap_index(o, key)
+        return
+    }
+    if d.has_value { it.sync_args_to_param(o, key, d.value) }
+    if d.has_writable && !d.writable { it.unmap_index(o, key) }
+}
+
+/// Delete hook: unmaps a deleted index.
+pub fn Interp.args_after_delete(mut it: Interp, o: u32, key: str) {
+    if it.rt.objects[o.to_u64()].class == .Arguments { it.unmap_index(o, key) }
+}
+
+/// True when reading key of function o must throw a TypeError
+/// (the restricted caller and arguments properties).
+pub fn Interp.restricted_fn_prop(it: Interp, o: u32, key: str) -> bool {
+    if key != "caller" && key != "arguments" { return false }
+    if it.rt.objects[o.to_u64()].class != .Function { return false }
+    if it.rt.objects[o.to_u64()].bound is .Some(_) { return true }
+    if it.rt.objects[o.to_u64()].callable.clone() is .Some(.User(u)) {
+        if u.strict || u.is_generator || u.is_async { return true }
+        // Strictness inherited from the defining scope.
+        let cur = Option.Some(u.env)
+        while cur is .Some(e) {
+            if it.rt.envs[e.to_u64()].strict { return true }
+            cur = it.rt.envs[e.to_u64()].parent
+        }
+        return false
+    }
+    // Built-in functions.
+    it.rt.objects[o.to_u64()].callable is .Some(.Native { .. })
+}
