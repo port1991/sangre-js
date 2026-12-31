@@ -73,6 +73,7 @@ pub struct Obj {
     pub proto: Option<u32> = .None,
     /// Properties in creation order; deleted slots are marked dead.
     pub props: Vec<(str, Property)> = [],
+    /// Key to property slot; populated once the object reaches 9 property slots.
     pub index: Map<str, u64> = Map.new<str, u64>(),
     /// Symbol-keyed properties in creation order; deleted slots are marked dead.
     pub sym_props: Vec<(u32, Property)> = [],

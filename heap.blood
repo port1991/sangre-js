@@ -210,24 +210,53 @@ pub fn Rt.new_object(mut rt: Rt, proto: Option<u32>) -> u32 {
 
 pub fn Rt.obj(rt: Rt, id: u32) -> Obj { rt.objects[id.to_u64()].clone() }
 
+// Small objects scan their property list. Larger objects keep a hash index,
+// avoiding a second copy of every key for the many objects with few properties.
+pub fn Obj.prop_slot(o: Obj, key: str) -> Option<u64> {
+    if o.props.len() >= 9 {
+        if o.index.get_view(key) is .Some(i) { return .Some(i) }
+        return .None
+    }
+    for i in 0..o.props.len() {
+        if !o.props[i].1.dead && o.props[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Appends a new property and maintains the hash index.
+priv fn Rt.add_own(mut rt: Rt, o: u64, key: str, move p: Property) {
+    rt.objects[o].props.push((key.clone(), p))
+    let n = rt.objects[o].props.len()
+    if n == 9 {
+        for i in 0..n {
+            if !rt.objects[o].props[i].1.dead {
+                let k = rt.objects[o].props[i].0.clone()
+                rt.objects[o].index.insert(k, i)
+            }
+        }
+    } else if n > 9 {
+        rt.objects[o].index.insert(key.clone(), n - 1)
+    }
+}
+
 /// Own property slot, if present.
 pub fn Rt.own(rt: Rt, id: u32, key: str) -> Option<Property> {
     let o = rt.objects[id.to_u64()]
-    if o.index.get_view(key) is .Some(i) {
+    if o.prop_slot(key) is .Some(i) {
         return .Some(o.props[i].1)
     }
     .None
 }
 
 pub fn Rt.has_own(rt: Rt, id: u32, key: str) -> bool {
-    rt.objects[id.to_u64()].index.contains(key)
+    rt.objects[id.to_u64()].prop_slot(key) is .Some(_)
 }
 
 /// Defines or replaces an own data property, keeping attributes when it exists
 /// unless `attrs` is given.
 pub fn Rt.put_own(mut rt: Rt, id: u32, key: str, value: Value) {
     let o = id.to_u64()
-    if rt.objects[o].index.get_view(key) is .Some(i) {
+    if rt.objects[o].prop_slot(key) is .Some(i) {
         let idx = i
         rt.objects[o].props[idx].1.value = value
         rt.objects[o].props[idx].1.kind = .Data
@@ -235,28 +264,28 @@ pub fn Rt.put_own(mut rt: Rt, id: u32, key: str, value: Value) {
     }
     if !rt.objects[o].extensible { return }
     rt.account_alloc(64 + key.len())
-    rt.objects[o].props.push((key.clone(), Property { value }))
-    rt.objects[o].index.insert(key.clone(), rt.objects[o].props.len() - 1)
+    rt.add_own(o, key, Property { value })
 }
 
 pub fn Rt.define(mut rt: Rt, id: u32, key: str, move p: Property) {
     let o = id.to_u64()
-    if rt.objects[o].index.get_view(key) is .Some(i) {
+    if rt.objects[o].prop_slot(key) is .Some(i) {
         let idx = i
         rt.objects[o].props[idx].1 = p
         return
     }
     rt.account_alloc(64 + key.len())
-    rt.objects[o].props.push((key.clone(), p))
-    rt.objects[o].index.insert(key.clone(), rt.objects[o].props.len() - 1)
+    rt.add_own(o, key, move p)
 }
 
 pub fn Rt.delete_own(mut rt: Rt, id: u32, key: str) -> bool {
     let o = id.to_u64()
-    if rt.objects[o].index.get_view(key) is .Some(i) {
+    if rt.objects[o].prop_slot(key) is .Some(i) {
         let idx = i
         if !rt.objects[o].props[idx].1.configurable { return false }
-        let _ = rt.objects[o].index.remove(key)
+        if rt.objects[o].props.len() >= 9 {
+            let _ = rt.objects[o].index.remove(key)
+        }
         // Keep the slot so other indices stay valid; dead slots are skipped.
         rt.objects[o].props[idx].1.dead = true
     }

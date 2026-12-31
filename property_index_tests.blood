@@ -1,0 +1,28 @@
+namespace sangre_js
+
+test "small and indexed properties preserve updates, deletion and reinsertion" {
+    let (r, h) = gc_realm()
+    let c = r.eval(mut h, "
+        var o = {};
+        var log = [];
+        for (var i = 0; i < 12; i++) {
+            o['p' + i] = i;
+            if (i == 2) { delete o.p1; }
+            if (i == 8) { delete o.p3; o.p1 = 100; }
+        }
+        delete o.p0;
+        o.p0 = 50;
+        log.push(Object.keys(o).join(','));
+        log.push(o.p0, o.p1, o.p2, o.p3, 'p3' in o, o.p11);
+        var s = { a: 1, b: 2 };
+        delete s.a;
+        s.a = 3;
+        s.b = 4;
+        log.push(Object.keys(s).join(','), s.a, s.b, s.hasOwnProperty('z'));
+        Object.defineProperty(s, 'fixed', { value: 1, configurable: false });
+        log.push(delete s.fixed);
+        console.log(log.join(' '));
+    ", "t")
+    assert c is .Value(_)
+    assert r.output() == ["p2,p4,p5,p6,p7,p8,p1,p9,p10,p11,p0 50 100 2  false 11 b,a 3 4 false false"]
+}
