@@ -40,7 +40,7 @@ pub struct Property {
 }
 
 @derive(Copy, Eq)
-pub enum ObjClass { Ordinary, Array, Function, Arguments, Error, Wrapper, StyleDecl, ClassList, EventObj, Promise, Response, Date, RegExp, RegExpIter }
+pub enum ObjClass { Ordinary, Array, Function, Arguments, Error, Wrapper, StyleDecl, ClassList, EventObj, Promise, Response, Date, RegExp, RegExpIter, ArrayBuffer, DataView }
 
 /// A user function or a native built-in.
 pub enum Callable {
@@ -139,6 +139,8 @@ pub struct Obj {
     pub coll_null: Option<u64> = .None,
     pub coll_true: Option<u64> = .None,
     pub coll_false: Option<u64> = .None,
+    /// 1-based id into Rt.arraybuffers (when class == .ArrayBuffer) or Rt.dataviews (when class == .DataView).
+    pub ab_id: u32 = 0,
 }
 
 pub struct EventState {

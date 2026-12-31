@@ -172,6 +172,7 @@ priv fn GcState.mark_chunk_state(mut st: GcState, rt: Rt, cid: u32) {
 priv fn GcState.trace_obj(mut st: GcState, rt: Rt, id: u32) {
     let o = rt.objects[id.to_u64()]
     if o.proto is .Some(p) { st.mark_o(p) }
+    if o.class == .DataView && o.ab_id > 0 { st.mark_o(rt.dataviews[(o.ab_id - 1).to_u64()].buffer) }
     for (_, pr) in o.props { st.mark_prop(pr) }
     for (sid, pr) in o.sym_props {
         if !pr.dead {
@@ -316,6 +317,7 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         rt.async_iter_proto, rt.async_gen_proto, rt.async_gen_fn_proto, rt.async_gen_fn_ctor,
         rt.async_from_sync_proto, rt.gen_proto, rt.gen_fn_proto, rt.gen_fn_ctor,
         rt.async_fn_proto, rt.async_fn_ctor, rt.regexp_proto, rt.regexp_ctor, rt.regexp_iter_proto,
+        rt.arraybuffer_proto, rt.arraybuffer_ctor, rt.dataview_proto, rt.dataview_ctor,
     ]
     for io in intrinsic_objs { st.mark_o(io) }
     for ep in rt.error_protos { st.mark_o(ep) }
@@ -477,6 +479,17 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
             if ci != 0 {
                 rt.coll_indexes[ci.to_u64()] = CollIndex {}
                 rt.free_coll_indexes.push(ci)
+            }
+            if rt.objects[i].ab_id != 0 {
+                let abid = rt.objects[i].ab_id
+                if rt.objects[i].class == .ArrayBuffer {
+                    freed_bytes = freed_bytes + rt.arraybuffers[(abid - 1).to_u64()].len()
+                    rt.arraybuffers[(abid - 1).to_u64()] = []
+                    rt.free_arraybuffers.push(abid)
+                } else if rt.objects[i].class == .DataView {
+                    rt.dataviews[(abid - 1).to_u64()] = DataViewData {}
+                    rt.free_dataviews.push(abid)
+                }
             }
             rt.objects[i] = Obj {}
             rt.obj_free[i] = true

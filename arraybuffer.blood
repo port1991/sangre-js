@@ -1,0 +1,438 @@
+namespace sangre_js
+
+// Native ids for ArrayBuffer and DataView (500..529).
+pub const N_ARRAYBUFFER: u32 = 500
+pub const N_ARRAYBUFFER_ISVIEW: u32 = 501
+pub const N_ARRAYBUFFER_SPECIES: u32 = 502
+pub const N_ARRAYBUFFER_BYTELENGTH: u32 = 503
+pub const N_ARRAYBUFFER_SLICE: u32 = 504
+
+pub const N_DATAVIEW: u32 = 510
+pub const N_DATAVIEW_BUFFER: u32 = 511
+pub const N_DATAVIEW_BYTELENGTH: u32 = 512
+pub const N_DATAVIEW_BYTEOFFSET: u32 = 513
+pub const N_DATAVIEW_GET_INT8: u32 = 514
+pub const N_DATAVIEW_GET_UINT8: u32 = 515
+pub const N_DATAVIEW_GET_INT16: u32 = 516
+pub const N_DATAVIEW_GET_UINT16: u32 = 517
+pub const N_DATAVIEW_GET_INT32: u32 = 518
+pub const N_DATAVIEW_GET_UINT32: u32 = 519
+pub const N_DATAVIEW_GET_FLOAT32: u32 = 520
+pub const N_DATAVIEW_GET_FLOAT64: u32 = 521
+pub const N_DATAVIEW_SET_INT8: u32 = 522
+pub const N_DATAVIEW_SET_UINT8: u32 = 523
+pub const N_DATAVIEW_SET_INT16: u32 = 524
+pub const N_DATAVIEW_SET_UINT16: u32 = 525
+pub const N_DATAVIEW_SET_INT32: u32 = 526
+pub const N_DATAVIEW_SET_UINT32: u32 = 527
+pub const N_DATAVIEW_SET_FLOAT32: u32 = 528
+pub const N_DATAVIEW_SET_FLOAT64: u32 = 529
+
+@derive(Copy)
+pub struct DataViewData {
+    pub buffer: u32 = 0,
+    pub byte_offset: u64 = 0,
+    pub byte_length: u64 = 0,
+}
+
+const MAX_AB_BYTES: u64 = 67108864 // 64 MiB safety cap
+
+priv fn Rt.ab_native(mut rt: Rt, id: u32, name: str, length: u64) -> u32 {
+    let f = rt.new_object(.Some(rt.function_proto))
+    rt.objects[f.to_u64()].class = .Function
+    rt.objects[f.to_u64()].callable = .Some(.Native { id, name: name.clone() })
+    let n = rt.intern(name)
+    rt.define(f, "name", Property { value: n, writable: false, enumerable: false, configurable: true })
+    rt.define(f, "length", Property { value: .Num(length.to_f64()), writable: false, enumerable: false, configurable: true })
+    f
+}
+
+/// Installs ArrayBuffer and DataView constructors and prototypes.
+pub fn Rt.init_arraybuffers(mut rt: Rt) {
+    let ab_proto = rt.new_object(.Some(rt.object_proto))
+    rt.arraybuffer_proto = ab_proto
+    let ab_ctor = rt.ab_native(N_ARRAYBUFFER, "ArrayBuffer", 1)
+    rt.objects[ab_ctor.to_u64()].is_constructor = true
+    rt.define(ab_ctor, "prototype", Property { value: .Obj(ab_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(ab_proto, "constructor", Property { value: .Obj(ab_ctor), writable: true, enumerable: false, configurable: true })
+    rt.arraybuffer_ctor = ab_ctor
+    rt.define(ab_ctor, "isView", Property { value: .Obj(rt.ab_native(N_ARRAYBUFFER_ISVIEW, "isView", 1)), writable: true, enumerable: false, configurable: true })
+    let sp_get = rt.ab_native(N_ARRAYBUFFER_SPECIES, "get [Symbol.species]", 0)
+    rt.define_key(ab_ctor, .Sym(rt.sym_species), Property { kind: .Accessor, getter: .Obj(sp_get), setter: .Undefined, enumerable: false, configurable: true })
+
+    let bl_get = rt.ab_native(N_ARRAYBUFFER_BYTELENGTH, "get byteLength", 0)
+    rt.define(ab_proto, "byteLength", Property { kind: .Accessor, getter: .Obj(bl_get), setter: .Undefined, enumerable: false, configurable: true })
+    rt.define(ab_proto, "slice", Property { value: .Obj(rt.ab_native(N_ARRAYBUFFER_SLICE, "slice", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define_key(ab_proto, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("ArrayBuffer"), writable: false, enumerable: false, configurable: true })
+    rt.global_var("ArrayBuffer", .Obj(ab_ctor))
+
+    let dv_proto = rt.new_object(.Some(rt.object_proto))
+    rt.dataview_proto = dv_proto
+    let dv_ctor = rt.ab_native(N_DATAVIEW, "DataView", 1)
+    rt.objects[dv_ctor.to_u64()].is_constructor = true
+    rt.define(dv_ctor, "prototype", Property { value: .Obj(dv_proto), writable: false, enumerable: false, configurable: false })
+    rt.define(dv_proto, "constructor", Property { value: .Obj(dv_ctor), writable: true, enumerable: false, configurable: true })
+    rt.dataview_ctor = dv_ctor
+
+    let dv_buf = rt.ab_native(N_DATAVIEW_BUFFER, "get buffer", 0)
+    let dv_bl = rt.ab_native(N_DATAVIEW_BYTELENGTH, "get byteLength", 0)
+    let dv_bo = rt.ab_native(N_DATAVIEW_BYTEOFFSET, "get byteOffset", 0)
+    rt.define(dv_proto, "buffer", Property { kind: .Accessor, getter: .Obj(dv_buf), setter: .Undefined, enumerable: false, configurable: true })
+    rt.define(dv_proto, "byteLength", Property { kind: .Accessor, getter: .Obj(dv_bl), setter: .Undefined, enumerable: false, configurable: true })
+    rt.define(dv_proto, "byteOffset", Property { kind: .Accessor, getter: .Obj(dv_bo), setter: .Undefined, enumerable: false, configurable: true })
+
+    rt.define(dv_proto, "getInt8", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_INT8, "getInt8", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getUint8", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_UINT8, "getUint8", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getInt16", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_INT16, "getInt16", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getUint16", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_UINT16, "getUint16", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getInt32", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_INT32, "getInt32", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getUint32", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_UINT32, "getUint32", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getFloat32", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_FLOAT32, "getFloat32", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "getFloat64", Property { value: .Obj(rt.ab_native(N_DATAVIEW_GET_FLOAT64, "getFloat64", 1)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setInt8", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_INT8, "setInt8", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setUint8", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_UINT8, "setUint8", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setInt16", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_INT16, "setInt16", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setUint16", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_UINT16, "setUint16", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setInt32", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_INT32, "setInt32", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setUint32", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_UINT32, "setUint32", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setFloat32", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_FLOAT32, "setFloat32", 2)), writable: true, enumerable: false, configurable: true })
+    rt.define(dv_proto, "setFloat64", Property { value: .Obj(rt.ab_native(N_DATAVIEW_SET_FLOAT64, "setFloat64", 2)), writable: true, enumerable: false, configurable: true })
+
+    rt.define_key(dv_proto, .Sym(rt.sym_to_string_tag), Property { value: rt.intern("DataView"), writable: false, enumerable: false, configurable: true })
+    rt.global_var("DataView", .Obj(dv_ctor))
+}
+
+priv fn Rt.alloc_ab_slot(mut rt: Rt, byte_len: u64) -> u32 {
+    let bytes: Vec<u8> = []
+    for _ in 0..byte_len { bytes.push(0) }
+    rt.heap_bytes = rt.heap_bytes + byte_len
+    if rt.free_arraybuffers.len() > 0 {
+        let idx = rt.free_arraybuffers.len() - 1
+        let id = rt.free_arraybuffers[idx]
+        rt.free_arraybuffers.truncate(idx)
+        rt.arraybuffers[(id - 1).to_u64()] = move bytes
+        return id
+    }
+    rt.arraybuffers.push(move bytes)
+    rt.arraybuffers.len().to_u32()
+}
+
+priv fn Rt.alloc_dv_slot(mut rt: Rt, data: DataViewData) -> u32 {
+    if rt.free_dataviews.len() > 0 {
+        let idx = rt.free_dataviews.len() - 1
+        let id = rt.free_dataviews[idx]
+        rt.free_dataviews.truncate(idx)
+        rt.dataviews[(id - 1).to_u64()] = data
+        return id
+    }
+    rt.dataviews.push(data)
+    rt.dataviews.len().to_u32()
+}
+
+/// ES ToIndex (7.1.22).
+priv fn Interp.ab_to_index<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> u64 fails { Thrown } {
+    if v is .Undefined { return 0 }
+    let n = it.to_number(mut host, v)?
+    let iv = if std.f64.is_nan(n) || n == 0.0 {
+        0.0
+    } else if std.f64.is_infinite(n) {
+        n
+    } else {
+        std.f64.trunc(n)
+    }
+    if iv < 0.0 || iv > 9007199254740991.0 {
+        fail it.throw_error(mut host, 2, "Invalid ArrayBuffer/DataView index or length")
+    }
+    iv.to_u64()
+}
+
+priv fn Interp.ab_to_int_or_inf<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value) -> f64 fails { Thrown } {
+    let n = it.to_number(mut host, v)?
+    if std.f64.is_nan(n) || n == 0.0 { return 0.0 }
+    if std.f64.is_infinite(n) { return n }
+    std.f64.trunc(n)
+}
+
+priv fn Interp.require_arraybuffer<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, this_val: Value) -> u32 fails { Thrown } {
+    if this_val is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .ArrayBuffer && it.rt.objects[o.to_u64()].ab_id > 0 {
+            return o
+        }
+    }
+    fail it.type_error(mut host, "Method requires an ArrayBuffer receiver")
+}
+
+priv fn Interp.require_dataview<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, this_val: Value) -> DataViewData fails { Thrown } {
+    if this_val is .Obj(o) {
+        if it.rt.objects[o.to_u64()].class == .DataView && it.rt.objects[o.to_u64()].ab_id > 0 {
+            return it.rt.dataviews[(it.rt.objects[o.to_u64()].ab_id - 1).to_u64()]
+        }
+    }
+    fail it.type_error(mut host, "Method requires a DataView receiver")
+}
+
+priv fn Interp.ab_species_ctor<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, obj: u32, default_ctor: u32) -> u32 fails { Thrown } {
+    let c = it.get_property(mut host, .Obj(obj), "constructor")?
+    if c is .Undefined { return default_ctor }
+    if c is .Obj(co) {
+        let s = it.get_prop_key(mut host, .Obj(co), .Sym(it.rt.sym_species))?
+        if s is .Undefined || s is .Null { return default_ctor }
+        if s is .Obj(so) && it.rt.objects[so.to_u64()].is_constructor { return so }
+        fail it.type_error(mut host, "Species constructor is not a constructor")
+    }
+    fail it.type_error(mut host, "ArrayBuffer constructor property is not an object")
+}
+
+priv fn Interp.dv_check_range<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, dv: DataViewData, offset: u64, size: u64) -> (u64, u64) fails { Thrown } {
+    if offset > dv.byte_length || size > dv.byte_length - offset {
+        fail it.throw_error(mut host, 2, "Offset is outside the bounds of the DataView")
+    }
+    let ab_id = it.rt.objects[dv.buffer.to_u64()].ab_id
+    let ab_idx = (ab_id - 1).to_u64()
+    (ab_idx, dv.byte_offset + offset)
+}
+
+pub fn Interp.arraybuffer_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
+    match id {
+        N_ARRAYBUFFER => {
+            if !construct { fail it.type_error(mut host, "Constructor ArrayBuffer requires 'new'") }
+            let byte_len = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            if byte_len > MAX_AB_BYTES { fail it.throw_error(mut host, 2, "ArrayBuffer allocation too large") }
+            let proto = it.rt.arraybuffer_proto
+            let o = if this_val is .Obj(to) && it.rt.objects[to.to_u64()].class == .Ordinary {
+                to
+            } else {
+                it.rt.new_object(.Some(proto))
+            }
+            let slot = it.rt.alloc_ab_slot(byte_len)
+            it.rt.objects[o.to_u64()].class = .ArrayBuffer
+            it.rt.objects[o.to_u64()].ab_id = slot
+            .Obj(o)
+        },
+        N_ARRAYBUFFER_ISVIEW => {
+            let a = if args.len() > 0 { args[0] } else { Value.Undefined }
+            if a is .Obj(o) && it.rt.objects[o.to_u64()].class == .DataView { return .Bool(true) }
+            .Bool(false)
+        },
+        N_ARRAYBUFFER_SPECIES => this_val,
+        N_ARRAYBUFFER_BYTELENGTH => {
+            let o = it.require_arraybuffer(mut host, this_val)?
+            let ab_idx = (it.rt.objects[o.to_u64()].ab_id - 1).to_u64()
+            .Num(it.rt.arraybuffers[ab_idx].len().to_f64())
+        },
+        N_ARRAYBUFFER_SLICE => {
+            let o = it.require_arraybuffer(mut host, this_val)?
+            let ab_idx = (it.rt.objects[o.to_u64()].ab_id - 1).to_u64()
+            let len = it.rt.arraybuffers[ab_idx].len().to_f64()
+            let rel_start = it.ab_to_int_or_inf(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let first = if rel_start < 0.0 {
+                let x = len + rel_start
+                if x < 0.0 { 0.0 } else { x }
+            } else if rel_start > len {
+                len
+            } else {
+                rel_start
+            }
+            let rel_end = if args.len() > 1 && !(args[1] is .Undefined) {
+                it.ab_to_int_or_inf(mut host, args[1])?
+            } else {
+                len
+            }
+            let fin = if rel_end < 0.0 {
+                let x = len + rel_end
+                if x < 0.0 { 0.0 } else { x }
+            } else if rel_end > len {
+                len
+            } else {
+                rel_end
+            }
+            let new_len: u64 = if fin > first { (fin - first).to_u64() } else { 0 }
+            let ctor = it.ab_species_ctor(mut host, o, it.rt.arraybuffer_ctor)?
+            let nv = it.construct(mut host, .Obj(ctor), [.Num(new_len.to_f64())])?
+            let no = it.require_arraybuffer(mut host, nv)?
+            if no == o { fail it.type_error(mut host, "Species constructor returned same ArrayBuffer") }
+            let n_idx = (it.rt.objects[no.to_u64()].ab_id - 1).to_u64()
+            if it.rt.arraybuffers[n_idx].len() < new_len {
+                fail it.type_error(mut host, "Species constructor returned an ArrayBuffer that is too small")
+            }
+            let start_u = first.to_u64()
+            for i in 0..new_len {
+                let b = it.rt.arraybuffers[ab_idx][start_u + i]
+                it.rt.arraybuffers[n_idx][i] = b
+            }
+            .Obj(no)
+        },
+        N_DATAVIEW => {
+            if !construct { fail it.type_error(mut host, "Constructor DataView requires 'new'") }
+            let buf_val = if args.len() > 0 { args[0] } else { Value.Undefined }
+            let buf_o = it.require_arraybuffer(mut host, buf_val)?
+            let offset = it.ab_to_index(mut host, if args.len() > 1 { args[1] } else { Value.Undefined })?
+            let buf_len = it.rt.arraybuffers[(it.rt.objects[buf_o.to_u64()].ab_id - 1).to_u64()].len()
+            if offset > buf_len { fail it.throw_error(mut host, 2, "Start offset is outside the bounds of the buffer") }
+            let view_len = if args.len() > 2 && !(args[2] is .Undefined) {
+                let vl = it.ab_to_index(mut host, args[2])?
+                if offset + vl > buf_len { fail it.throw_error(mut host, 2, "Invalid DataView length") }
+                vl
+            } else {
+                buf_len - offset
+            }
+            let o = if this_val is .Obj(to) && it.rt.objects[to.to_u64()].class == .Ordinary {
+                to
+            } else {
+                it.rt.new_object(.Some(it.rt.dataview_proto))
+            }
+            let slot = it.rt.alloc_dv_slot(DataViewData { buffer: buf_o, byte_offset: offset, byte_length: view_len })
+            it.rt.objects[o.to_u64()].class = .DataView
+            it.rt.objects[o.to_u64()].ab_id = slot
+            .Obj(o)
+        },
+        N_DATAVIEW_BUFFER => {
+            let dv = it.require_dataview(mut host, this_val)?
+            .Obj(dv.buffer)
+        },
+        N_DATAVIEW_BYTELENGTH => {
+            let dv = it.require_dataview(mut host, this_val)?
+            .Num(dv.byte_length.to_f64())
+        },
+        N_DATAVIEW_BYTEOFFSET => {
+            let dv = it.require_dataview(mut host, this_val)?
+            .Num(dv.byte_offset.to_f64())
+        },
+        N_DATAVIEW_GET_INT8 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 1)?
+            let b = it.rt.arraybuffers[ai][p].to_i64()
+            .Num((if b >= 128 { b - 256 } else { b }).to_f64())
+        },
+        N_DATAVIEW_GET_UINT8 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 1)?
+            .Num(it.rt.arraybuffers[ai][p].to_f64())
+        },
+        N_DATAVIEW_GET_INT16 | N_DATAVIEW_GET_UINT16 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let le = args.len() > 1 && to_boolean(it.rt, args[1])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 2)?
+            let b0 = it.rt.arraybuffers[ai][p].to_u64()
+            let b1 = it.rt.arraybuffers[ai][p + 1].to_u64()
+            let u = if le { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+            if id == N_DATAVIEW_GET_INT16 && u >= 32768 {
+                .Num((u.to_i64() - 65536).to_f64())
+            } else {
+                .Num(u.to_f64())
+            }
+        },
+        N_DATAVIEW_GET_INT32 | N_DATAVIEW_GET_UINT32 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let le = args.len() > 1 && to_boolean(it.rt, args[1])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 4)?
+            let b0 = it.rt.arraybuffers[ai][p].to_u64()
+            let b1 = it.rt.arraybuffers[ai][p + 1].to_u64()
+            let b2 = it.rt.arraybuffers[ai][p + 2].to_u64()
+            let b3 = it.rt.arraybuffers[ai][p + 3].to_u64()
+            let u = if le { b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) } else { (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 }
+            if id == N_DATAVIEW_GET_INT32 && u >= 2147483648 {
+                .Num((u.to_i64() - 4294967296).to_f64())
+            } else {
+                .Num(u.to_f64())
+            }
+        },
+        N_DATAVIEW_GET_FLOAT32 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let le = args.len() > 1 && to_boolean(it.rt, args[1])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 4)?
+            let b0 = it.rt.arraybuffers[ai][p].to_u64()
+            let b1 = it.rt.arraybuffers[ai][p + 1].to_u64()
+            let b2 = it.rt.arraybuffers[ai][p + 2].to_u64()
+            let b3 = it.rt.arraybuffers[ai][p + 3].to_u64()
+            let u = (if le { b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) } else { (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 }).to_u32()
+            .Num(std.f32.from_bits(u).to_f64())
+        },
+        N_DATAVIEW_GET_FLOAT64 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let le = args.len() > 1 && to_boolean(it.rt, args[1])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 8)?
+            let u: u64 = 0
+            if le {
+                for i in 0..8 { u = u | (it.rt.arraybuffers[ai][p + i].to_u64() << (i * 8)) }
+            } else {
+                for i in 0..8 { u = (u << 8) | it.rt.arraybuffers[ai][p + i].to_u64() }
+            }
+            .Num(std.f64.from_bits(u))
+        },
+        N_DATAVIEW_SET_INT8 | N_DATAVIEW_SET_UINT8 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let nv = it.to_number(mut host, if args.len() > 1 { args[1] } else { Value.Undefined })?
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 1)?
+            let u = to_uint32(nv) & 255
+            it.rt.arraybuffers[ai][p] = u.to_u8()
+            .Undefined
+        },
+        N_DATAVIEW_SET_INT16 | N_DATAVIEW_SET_UINT16 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let nv = it.to_number(mut host, if args.len() > 1 { args[1] } else { Value.Undefined })?
+            let le = args.len() > 2 && to_boolean(it.rt, args[2])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 2)?
+            let u = (to_uint32(nv) & 65535).to_u64()
+            if le {
+                it.rt.arraybuffers[ai][p] = (u & 255).to_u8()
+                it.rt.arraybuffers[ai][p + 1] = ((u >> 8) & 255).to_u8()
+            } else {
+                it.rt.arraybuffers[ai][p] = ((u >> 8) & 255).to_u8()
+                it.rt.arraybuffers[ai][p + 1] = (u & 255).to_u8()
+            }
+            .Undefined
+        },
+        N_DATAVIEW_SET_INT32 | N_DATAVIEW_SET_UINT32 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let nv = it.to_number(mut host, if args.len() > 1 { args[1] } else { Value.Undefined })?
+            let le = args.len() > 2 && to_boolean(it.rt, args[2])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 4)?
+            let u = to_uint32(nv).to_u64()
+            if le {
+                for i in 0..4 { it.rt.arraybuffers[ai][p + i] = ((u >> (i * 8)) & 255).to_u8() }
+            } else {
+                for i in 0..4 { it.rt.arraybuffers[ai][p + i] = ((u >> ((3 - i) * 8)) & 255).to_u8() }
+            }
+            .Undefined
+        },
+        N_DATAVIEW_SET_FLOAT32 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let nv = it.to_number(mut host, if args.len() > 1 { args[1] } else { Value.Undefined })?
+            let le = args.len() > 2 && to_boolean(it.rt, args[2])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 4)?
+            let u = std.f32.to_bits(nv.to_f32()).to_u64()
+            if le {
+                for i in 0..4 { it.rt.arraybuffers[ai][p + i] = ((u >> (i * 8)) & 255).to_u8() }
+            } else {
+                for i in 0..4 { it.rt.arraybuffers[ai][p + i] = ((u >> ((3 - i) * 8)) & 255).to_u8() }
+            }
+            .Undefined
+        },
+        N_DATAVIEW_SET_FLOAT64 => {
+            let dv = it.require_dataview(mut host, this_val)?
+            let off = it.ab_to_index(mut host, if args.len() > 0 { args[0] } else { Value.Undefined })?
+            let nv = it.to_number(mut host, if args.len() > 1 { args[1] } else { Value.Undefined })?
+            let le = args.len() > 2 && to_boolean(it.rt, args[2])
+            let (ai, p) = it.dv_check_range(mut host, dv, off, 8)?
+            let u = std.f64.to_bits(nv)
+            if le {
+                for i in 0..8 { it.rt.arraybuffers[ai][p + i] = ((u >> (i * 8)) & 255).to_u8() }
+            } else {
+                for i in 0..8 { it.rt.arraybuffers[ai][p + i] = ((u >> ((7 - i) * 8)) & 255).to_u8() }
+            }
+            .Undefined
+        },
+        _ => .Undefined,
+    }
+}

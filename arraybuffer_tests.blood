@@ -1,0 +1,22 @@
+namespace sangre_js
+
+test "ArrayBuffer and DataView: basic reads, writes, slice and bounds" {
+    let src = ""
+    src.push("const ab = new ArrayBuffer(20);\n")
+    src.push("const dv = new DataView(ab, 4, 12);\n")
+    src.push("dv.setInt8(0, -42);\n")
+    src.push("dv.setUint16(1, 0x1234, false);\n")
+    src.push("dv.setUint16(3, 0x1234, true);\n")
+    src.push("dv.setFloat32(6, 1.5, true);\n")
+    src.push("const sl = ab.slice(4, 8);\n")
+    src.push("const d2 = new DataView(sl);\n")
+    src.push("let err = 0;\n")
+    src.push("try { dv.getUint8(12); } catch (e) { if (e instanceof RangeError) err++; }\n")
+    src.push("try { new ArrayBuffer(Symbol()); } catch (e) { if (e instanceof TypeError) err++; }\n")
+    src.push("try { ArrayBuffer(4); } catch (e) { if (e instanceof TypeError) err++; }\n")
+    src.push("console.log(ab.byteLength, dv.byteOffset, dv.byteLength, dv.buffer === ab, ArrayBuffer.isView(dv), ArrayBuffer.isView(ab), dv.getInt8(0), dv.getUint16(1, false), dv.getUint16(3, true), dv.getFloat32(6, true), sl.byteLength, d2.getInt8(0), err);\n")
+    let r = run_source(src)
+    assert r.ok
+    assert r.output.len() == 1
+    assert r.output[0] == "20 4 12 true true false -42 4660 4660 1.5 4 -42 3"
+}

@@ -386,6 +386,7 @@ pub fn Interp.new() -> Interp {
     rt.init_generators()
     rt.init_dates()
     rt.init_regexps()
+    rt.init_arraybuffers()
     rt.global_var("globalThis", .Obj(rt.global))
     rt.define(rt.global, "undefined", Property { value: .Undefined, writable: false, enumerable: false, configurable: false })
     rt.define(rt.global, "NaN", Property { value: .Num(std.f64.NAN), writable: false, enumerable: false, configurable: false })

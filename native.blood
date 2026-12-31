@@ -21,6 +21,7 @@ pub fn Interp.call_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     if id >= 320 && id <= 339 { return it.generator_native(mut host, id, fo, this_val, args, construct)? }
     if id >= 340 && id <= 389 { return it.date_native(mut host, id, fo, this_val, args, construct)? }
     if id >= 400 && id <= 429 { return it.regexp_native(mut host, id, fo, this_val, args, construct)? }
+    if id >= 500 && id <= 529 { return it.arraybuffer_native(mut host, id, this_val, args, construct)? }
     if id >= 150 && id <= 159 { return it.symbol_native(mut host, id, this_val, args, construct)? }
     if id >= 160 && id <= 167 { return it.iterator_native(mut host, id, this_val, args)? }
     if (id >= 170 && id <= 199) || id == 168 || id == 169 { return it.collection_native(mut host, id, fo, this_val, args, construct)? }
