@@ -250,6 +250,23 @@ pub fn Interp.array_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
         return .Num(-1.0)
     }
+    if id == N_ARR_LOCALESTRING {
+        // Each element contributes its toLocaleString, or "" for null and undefined.
+        let parts: Vec<str> = []
+        for i in 0..len {
+            let v = it.get_property(mut host, t, Interp.idx_key(i))?
+            if v is .Undefined || v is .Null {
+                parts.push("")
+                continue
+            }
+            let o = it.to_object(mut host, v)?
+            let m = it.get_property(mut host, .Obj(o), "toLocaleString")?
+            if !it.rt.is_callable(m) { fail it.type_error(mut host, "toLocaleString is not a function") }
+            let r = it.call_value(mut host, m, v, [])?
+            parts.push(it.to_string(mut host, r)?)
+        }
+        return it.rt.intern(std.text.join(parts, ","))
+    }
     if id == N_JOIN || id == N_ARR_TOSTRING {
         let sep = if id == N_JOIN && !(a0 is .Undefined) { it.to_string(mut host, a0)? } else { "," }
         return it.rt.intern(it.join_like(mut host, t, len, sep)?)

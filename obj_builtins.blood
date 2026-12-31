@@ -262,6 +262,12 @@ pub fn Interp.object_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         out.push("]")
         return it.rt.intern(out)
     }
+    if id == N_OBJ_LOCALESTRING {
+        let _ = it.check_receiver(mut host, this_val)?
+        let m = it.get_property(mut host, this_val, "toString")?
+        if !it.rt.is_callable(m) { fail it.type_error(mut host, "toString is not a function") }
+        return it.call_value(mut host, m, this_val, [])?
+    }
     if id == N_OBJ_VALUEOF {
         let _ = it.check_receiver(mut host, this_val)?
         return .Obj(it.to_object(mut host, this_val)?)

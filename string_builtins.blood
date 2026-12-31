@@ -353,6 +353,19 @@ pub fn Interp.string_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         }
         return it.rt.intern(utf16_to_string(out))
     }
+    if id == N_S_LOCALECOMPARE {
+        let that = it.to_string(mut host, a0)?
+        let x = utf16_units(s)
+        let y = utf16_units(that)
+        let n = if x.len() < y.len() { x.len() } else { y.len() }
+        for i in 0..n {
+            if x[i] != y[i] {
+                return .Num(if x[i] < y[i] { -1.0 } else { 1.0 })
+            }
+        }
+        if x.len() == y.len() { return .Num(0.0) }
+        return .Num(if x.len() < y.len() { -1.0 } else { 1.0 })
+    }
     if id == N_LOWER { return it.rt.intern(std.text.lower(s)) }
     if id == N_UPPER { return it.rt.intern(std.text.upper(s)) }
     if id == N_TRIM { return it.rt.intern(js_trim(s)) }

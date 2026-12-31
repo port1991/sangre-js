@@ -1,0 +1,10 @@
+true abc
+-1 1 0 1 -1
+0 -1
+1,,2,3,,x [object Object] x
+5 255
+custom custom
+A,2
+TypeError
+TypeError
+0 1 function

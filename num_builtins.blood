@@ -125,6 +125,11 @@ pub fn Interp.number_native<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         if std.f64.abs(x) >= 1e21 { return it.rt.intern(number_to_string(x)) }
         return it.rt.intern(fixed_string(x, f.to_u64()))
     }
+    if id == N_NUM_LOCALESTRING {
+        // Without Intl, the locale form is the default decimal string.
+        let x = it.this_number(mut host, this_val)?
+        return it.rt.intern(number_to_string(x))
+    }
     if id == N_N_TOSTRING {
         let x = it.this_number(mut host, this_val)?
         let a = a0

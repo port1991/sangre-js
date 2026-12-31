@@ -24,6 +24,10 @@ pub fn Interp.call_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     if id >= 20 && id <= 24 { return it.function_native(mut host, id, fo, this_val, args)? }
     if id >= 30 && id <= 55 { return it.array_native(mut host, id, this_val, args, construct)? }
     if id >= 59 && id <= 89 { return it.string_native(mut host, id, this_val, args, construct)? }
+    if id == N_S_LOCALECOMPARE { return it.string_native(mut host, id, this_val, args, construct)? }
+    if id == N_ARR_LOCALESTRING { return it.array_native(mut host, id, this_val, args, construct)? }
+    if id == N_OBJ_LOCALESTRING { return it.object_native(mut host, id, this_val, args, construct)? }
+    if id == N_NUM_LOCALESTRING { return it.number_native(mut host, id, this_val, args, construct)? }
     if id >= 90 && id <= 100 { return it.number_native(mut host, id, this_val, args, construct)? }
     if id >= 105 && id <= 107 { return it.boolean_native(mut host, id, this_val, args, construct)? }
     if id == N_MATH { return it.math_native(mut host, fo, args)? }

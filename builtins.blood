@@ -123,6 +123,13 @@ priv const N_ERR_TOSTRING: u32 = 125
 
 priv const N_CONSOLE_LOG: u32 = 130
 
+// Locale methods without Intl: same result as the non-locale form, except
+// localeCompare, which compares UTF-16 code units.
+priv const N_S_LOCALECOMPARE: u32 = 430
+priv const N_ARR_LOCALESTRING: u32 = 431
+priv const N_OBJ_LOCALESTRING: u32 = 432
+priv const N_NUM_LOCALESTRING: u32 = 433
+
 pub fn Interp.arg(args: Vec<Value>, i: u64) -> Value {
     if i < args.len() { args[i] } else { Value.Undefined }
 }
@@ -193,6 +200,7 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(object, "isFrozen", N_OBJECT_ISFROZEN, 1)
     let _ = rt.method(rt.object_proto, "hasOwnProperty", N_HASOWN, 1)
     let _ = rt.method(rt.object_proto, "toString", N_OBJ_TOSTRING, 0)
+    let _ = rt.method(rt.object_proto, "toLocaleString", N_OBJ_LOCALESTRING, 0)
     let _ = rt.method(rt.object_proto, "valueOf", N_OBJ_VALUEOF, 0)
     let _ = rt.method(rt.object_proto, "isPrototypeOf", N_ISPROTO, 1)
     let _ = rt.method(rt.object_proto, "propertyIsEnumerable", N_PROP_ENUM, 1)
@@ -238,6 +246,7 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(ap, "reverse", N_REVERSE, 0)
     let _ = rt.method(ap, "fill", N_FILL, 1)
     let _ = rt.method(ap, "toString", N_ARR_TOSTRING, 0)
+    let _ = rt.method(ap, "toLocaleString", N_ARR_LOCALESTRING, 0)
     rt.global_var("Array", .Obj(array))
 
     // String
@@ -266,6 +275,9 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(sp, "replace", N_REPLACE, 2)
     let _ = rt.method(sp, "replaceAll", N_REPLACEALL, 2)
     let _ = rt.method(sp, "toLowerCase", N_LOWER, 0)
+    let _ = rt.method(sp, "toLocaleLowerCase", N_LOWER, 0)
+    let _ = rt.method(sp, "toLocaleUpperCase", N_UPPER, 0)
+    let _ = rt.method(sp, "localeCompare", N_S_LOCALECOMPARE, 1)
     let _ = rt.method(sp, "toUpperCase", N_UPPER, 0)
     let _ = rt.method(sp, "trim", N_TRIM, 0)
     let _ = rt.method(sp, "trimStart", N_TRIMSTART, 0)
@@ -276,6 +288,7 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(sp, "padEnd", N_PADEND, 1)
     let _ = rt.method(sp, "at", N_AT, 1)
     let _ = rt.method(sp, "toString", N_S_TOSTRING, 0)
+    let _ = rt.method(sp, "toLocaleString", N_S_TOSTRING, 0)
     let _ = rt.method(sp, "valueOf", N_S_TOSTRING, 0)
     rt.global_var("String", .Obj(string))
 
@@ -295,6 +308,7 @@ pub fn Interp.new() -> Interp {
     rt.define(number, "EPSILON", Property { value: .Num(2.220446049250313e-16), writable: false, enumerable: false, configurable: false })
     let _ = rt.method(rt.number_proto, "toFixed", N_TOFIXED, 1)
     let _ = rt.method(rt.number_proto, "toString", N_N_TOSTRING, 1)
+    let _ = rt.method(rt.number_proto, "toLocaleString", N_NUM_LOCALESTRING, 0)
     let _ = rt.method(rt.number_proto, "valueOf", N_N_VALUEOF, 0)
     rt.define(number, "MAX_VALUE", Property { value: .Num(1.7976931348623157e308), writable: false, enumerable: false, configurable: false })
     rt.define(number, "MIN_VALUE", Property { value: .Num(5e-324), writable: false, enumerable: false, configurable: false })
