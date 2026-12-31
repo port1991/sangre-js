@@ -15,6 +15,12 @@ pub fn Interp.idx_key(i: u64) -> str {
 pub fn Interp.has_index<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, v: Value, i: u64) -> bool fails { Thrown } {
     let k = Interp.idx_key(i)
     if v is .Obj(o) {
+        // String exotic objects have their character indices.
+        if it.rt.objects[o.to_u64()].boxed {
+            if it.rt.objects[o.to_u64()].primitive is .Some(.Str(sid)) {
+                if i < utf16_units(it.rt.s(sid)).len() { return true }
+            }
+        }
         let cur = Option.Some(o)
         while cur is .Some(c) {
             if it.rt.has_own(c, k) { return true }
@@ -62,7 +68,9 @@ pub fn Interp.array_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         return .Bool(false)
     }
     let _ = construct
-    let t = it.check_receiver(mut host, this_val)?
+    let _ = it.check_receiver(mut host, this_val)?
+    // ToObject: primitive receivers are boxed.
+    let t = Value.Obj(it.to_object(mut host, this_val)?)
     let len = it.like_length(mut host, t)?
     let a0 = Interp.arg(args, 0)
 
@@ -225,7 +233,14 @@ pub fn Interp.array_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         return if id == N_INCLUDES { .Bool(false) } else { .Num(-1.0) }
     }
     if id == N_LASTINDEXOF {
-        let i = len
+        if len == 0 { return .Num(-1.0) }
+        let n = len.to_f64() - 1.0
+        if args.len() > 1 {
+            n = it.to_integer(mut host, args[1])?
+            if n < 0.0 { n = len.to_f64() + n } else if n > len.to_f64() - 1.0 { n = len.to_f64() - 1.0 }
+        }
+        if n < 0.0 { return .Num(-1.0) }
+        let i = n.to_u64() + 1
         while i > 0 {
             if it.has_index(mut host, t, i - 1)? {
                 let v = it.get_property(mut host, t, Interp.idx_key(i - 1))?

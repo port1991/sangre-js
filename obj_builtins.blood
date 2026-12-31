@@ -494,6 +494,19 @@ pub fn Interp.define_own_property_key<H: sangre_js.binding.Host>(mut it: Interp,
         it.define_array_length(mut host, o, d)?
         return
     }
+    // Array exotic objects: defining an index at or past length grows length,
+    // unless length is not writable.
+    let arr_index: Option<u64> = .None
+    if it.rt.objects[o.to_u64()].class == .Array {
+        if key is .Str(ks) { arr_index = array_index(ks) }
+    }
+    if arr_index is .Some(ai) {
+        let len_writable = true
+        if it.rt.own(o, "length") is .Some(lp) { len_writable = lp.writable }
+        if ai >= it.array_length(mut host, o) && !len_writable {
+            fail it.type_error(mut host, "cannot define index past a non-writable array length")
+        }
+    }
     let exists = it.rt.has_own_key(o, key)
     if !exists {
         if !it.rt.objects[o.to_u64()].extensible { fail it.type_error(mut host, "cannot define property, object is not extensible") }
@@ -509,6 +522,7 @@ pub fn Interp.define_own_property_key<H: sangre_js.binding.Host>(mut it: Interp,
         p.enumerable = d.has_enumerable && d.enumerable
         p.configurable = d.has_configurable && d.configurable
         it.rt.define_key(o, key, p)
+        it.array_index_grew(mut host, o, arr_index)
         return
     }
     let cur = Property {}
@@ -553,22 +567,57 @@ pub fn Interp.define_own_property_key<H: sangre_js.binding.Host>(mut it: Interp,
     if d.has_enumerable { p.enumerable = d.enumerable }
     if d.has_configurable { p.configurable = d.configurable }
     it.rt.define_key(o, key, p)
+    it.array_index_grew(mut host, o, arr_index)
+}
+
+/// After defining an array index, raise length to index + 1 if needed.
+pub fn Interp.array_index_grew<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, idx: Option<u64>) {
+    if idx is .Some(i) {
+        if i >= it.array_length(mut host, o) {
+            let w = true
+            if it.rt.own(o, "length") is .Some(lp) { w = lp.writable }
+            it.set_array_length(mut host, o, i + 1)
+            if !w {
+                if it.rt.own(o, "length") is .Some(c) {
+                    let np = c
+                    np.writable = false
+                    it.rt.define(o, "length", np)
+                }
+            }
+        }
+    }
 }
 
 /// Array length: must be a valid length, and cannot be made configurable or enumerable.
 /// Set array length, keeping the writable flag of the length property.
-pub fn Interp.array_set_length_checked<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, n: i64) {
+/// Returns false when a non-configurable element stopped the length from shrinking.
+pub fn Interp.array_set_length_checked<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, n: i64) -> bool {
     let w = true
     if it.rt.own(o, "length") is .Some(c) { w = c.writable }
     let old = it.array_length(mut host, o)
-    if n.to_u64() < old {
+    let target = n.to_u64()
+    let ok = true
+    if target < old {
+        // Delete from the highest index down; a non-configurable element stops it.
+        let idx: Vec<u64> = []
         for k in it.rt.own_keys(o) {
             if array_index(k) is .Some(i) {
-                if i >= n.to_u64() { let _ = it.rt.delete_own(o, k) }
+                if i >= target { idx.push(i) }
+            }
+        }
+        idx.sort()
+        let j = idx.len()
+        while j > 0 {
+            j = j - 1
+            let i = idx[j]
+            if !it.rt.delete_own(o, Interp.idx_key(i)) {
+                target = i + 1
+                ok = false
+                break
             }
         }
     }
-    it.set_array_length(mut host, o, n.to_u64())
+    it.set_array_length(mut host, o, target)
     if !w {
         if it.rt.own(o, "length") is .Some(c) {
             let np = c
@@ -576,6 +625,7 @@ pub fn Interp.array_set_length_checked<H: sangre_js.binding.Host>(mut it: Interp
             it.rt.define(o, "length", np)
         }
     }
+    ok
 }
 
 pub fn Interp.define_array_length<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, o: u32, d: Desc) -> () fails { Thrown } {
@@ -593,7 +643,8 @@ pub fn Interp.define_array_length<H: sangre_js.binding.Host>(mut it: Interp, mut
         if u.to_f64() != n { fail it.throw_error(mut host, 2, "invalid array length") }
         let cur_len = it.array_length(mut host, o)
         if !cur.writable && u.to_u64() != cur_len { fail it.type_error(mut host, "cannot redefine property length") }
-        it.array_set_length_checked(mut host, o, u)
+        let shrunk = it.array_set_length_checked(mut host, o, u)
+        if !shrunk { fail it.type_error(mut host, "cannot delete non-configurable array element") }
     }
     if d.has_writable && !d.writable {
         if it.rt.own(o, "length") is .Some(c) {
