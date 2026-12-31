@@ -30,8 +30,9 @@ pub enum Op {
     DeleteProp { computed: bool, name: str },
     UpdateVar { name: str, op: str, prefix: bool },
     UpdateProp { computed: bool, name: str, op: str, prefix: bool },
-    Call { argc: u64, has_this: bool },
-    CallSpread { has_this: bool },
+    /// `direct_eval`: the callee is the identifier eval (parentheses keep the reference).
+    Call { argc: u64, has_this: bool, direct_eval: bool = false },
+    CallSpread { has_this: bool, direct_eval: bool = false },
     New { argc: u64 },
     NewSpread,
     NewEmptyArray,
@@ -881,6 +882,7 @@ priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
         },
         .Call { callee, args } => {
             let has_this = false
+            let direct_eval = prog_is_eval_callee(c.prog, callee)
             if c.prog.node(callee) is .Member { object, property, computed } {
                 has_this = true
                 c.compile_expr(object)
@@ -908,10 +910,10 @@ priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
                         let _ = c.emit(.ArrayPush)
                     }
                 }
-                let _ = c.emit(.CallSpread { has_this })
+                let _ = c.emit(.CallSpread { has_this, direct_eval })
             } else {
                 for a in args { c.compile_expr(a) }
-                let _ = c.emit(.Call { argc: args.len(), has_this })
+                let _ = c.emit(.Call { argc: args.len(), has_this, direct_eval })
             }
         },
         .New { callee, args } => {
@@ -1329,7 +1331,7 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
                 it.rt.gens[g].stack.push(.Num(if prefix { next } else { n }))
             }
         },
-        .Call { argc, has_this } => {
+        .Call { argc, has_this, direct_eval } => {
             let rev: Vec<Value> = []
             for _ in 0..argc { rev.push(it.gen_pop(gid)) }
             let args: Vec<Value> = []
@@ -1337,15 +1339,15 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             while i > 0 { i = i - 1; args.push(rev[i]) }
             let callee = it.gen_pop(gid)
             let this_v = if has_this { it.gen_pop(gid) } else { Value.Undefined }
-            let r = it.call_value(mut host, callee, this_v, args)?
+            let r = if direct_eval && it.is_builtin_eval(callee) { it.direct_eval(mut host, args, it.gen_env(gid))? } else { it.call_value(mut host, callee, this_v, args)? }
             it.rt.gens[g].stack.push(r)
         },
-        .CallSpread { has_this } => {
+        .CallSpread { has_this, direct_eval } => {
             let arr_v = it.gen_pop(gid)
             let callee = it.gen_pop(gid)
             let this_v = if has_this { it.gen_pop(gid) } else { Value.Undefined }
             let args = it.gen_array_to_vec(mut host, arr_v)?
-            let r = it.call_value(mut host, callee, this_v, args)?
+            let r = if direct_eval && it.is_builtin_eval(callee) { it.direct_eval(mut host, args, it.gen_env(gid))? } else { it.call_value(mut host, callee, this_v, args)? }
             it.rt.gens[g].stack.push(r)
         },
         .New { argc } => {

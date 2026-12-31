@@ -216,6 +216,9 @@ pub fn Interp.new() -> Interp {
     let _ = rt.method(rt.function_proto, "toString", N_FN_TOSTRING, 0)
     rt.global_var("Function", .Obj(function))
 
+    // eval
+    rt.install_eval()
+
     // Array
     let array = rt.native("Array", N_ARRAY, 1, true)
     rt.define(array, "prototype", Property { value: .Obj(rt.array_proto), writable: false, enumerable: false, configurable: false })

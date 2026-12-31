@@ -65,7 +65,7 @@ pub fn Interp.eval_list<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
 
 pub fn Interp.is_value_stmt<H: sangre_js.binding.Host>(it: Interp, mut host: H, s: u32) -> bool {
     match it.node(mut host, s) {
-        .If { .. } | .Block(_) | .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .Labeled { .. } | .Try { .. } => true,
+        .If { .. } | .Block(_) | .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .Labeled { .. } | .Try { .. } | .Switch { .. } => true,
         _ => false,
     }
 }
@@ -453,6 +453,7 @@ pub fn Interp.eval_switch<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
             }
             if r.kind != .Normal { return r }
             if it.node(mut host, s) is .ExprStmt(_) { last = r.value }
+            else if it.is_value_stmt(mut host, s) { last = r.value }
         }
     }
     normal(last)

@@ -519,7 +519,10 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     it.rt.objects[o.to_u64()].class = .Function
     let arrow = f.arrow
     let is_ctor = !arrow && !f.is_method && !f.is_generator && !f.is_async
-    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, name: name.clone(), source: it.src, strict: f.strict, is_generator: f.is_generator, is_async: f.is_async }))
+    // Strictness is inherited from the defining code (strict functions, class
+    // bodies, strict eval code).
+    let fn_strict = f.strict || it.in_strict(mut host, env)
+    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, name: name.clone(), source: it.src, strict: fn_strict, is_generator: f.is_generator, is_async: f.is_async }))
     it.rt.objects[o.to_u64()].is_constructor = is_ctor
     let fname = if name.is_empty() { f.name.clone() } else { name.clone() }
     it.rt.define(o, "name", Property { value: it.rt.intern(fname), writable: false, enumerable: false })
@@ -778,6 +781,32 @@ pub fn Interp.hoist<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmt
                     }
                 }
             }
+        }
+    }
+    // Lexical declarations at the top level of a sloppy function body share
+    // the variable environment. Record them under a hidden name so a direct
+    // eval can detect clashes with hoisted vars (see eval.blood).
+    if lex == venv && lex != it.rt.global_env {
+        let lex_names: Vec<str> = []
+        for s in stmts {
+            if it.node(mut host, s) is .ClassDecl(c) {
+                lex_names.push(c.name.clone())
+            } else if it.node(mut host, s) is .VarDecl { kind, decls } {
+                if kind != .Var {
+                    for d in decls {
+                        if d.name.is_empty() {
+                            pattern_bound_names(it.rt.progs[it.src.to_u64()], d.target, mut lex_names)
+                        } else {
+                            lex_names.push(d.name.clone())
+                        }
+                    }
+                }
+            }
+        }
+        for n in lex_names {
+            let hidden = "\0lex:"
+            hidden.push(n)
+            it.create_binding(mut host, lex, hidden, .Mutable, .Undefined)
         }
     }
     // function declarations are instantiated

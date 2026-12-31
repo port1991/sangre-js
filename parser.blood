@@ -10,6 +10,9 @@ pub struct Parser {
     loops: u64 = 0,
     switches: u64 = 0,
     functions: u64 = 0,
+    /// Nesting of non-arrow functions and methods. Arrows inherit
+    /// `new.target`, so an arrow does not make `new.target` valid.
+    nt_depth: u64 = 0,
     /// Labels of enclosing labeled statements in this function.
     labels: Vec<str> = [],
     /// For each label, whether it labels a loop (directly or through nested labels).
@@ -44,6 +47,9 @@ pub struct Parser {
     strict_ctx: bool = false,
     /// Nodes that were directly wrapped in parentheses.
     paren_nodes: Vec<u32> = [],
+    /// True while parsing eval code: `new.target` is allowed at the top level
+    /// of direct eval inside a function.
+    eval_new_target: bool = false,
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -486,7 +492,7 @@ priv fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxError } {
         if p.eat_punct(".") {
             if !p.is_ident_named("target") { fail p.error("expected 'target' after 'new.'") }
             let _ = p.next()
-            if p.functions == 0 && !p.in_field_init && !p.in_static_block { fail p.error("'new.target' is only valid inside functions") }
+            if p.nt_depth == 0 && !p.in_field_init && !p.in_static_block && !p.eval_new_target { fail p.error("'new.target' is only valid inside functions") }
             let n = p.add(.NewTarget)
             return p.suffixes(n, true)?
         }
@@ -507,7 +513,7 @@ priv fn Parser.member_only(mut p: Parser) -> u32 fails { SyntaxError } {
         if p.eat_punct(".") {
             if !p.is_ident_named("target") { fail p.error("expected 'target' after 'new.'") }
             let _ = p.next()
-            if p.functions == 0 && !p.in_field_init && !p.in_static_block { fail p.error("'new.target' is only valid inside functions") }
+            if p.nt_depth == 0 && !p.in_field_init && !p.in_static_block && !p.eval_new_target { fail p.error("'new.target' is only valid inside functions") }
             let n = p.add(.NewTarget)
             return p.suffixes(n, false)?
         }
@@ -926,6 +932,7 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
         fail p.error_here("'{'")
     }
     p.functions = p.functions + 1
+    p.nt_depth = p.nt_depth + 1
     let saved_loops = p.loops
     p.loops = 0
     let saved_labels = p.labels.clone()
@@ -953,6 +960,7 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
     p.in_field_init = saved_fi
     p.in_static_block = saved_sb
     p.functions = p.functions - 1
+    p.nt_depth = p.nt_depth - 1
     p.check_strict_params(params, body)?
     let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
     p.strict_ctx = outer_strict
@@ -993,6 +1001,7 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
     p.in_gen_params = false
     p.in_async_params = false
     p.functions = p.functions + 1
+    p.nt_depth = p.nt_depth + 1
     let saved_loops = p.loops
     p.loops = 0
     let saved_labels = p.labels.clone()
@@ -1016,6 +1025,7 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
     p.in_field_init = saved_fi
     p.in_static_block = saved_sb
     p.functions = p.functions - 1
+    p.nt_depth = p.nt_depth - 1
     p.check_strict_params(params, body)?
     let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
     p.strict_ctx = outer_strict
@@ -1497,6 +1507,63 @@ pub fn parse_with_privs(src: str, outer_privs: Vec<str>) -> Program fails { Synt
     let prog = Program { nodes: move p.nodes, root }
     check_early_errors(prog, false)?
     prog
+}
+
+/// Context of an eval call, used for the early errors of eval code.
+pub struct EvalParseCtx {
+    /// Strictness inherited from the caller (direct eval in strict code).
+    pub strict: bool = false,
+    /// `new.target` allowed at the top level (direct eval inside a function).
+    pub new_target: bool = false,
+    /// `super.x` allowed at the top level (direct eval inside a method).
+    pub super_prop: bool = false,
+    /// `super()` allowed at the top level (direct eval inside a derived constructor).
+    pub super_call: bool = false,
+    /// Private names visible in the caller's scope (direct eval only).
+    pub privs: Vec<str> = [],
+    /// Direct eval inside a class field initializer or static block:
+    /// `arguments` is not allowed.
+    pub no_arguments: bool = false,
+}
+
+/// Parses eval code as a Script in the given context.
+pub fn parse_eval(src: str, ctx: EvalParseCtx) -> Program fails { SyntaxError } {
+    let toks = tokenize(src)?
+    let p = Parser { toks: move toks }
+    p.strict_ctx = ctx.strict
+    p.eval_new_target = ctx.new_target
+    p.allow_super_prop = ctx.super_prop
+    p.allow_super_call = ctx.super_call
+    p.in_field_init = ctx.no_arguments
+    let body: Vec<u32> = []
+    while !p.is_eof() {
+        body.push(p.statement()?)
+    }
+    let root = p.add(.Program(body))
+    if p.has_cover(root) { fail p.error("invalid shorthand property initializer") }
+    p.validate_priv_names(root, ctx.privs)?
+    if !p.invalid_templates.is_empty() { fail p.error("invalid escape sequence in untagged template literal") }
+    let strict = ctx.strict || p.list_tokens_use_strict()
+    if strict { p.check_legacy(0)? }
+    let prog = Program { nodes: move p.nodes, root }
+    check_early_errors(prog, strict)?
+    prog
+}
+
+/// True when the statement list's directive prologue has "use strict".
+pub fn list_has_use_strict(prog: Program, body: Vec<u32>) -> bool {
+    for s in body {
+        match prog.node(s) {
+            .ExprStmt(e) => {
+                match prog.node(e) {
+                    .Str(v) => { if v == "use strict" { return true } },
+                    _ => { return false },
+                }
+            },
+            _ => { return false },
+        }
+    }
+    false
 }
 
 priv fn Parser.switch_statement(mut p: Parser) -> u32 fails { SyntaxError } {
@@ -2036,6 +2103,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
             // ClassStaticBlock: static { ... }
             if p.is_punct("{") {
                 let saved_fn = p.functions
+                let saved_nt = p.nt_depth
                 let saved_loops = p.loops
                 let saved_sw = p.switches
                 let saved_labels = p.labels.clone()
@@ -2047,6 +2115,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
                 let saved_fi = p.in_field_init
                 let saved_sb = p.in_static_block
                 p.functions = 0
+                p.nt_depth = 0
                 p.loops = 0
                 p.switches = 0
                 p.labels = []
@@ -2059,6 +2128,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
                 p.in_static_block = true
                 let blk = p.block()?
                 p.functions = saved_fn
+                p.nt_depth = saved_nt
                 p.loops = saved_loops
                 p.switches = saved_sw
                 p.labels = saved_labels

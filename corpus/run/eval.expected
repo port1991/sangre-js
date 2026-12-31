@@ -1,0 +1,23 @@
+function 1 eval
+true false true
+3 undefined 42 undefined undefined
+1,2
+5
+undefined
+undefined
+3 undefined
+number,number,number 4 8 undefined
+number 6
+7 true
+11
+11
+12
+SyntaxError
+SyntaxError
+SyntaxError
+2,,5,pause,9
+SyntaxError
+top new.target SyntaxError
+undefined
+annexB block function: undefined
+async 5

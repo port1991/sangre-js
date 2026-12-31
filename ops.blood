@@ -386,12 +386,15 @@ pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         let a = it.eval_args(mut host, args, env)?
         return it.call_value(mut host, f, base, a)?
     }
+    // Direct eval: the callee is the identifier eval, possibly parenthesized
+    // (parentheses keep the reference), and its value is the built-in eval.
+    if it.callee_is_eval_ident(mut host, callee) {
+        let ef = it.eval_expr(mut host, callee, env)?
+        let ea = it.eval_args(mut host, args, env)?
+        if it.is_builtin_eval(ef) { return it.direct_eval(mut host, ea, env)? }
+        return it.call_value(mut host, ef, .Undefined, ea)?
+    }
     let f = it.eval_expr(mut host, callee, env)?
     let a = it.eval_args(mut host, args, env)?
-    let this_val = if it.node(mut host, callee) is .Ident(name) {
-        // direct eval not special; this is undefined -> global in sloppy
-        let _ = name
-        Value.Undefined
-    } else { Value.Undefined }
-    it.call_value(mut host, f, this_val, a)?
+    it.call_value(mut host, f, .Undefined, a)?
 }

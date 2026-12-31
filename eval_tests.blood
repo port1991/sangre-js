@@ -1,0 +1,164 @@
+namespace sangre_js
+
+// Tests for eval (docs/eval.md).
+
+test "eval: direct and indirect calls" {
+    assert run_out("console.log(typeof eval, eval.length)\nvar d = Object.getOwnPropertyDescriptor(globalThis, 'eval')\nconsole.log(d.writable, d.enumerable, d.configurable)") == "function 1\ntrue false true\n"
+    assert run_out("function f() { eval('var a = 1'); return a }\nconsole.log(f())\nfunction g() { (eval)('var b = 2'); return b }\nconsole.log(g())\nfunction h() { var c = 0; (0, eval)('var c = 3'); return c }\nconsole.log(h(), c)\nfunction k() { var d = 0; var e = eval; e('var d = 4'); return d }\nconsole.log(k(), d)") == "1\n2\n0 3\n0 4\n"
+    assert run_out("var n = 0\nconsole.log(eval('n = 5', n = 9), n, eval(7), eval())") == "5 5 7 undefined\n"
+}
+
+test "eval: sloppy leakage and strict isolation" {
+    assert run_out("function f() { eval('var x = 1; function fx() { return 2 }'); return x + fx() }\nconsole.log(f())") == "3\n"
+    assert run_out("function f() { 'use strict'; eval('var y = 1'); return typeof y }\nconsole.log(f())\nfunction g() { eval('\"use strict\"; var z = 1'); return typeof z }\nconsole.log(g())") == "undefined\nundefined\n"
+    assert run_out("function f(a = eval('var pv = 3')) { return pv }\nconsole.log(f())") == "3\n"
+}
+
+test "eval: indirect eval uses global scope and global this" {
+    assert run_out("function f() { return (0, eval)('this') === globalThis }\nconsole.log(f())\nfunction g() { (0, eval)('var gi = 1') }\ng()\nconsole.log(gi)") == "true\n1\n"
+    assert run_out("var o = { v: 5, m: function () { return [eval('this.v'), (0, eval)('this') === o] } }\nconsole.log(o.m().join(','))") == "5,false\n"
+}
+
+test "eval: this and arguments inside eval" {
+    assert run_out("function f() { 'use strict'; return eval('this') }\nconsole.log(f())\nfunction a(x) { return eval('arguments[0]') }\nconsole.log(a(7))\nfunction b(x) { var g = () => eval('arguments[0]'); return g() }\nconsole.log(b(8))") == "undefined\n7\n8\n"
+}
+
+test "eval: closures over eval scope" {
+    assert run_out("function f() { var get = eval('(function () { return later })'); var later = 4; return get() }\nconsole.log(f())\nfunction g() { var fn = eval('\"use strict\"; let s = 5; (function () { return s })'); return [fn(), typeof s] }\nconsole.log(g().join(','))") == "4\n5,undefined\n"
+}
+
+test "eval: lexical clash is a SyntaxError" {
+    assert run_out("function f() { let x = 1; try { eval('var x = 2') } catch (e) { console.log(e.name) } }\nf()\n{ let y = 1; try { eval('var y = 2') } catch (e) { console.log(e.name) } }\nfunction g() { let z = 1; try { eval('function z() {}') } catch (e) { console.log(e.name) } }\ng()\nfunction h() { let w = 1; eval('var w2 = 3'); console.log(w2) }\nh()") == "SyntaxError\nSyntaxError\nSyntaxError\n3\n"
+}
+
+test "eval: inside generators and async functions" {
+    assert run_out("function* g() { var a = 1; yield eval('a + 1'); yield eval('var b = 5'); yield b; yield eval(yield 'p') }\nvar it = g()\nvar out = [it.next().value, it.next().value, it.next().value, it.next().value, it.next(9).value]\nconsole.log(out.join(','))\nfunction* s() { yield eval(...['\"spread\"']) }\nconsole.log(s().next().value)\nasync function f() { return eval('6') }\nf().then(function (v) { console.log('async', v) })") == "2,,5,p,9\nspread\nasync 6\n"
+}
+
+test "eval: step limit abort inside eval" {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "t", limits: sangre_js.binding.Limits { steps_per_task: 3000 } })
+    let c = r.eval(mut h, "try { eval('while (true) {}') } catch (e) { console.log('caught') }", "t")
+    assert c is .Aborted(_)
+    assert r.aborted()
+    assert r.output() == []
+    let h2 = FakeHost.new_page()
+    let r2 = Realm.create_realm(mut h2, sangre_js.binding.RealmConfig { url: "t", limits: sangre_js.binding.Limits { steps_per_task: 100000 } })
+    let c2 = r2.eval(mut h2, "var n = 0; for (var i = 0; i < 10; i++) { eval('n += 1') } console.log(n)", "t")
+    assert c2 is .Value(_)
+    assert r2.output() == ["10"]
+    assert r2.steps_used() > 10
+}
+
+test "eval: closures from eval survive garbage collection" {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "t" })
+    r.set_gc_mode(2)
+    let src = "var f = eval('(function () { return [1, 2, 3].map(function (x) { return x + 1 }).join(\"-\") })')\nvar g = eval('\"use strict\"; let hidden = 40; (function () { return function () { return hidden + 2 } })()')\nvar cls = eval('class K { m() { return 9 } } (function () { return new K().m() })')\nfor (var i = 0; i < 100; i++) { eval('function junk' + i + '() { return ' + i + ' }') }\nfor (var j = 0; j < 30; j++) { new Function('return ' + j) }"
+    let c = r.eval(mut h, src, "t")
+    assert c is .Value(_)
+    let _ = r.collect(h)
+    let c2 = r.eval(mut h, "console.log(f(), g(), cls(), junk7())", "t")
+    assert c2 is .Value(_)
+    let _ = r.collect(h)
+    let c3 = r.eval(mut h, "console.log(f(), g())", "t")
+    assert c3 is .Value(_)
+    assert r.output() == ["2-3-4 42 9 7", "2-3-4 42"]
+    assert r.heap_stats().collections > 0
+}
+
+/// Finds function nodes by name.
+fn find_functions(prog: Program, id: u32, mut out: Vec<(str, u32)>) -> () {
+    match prog.node(id) {
+        .Function(f) | .FunctionExpr(f) => {
+            out.push((f.name.clone(), id))
+            for p in f.params {
+                find_functions(prog, p.pattern, mut out)
+                if p.default is .Some(d) { find_functions(prog, d, mut out) }
+            }
+            find_functions(prog, f.body, mut out)
+        },
+        .Program(s) | .Block(s) => { for x in s { find_functions(prog, x, mut out) } },
+        .VarDecl { decls, .. } => {
+            for d in decls { if d.init is .Some(i) { find_functions(prog, i, mut out) } }
+        },
+        .ExprStmt(e) => find_functions(prog, e, mut out),
+        .Return(e) => {
+            if e is .Some(x) { find_functions(prog, x, mut out) }
+        },
+        .Call { callee, args } => {
+            find_functions(prog, callee, mut out)
+            for a in args { find_functions(prog, a, mut out) }
+        },
+        _ => {},
+    }
+}
+
+fn scan_result(src: str, name: str) -> (bool, bool) fails { SyntaxError } {
+    let prog = parse(src)?
+    let found: Vec<(str, u32)> = []
+    find_functions(prog, prog.root, mut found)
+    for (n, id) in found {
+        if n == name { return (contains_direct_eval(prog, id), nested_in_sloppy_direct_eval(prog, id)) }
+    }
+    (false, false)
+}
+
+test "eval: VM scan helpers" {
+    let src = "function outer() { eval('1'); function inner() { return 1 } var g = function named() { return () => 2 } }\nfunction strictOuter() { 'use strict'; eval('1'); function inner2() {} }\nfunction arrowHost() { var a = () => eval('1'); function inner3() {} }\nfunction plain() { (0, eval)('1'); function inner4() {} }\nfunction paren() { (eval)('1'); function inner5() {} }"
+    assert scan_result(src, "outer")? == (true, false)
+    assert scan_result(src, "inner")? == (false, true)
+    assert scan_result(src, "named")? == (false, true)
+    assert scan_result(src, "strictOuter")? == (true, false)
+    assert scan_result(src, "inner2")? == (false, false)
+    assert scan_result(src, "arrowHost")? == (true, false)
+    assert scan_result(src, "inner3")? == (false, true)
+    assert scan_result(src, "plain")? == (false, false)
+    assert scan_result(src, "inner4")? == (false, false)
+    assert scan_result(src, "paren")? == (true, false)
+    assert scan_result(src, "inner5")? == (false, true)
+}
+
+/// Runs `src` with the bytecode VM enabled and returns its console output.
+priv fn run_out_vm(src: str) -> str {
+    let r = run_source_with_mode(src, .Vm)
+    let out = ""
+    for l in r.output {
+        out.push(l)
+        out.push("\n")
+    }
+    if !r.ok {
+        out.push("THROWS ")
+        out.push(r.error)
+    }
+    out
+}
+
+test "eval: VM mode gives the same results as the tree-walker" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("corpus/run/eval.js")?
+        let expected = std.sys.Fs.read_text("corpus/run/eval.expected")?
+        let t = run_source_with_mode(text, .Tree)
+        let v = run_source_with_mode(text, .Vm)
+        assert t.ok && v.ok
+        assert t.output.len() == v.output.len()
+        for i in 0..t.output.len() { assert t.output[i] == v.output[i] }
+        let joined = ""
+        for l in v.output {
+            joined.push(l)
+            joined.push("\n")
+        }
+        assert joined == expected
+    }
+    let cases: Vec<str> = [
+        "function outer(x) { eval('var x = 10'); function inner() { return x } var a = () => { function deep() { return x } return deep() }; return [inner(), a()] }\nconsole.log(outer(1))",
+        "function outer2(x) { 'use strict'; eval('var x = 10'); function inner() { return x } return inner() }\nconsole.log(outer2(1))",
+        "function f() { eval('var a = 1'); return a }\nconsole.log(f())\nfunction h() { var c = 0; (0, eval)('var c = 3'); return c }\nconsole.log(h(), c)",
+        "function f() { let x = 1; try { eval('var x = 2') } catch (e) { console.log(e.name) } }\nf()",
+        "function f() { var get = eval('(function () { return later })'); var later = 4; return get() }\nconsole.log(f())",
+        "function* g() { var a = 1; yield eval('a + 1'); yield eval('var b = 5'); yield b }\nvar it = g()\nconsole.log([it.next().value, it.next().value, it.next().value].join(','))",
+    ]
+    for c in cases {
+        assert run_out(c) == run_out_vm(c)
+    }
+}

@@ -1,12 +1,13 @@
-# eval: design (not implemented)
+# eval: design
 
-Status: proposal for review by JS Runtime, which owns call_user_ex, construct
-and the generator VM (gen_vm). Nothing here is implemented yet.
+Status: reviewed and approved by JS Runtime, which owns call_user_ex, construct
+and the generator VM (gen_vm), with the changes listed in section 8. Implemented
+in eval.blood.
 
 ## 1. The eval function
 
-Create a built-in function object eval on the global object, writable,
-non-configurable false, enumerable false. Its native implementation always
+Create a built-in function object eval on the global object, writable true,
+enumerable false, configurable true. Its native implementation always
 performs an indirect eval: it runs in global scope. Direct eval is decided at
 the call site, not inside the function.
 
@@ -23,12 +24,21 @@ Detection happens where calls are evaluated:
 - Tree walker: Interp.eval_call in expr.blood, before evaluating the callee as
   a value. If the callee node is Ident("eval") and the check above passes,
   evaluate the arguments and run PerformEval with direct = true.
-- Generator VM: the compiler emits Call for eval(...) like any call. Either
-  emit a distinct DirectEval opcode when the callee is the identifier eval, or
-  record a flag on the Call opcode. The runtime check that eval is the
-  built-in still happens at run time.
-- (eval)(...), eval?.(...), eval(...) with a comma expression, and calls
-  through a member such as window.eval are indirect.
+- Generator VM: the compiler emits Call for eval(...) like any call.   Record a flag on the existing Call opcode (and on CallSpread, for
+  eval(...spread)) when the callee is the identifier eval. No new opcode. The runtime check that eval is the built-in
+  still happens at run time, in the same helper the tree walker uses.
+- eval?.(...), (0, eval)(...), and calls through a member such as
+  window.eval are indirect.
+- (eval)(...) is direct: a parenthesized expression evaluates to the same
+  reference as the expression inside it, so the callee is still the identifier
+  reference eval. The original draft listed it as indirect, which is wrong.
+- eval(a, b) with extra arguments is still direct: every argument is evaluated,
+  then all but the first are ignored.
+- The callee name may be written with escapes (ev\u0061l) and still counts.
+- If the name eval resolves to a local binding whose value is the original
+  built-in eval, the call is still direct (the reference is not a property
+  reference and the value is %eval%). A local binding with any other value
+  makes it an ordinary call.
 
 Optional calls and super calls are never direct eval.
 
@@ -88,6 +98,9 @@ environments from function objects, so no new roots are needed.
 Eval code is stored as a new Program in rt.progs, like Function constructor
 code. Function objects created by eval record that program in their source
 field, so they keep working after eval returns.
+The collector frees programs that no live function, class initializer or
+generator state references, and always keeps the newest program. Closures
+created by eval code keep their eval program through that source field.
 
 ## 6. Generator VM and steps
 
@@ -102,8 +115,59 @@ field, so they keep working after eval returns.
   caller environment and strictness to a new PerformEval routine. Normal calls
   are unchanged.
 
+VM interplay (bytecode VM, stage 1):
+
+- A function containing direct eval (in its body or in nested arrows) stays on
+  the tree-walker.
+- Any function lexically nested inside a function containing sloppy direct
+  eval also falls back to the tree-walker, because sloppy eval can add var
+  bindings that shadow names seen by nested functions. Strict eval does not
+  need this, since its declarations stay in the eval's own scope.
+- The reserved VM Eval op stays unused until a later stage.
+- Helpers for this scan live in eval.blood: contains_direct_eval(prog, fn) and
+  nested_in_sloppy_direct_eval(prog, fn). They are syntactic: a call counts
+  when its callee is the bare identifier eval, whether or not eval is still
+  the built-in at run time.
+- The bytecode VM compiler (compile.blood) already refuses these functions
+  with its own scan, so no hook was added there. corpus/run/eval.js and the
+  eval unit cases give the same output with the VM on and off.
+
 ## 7. Tests
 
 Corpus cases for direct vs indirect, sloppy hoisting into the caller, strict
 isolation, global indirect eval, closures, and eval inside generators; then
 the test262 eval directories.
+
+## 8. Review changes and known gaps
+
+Approved review changes:
+
+1. The global eval property is writable true, enumerable false, configurable true.
+2. (0, eval)(...) is indirect; eval(a, b) with extra arguments is still direct.
+3. gen_vm uses a flag on the existing Call op, and the built-in check lives in
+   one runtime helper.
+4. VM interplay added to section 6.
+5. A function containing direct eval must create arguments. The engine creates
+   arguments for every non-arrow function today, and arguments.blood completes
+   it lazily on first read of the binding, so this already holds.
+6. Annex B function-in-block hoisting from eval code is not supported (below).
+
+Known gaps:
+
+- Annex B.3.3: in browsers, a sloppy function declaration inside a block, if
+  or switch in eval code also creates a var binding in the enclosing var
+  scope. sangre-js keeps block function declarations block-scoped everywhere,
+  so such a name is not visible outside its block after eval returns.
+- Annex B.3.5: in browsers, sloppy direct eval inside a catch block may add a
+  var with the same name as the catch parameter. sangre-js throws a
+  SyntaxError for that clash, as the normative rules without Annex B say.
+- Deletable eval bindings: vars created by eval inside a function can be
+  deleted with the delete operator in browsers. sangre-js keeps them
+  undeletable, like ordinary function vars.
+- Class field initializers and static blocks are recognized because they run
+  with the class constructor as the active function but with no new.target.
+  Direct eval there rejects `arguments` and `super()`.
+- Script-level "use strict" is not applied at run time by the engine (only
+  early errors and function directives are). Direct eval at the top level of a
+  strict script is therefore treated as sloppy unless the eval code itself is
+  strict. Functions with their own "use strict" and class code are detected.

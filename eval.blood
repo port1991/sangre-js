@@ -1,0 +1,721 @@
+namespace sangre_js
+
+// eval (ECMA-262 19.2.1): direct and indirect eval, PerformEval and
+// EvalDeclarationInstantiation. See docs/eval.md.
+
+/// Native id of the built-in eval function.
+pub const N_EVAL: u32 = 436
+
+/// Defines the global eval function: writable, not enumerable, configurable.
+pub fn Rt.install_eval(mut rt: Rt) {
+    let f = rt.native("eval", N_EVAL, 1, false)
+    rt.define(rt.global, "eval", Property { value: .Obj(f), writable: true, enumerable: false, configurable: true })
+}
+
+/// True when `v` is the original built-in eval function.
+pub fn Interp.is_builtin_eval(it: Interp, v: Value) -> bool {
+    if v is .Obj(o) {
+        if it.rt.objects[o.to_u64()].callable.clone() is .Some(.Native { id, .. }) { return id == N_EVAL }
+    }
+    false
+}
+
+/// True when `callee` is the identifier eval. Parentheses keep the
+/// identifier reference, so `(eval)(...)` and `((eval))(...)` are direct too.
+pub fn prog_is_eval_callee(prog: Program, callee: u32) -> bool {
+    if prog.node(callee) is .Ident(n) { return n == "eval" }
+    false
+}
+
+/// True when the callee node is the identifier eval.
+pub fn Interp.callee_is_eval_ident<H: sangre_js.binding.Host>(it: Interp, mut host: H, callee: u32) -> bool {
+    prog_is_eval_callee(it.rt.progs[it.src.to_u64()], callee)
+}
+
+/// Direct eval from a call site in environment `env`. Counts as a call for
+/// the depth limit.
+pub fn Interp.direct_eval<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>, env: u32) -> Value fails { Thrown } {
+    if args.is_empty() { return .Undefined }
+    it.rt.depth = it.rt.depth + 1
+    if it.rt.depth > it.rt.max_depth {
+        it.rt.depth = it.rt.depth - 1
+        fail it.throw_error(mut host, 2, "maximum call stack size exceeded")
+    }
+    let strict_caller = it.in_strict(mut host, env)
+    let r = try { it.perform_eval(mut host, args[0], strict_caller, true, env)? }
+    it.rt.depth = it.rt.depth - 1
+    match r {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
+}
+
+/// The built-in eval function, called indirectly. The depth is already
+/// counted by call_value.
+pub fn Interp.indirect_eval<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>) -> Value fails { Thrown } {
+    if args.is_empty() { return .Undefined }
+    it.perform_eval(mut host, args[0], false, false, it.rt.global_env)?
+}
+
+/// Finds the this-environment of `env`: the nearest environment with a this binding.
+priv fn Interp.eval_this_env(it: Interp, env: u32) -> Option<u32> {
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        if it.rt.envs[e.to_u64()].this_val is .Some(_) { return .Some(e) }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    .None
+}
+
+/// Private names visible from `env`.
+priv fn Interp.visible_priv_names(it: Interp, env: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = Option.Some(env)
+    while cur is .Some(e) {
+        for p in it.rt.envs[e.to_u64()].priv_names {
+            let seen = false
+            for n in out { if n == p.0 { seen = true } }
+            if !seen { out.push(p.0.clone()) }
+        }
+        cur = it.rt.envs[e.to_u64()].parent
+    }
+    out
+}
+
+/// PerformEval ( source, strictCaller, direct ).
+priv fn Interp.perform_eval<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, source: Value, strict_caller: bool, direct: bool, caller_env: u32) -> Value fails { Thrown } {
+    // HostGetCodeForEval returns objects unchanged, so only strings are evaluated.
+    let code = ""
+    if source is .Str(sid) { code = it.rt.s(sid).clone() } else { return source }
+
+    let ctx = EvalParseCtx {}
+    if direct {
+        ctx.strict = strict_caller
+        ctx.privs = it.visible_priv_names(caller_env)
+        if it.eval_this_env(caller_env) is .Some(te) {
+            ctx.new_target = true
+            ctx.super_prop = it.rt.envs[te.to_u64()].home_obj is .Some(_)
+            if it.rt.envs[te.to_u64()].active_fn is .Some(fo) {
+                if it.rt.objects[fo.to_u64()].callable.clone() is .Some(.User(u)) {
+                    ctx.super_call = u.derived
+                    // Field initializers and static blocks run with the class
+                    // constructor as the active function but no new.target.
+                    // Constructor bodies always have a new.target.
+                    if u.is_class_ctor && it.rt.envs[te.to_u64()].new_target is .Undefined {
+                        ctx.no_arguments = true
+                        ctx.super_call = false
+                    }
+                }
+            }
+        }
+    }
+    let parsed = try { parse_eval(code, ctx)? }
+    let prog = match parsed {
+        .Ok(p) => p,
+        .Err(e) => {
+            let m = SyntaxError.format(e)
+            if m.starts_with("SyntaxError: ") { m = m[13..m.len()].clone() }
+            fail Thrown { value: it.rt.make_error(3, m) }
+        },
+    }
+    let stmts = match prog.node(prog.root) {
+        .Program(s) => s,
+        _ => [],
+    }
+    if stmts.is_empty() { return .Undefined }
+    let strict_eval = (direct && strict_caller) || list_has_use_strict(prog, stmts)
+
+    it.rt.progs.push(prog)
+    let pid = (it.rt.progs.len() - 1).to_u32()
+    let saved = it.src
+    it.src = pid
+    let r = try { it.run_eval_program(mut host, stmts, strict_eval, direct, caller_env)? }
+    it.src = saved
+    match r {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
+}
+
+/// Sets up the eval scopes, instantiates declarations and runs the body.
+priv fn Interp.run_eval_program<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, strict_eval: bool, direct: bool, caller_env: u32) -> Value fails { Thrown } {
+    let outer_lex = if direct { caller_env } else { it.rt.global_env }
+    let lex = it.rt.new_env(.Some(outer_lex), false)
+    it.rt.envs[lex.to_u64()].strict = strict_eval
+    let venv = if strict_eval { lex } else if direct { it.var_env(mut host, caller_env) } else { it.rt.global_env }
+    it.eval_declaration_instantiation(mut host, stmts, venv, lex, strict_eval)?
+    let c = it.eval_list(mut host, stmts, lex)?
+    if c.kind != .Normal { fail it.throw_error(mut host, 3, "illegal break or continue statement") }
+    c.value
+}
+
+/// Top-level function declarations of a statement list, in source order.
+priv fn top_functions(prog: Program, stmts: Vec<u32>, mut out: Vec<u32>) {
+    for s in stmts {
+        if prog.node(s) is .Function(_) { out.push(s) }
+    }
+}
+
+/// Names declared lexically at the top level of a statement list.
+priv fn top_lexical_names(prog: Program, stmts: Vec<u32>, mut out: Vec<(str, bool)>) {
+    for s in stmts {
+        match prog.node(s) {
+            .ClassDecl(c) => out.push((c.name.clone(), false)),
+            .VarDecl { kind, decls } => {
+                if kind != .Var {
+                    for d in decls {
+                        let names: Vec<str> = []
+                        if d.name.is_empty() {
+                            pattern_bound_names(prog, d.target, mut names)
+                        } else {
+                            names.push(d.name.clone())
+                        }
+                        for n in names { out.push((n.clone(), kind == .Const)) }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn names_have(list: Vec<str>, n: str) -> bool {
+    for x in list { if x == n { return true } }
+    false
+}
+
+/// EvalDeclarationInstantiation.
+priv fn Interp.eval_declaration_instantiation<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, venv: u32, lex: u32, strict: bool) -> () fails { Thrown } {
+    let prog = it.rt.progs[it.src.to_u64()]
+    let global_vars = venv == it.rt.global_env
+    let var_names: Vec<str> = []
+    collect_vars(prog, stmts, mut var_names)
+    let top_fns: Vec<u32> = []
+    top_functions(prog, stmts, mut top_fns)
+    for fnode in top_fns {
+        if prog.node(fnode) is .Function(f) {
+            if !names_have(var_names, f.name) { var_names.push(f.name.clone()) }
+        }
+    }
+
+    if !strict {
+        if global_vars {
+            for name in var_names {
+                if it.rt.envs[it.rt.global_env.to_u64()].vars.contains(name) {
+                    let msg = "Identifier '"
+                    msg.push(name)
+                    msg.push("' has already been declared")
+                    fail it.throw_error(mut host, 3, msg)
+                }
+            }
+        }
+        // Lexical bindings between the eval's lexical scope and its var scope
+        // cannot be shadowed by hoisted vars.
+        let this_env = lex
+        while this_env != venv {
+            for name in var_names {
+                if it.rt.envs[this_env.to_u64()].vars.contains(name) {
+                    let msg = "Identifier '"
+                    msg.push(name)
+                    msg.push("' has already been declared")
+                    fail it.throw_error(mut host, 3, msg)
+                }
+            }
+            if it.rt.envs[this_env.to_u64()].parent is .Some(p) { this_env = p } else { break }
+        }
+        // Top-level lexical declarations of a sloppy function body live in the
+        // variable environment itself, recorded under hidden names by hoist.
+        if !global_vars {
+            for name in var_names {
+                let hidden = "\0lex:"
+                hidden.push(name)
+                if it.rt.envs[venv.to_u64()].vars.contains(hidden) {
+                    let msg = "Identifier '"
+                    msg.push(name)
+                    msg.push("' has already been declared")
+                    fail it.throw_error(mut host, 3, msg)
+                }
+            }
+        }
+    }
+
+    let fns: Vec<u32> = []
+    top_functions(prog, stmts, mut fns)
+    let funcs_to_init: Vec<u32> = []
+    let declared_funcs: Vec<str> = []
+    let i = fns.len()
+    while i > 0 {
+        i = i - 1
+        let fname = match prog.node(fns[i]) {
+            .Function(f) => f.name.clone(),
+            _ => "",
+        }
+        if !names_have(declared_funcs, fname) {
+            if global_vars {
+                if !it.can_declare_global_function(fname) { fail it.type_error(mut host, "cannot declare function") }
+            }
+            declared_funcs.push(fname)
+            funcs_to_init.push(fns[i])
+        }
+    }
+    // funcs_to_init is in reverse order; instantiate from the end.
+    let declared_vars: Vec<str> = []
+    for name in var_names {
+        if !names_have(declared_funcs, name) {
+            if global_vars {
+                if !it.rt.has_own(it.rt.global, name) && !it.rt.objects[it.rt.global.to_u64()].extensible {
+                    fail it.type_error(mut host, "cannot declare variable")
+                }
+            }
+            if !names_have(declared_vars, name) { declared_vars.push(name.clone()) }
+        }
+    }
+
+    // Lexical declarations go into the fresh lexical environment.
+    let lex_names: Vec<(str, bool)> = []
+    top_lexical_names(prog, stmts, mut lex_names)
+    for (n, is_const) in lex_names {
+        it.create_binding(mut host, lex, n, if is_const { .ConstUninit } else { .LexicalUninit }, .Undefined)
+    }
+
+    let k = funcs_to_init.len()
+    while k > 0 {
+        k = k - 1
+        let fnode = funcs_to_init[k]
+        let fname = match prog.node(fnode) {
+            .Function(f) => f.name.clone(),
+            _ => "",
+        }
+        let fv = it.make_function(mut host, fnode, lex, fname)
+        if global_vars {
+            it.create_global_function_binding(mut host, fname, fv)
+        } else if !it.rt.envs[venv.to_u64()].vars.contains(fname) {
+            it.create_binding(mut host, venv, fname, .Mutable, fv)
+        } else {
+            let b = it.rt.envs[venv.to_u64()].vars.get_view(fname)
+            let mutable = if b is .Some(bb) { bb.mutable } else { true }
+            let _ = it.rt.envs[venv.to_u64()].vars.insert(fname.clone(), Binding { value: fv, mutable, initialized: true })
+        }
+    }
+
+    for name in declared_vars {
+        if global_vars {
+            if !it.rt.has_own(it.rt.global, name) && it.rt.objects[it.rt.global.to_u64()].extensible {
+                it.rt.define(it.rt.global, name, Property { value: .Undefined, writable: true, enumerable: true, configurable: true })
+            }
+        } else if !it.rt.envs[venv.to_u64()].vars.contains(name) {
+            it.create_binding(mut host, venv, name, .Mutable, .Undefined)
+        }
+    }
+}
+
+priv fn Interp.can_declare_global_function(it: Interp, name: str) -> bool {
+    if it.rt.own(it.rt.global, name) is .Some(p) {
+        if p.configurable { return true }
+        if p.kind == .Data && p.writable && p.enumerable { return true }
+        return false
+    }
+    it.rt.objects[it.rt.global.to_u64()].extensible
+}
+
+priv fn Interp.create_global_function_binding<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, name: str, fv: Value) {
+    if it.rt.own(it.rt.global, name) is .Some(p) {
+        if !p.configurable {
+            it.rt.put_own(it.rt.global, name, fv)
+            return
+        }
+    }
+    it.rt.define(it.rt.global, name, Property { value: fv, writable: true, enumerable: true, configurable: true })
+}
+
+// ------------------------------------------------------------ VM scan
+//
+// Helpers for the bytecode VM (docs/eval.md section 6). Both are syntactic:
+// a call counts as direct eval when its callee is the bare identifier eval.
+
+/// True when the subtree `id` contains a direct eval call. Function bodies
+/// other than arrows are not entered.
+priv fn scan_direct_eval(prog: Program, id: u32) -> bool {
+    match prog.node(id) {
+        .Call { callee, args } => {
+            if prog_is_eval_callee(prog, callee) { return true }
+            if scan_direct_eval(prog, callee) { return true }
+            for a in args { if scan_direct_eval(prog, a) { return true } }
+            false
+        },
+        .Function(f) | .FunctionExpr(f) => {
+            if !f.arrow { return false }
+            for p in f.params {
+                if scan_direct_eval(prog, p.pattern) { return true }
+                if p.default is .Some(d) && scan_direct_eval(prog, d) { return true }
+            }
+            scan_direct_eval(prog, f.body)
+        },
+        .Program(s) | .Block(s) => {
+            for x in s { if scan_direct_eval(prog, x) { return true } }
+            false
+        },
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                if d.target != 0 && scan_direct_eval(prog, d.target) { return true }
+                if d.init is .Some(i) && scan_direct_eval(prog, i) { return true }
+            }
+            false
+        },
+        .Return(e) => e is .Some(x) && scan_direct_eval(prog, x),
+        .If { cond, cons, alt } => scan_direct_eval(prog, cond) || scan_direct_eval(prog, cons) || (alt is .Some(a) && scan_direct_eval(prog, a)),
+        .While { cond, body } | .DoWhile { body, cond } => scan_direct_eval(prog, cond) || scan_direct_eval(prog, body),
+        .For { init, cond, update, body } => {
+            if init is .Some(i) && scan_direct_eval(prog, i) { return true }
+            if cond is .Some(c) && scan_direct_eval(prog, c) { return true }
+            if update is .Some(u) && scan_direct_eval(prog, u) { return true }
+            scan_direct_eval(prog, body)
+        },
+        .ForIn { left, right, body, .. } => scan_direct_eval(prog, left) || scan_direct_eval(prog, right) || scan_direct_eval(prog, body),
+        .Throw(e) | .ExprStmt(e) | .Unary { arg: e, .. } | .Update { arg: e, .. } | .Spread(e) | .Await(e) => scan_direct_eval(prog, e),
+        .Try { block, catch_param, catch_body, finally_body } => {
+            if scan_direct_eval(prog, block) { return true }
+            if catch_param is .Some(c) && scan_direct_eval(prog, c) { return true }
+            if catch_body is .Some(c) && scan_direct_eval(prog, c) { return true }
+            finally_body is .Some(f) && scan_direct_eval(prog, f)
+        },
+        .Switch { cond, cases } => {
+            if scan_direct_eval(prog, cond) { return true }
+            for c in cases {
+                if c.cond is .Some(x) && scan_direct_eval(prog, x) { return true }
+                for s in c.body { if scan_direct_eval(prog, s) { return true } }
+            }
+            false
+        },
+        .Labeled { body, .. } => scan_direct_eval(prog, body),
+        .Template { exprs, .. } => {
+            for e in exprs { if scan_direct_eval(prog, e) { return true } }
+            false
+        },
+        .TaggedTemplate { tag, template } => scan_direct_eval(prog, tag) || scan_direct_eval(prog, template),
+        .Array(items) => {
+            for it in items { if it is .Some(e) && scan_direct_eval(prog, e) { return true } }
+            false
+        },
+        .Object(props) => {
+            for p in props {
+                if p.computed && scan_direct_eval(prog, p.key_expr) { return true }
+                if scan_direct_eval(prog, p.value) { return true }
+            }
+            false
+        },
+        .Binary { left, right, .. } | .Assign { target: left, value: right, .. } => scan_direct_eval(prog, left) || scan_direct_eval(prog, right),
+        .Cond { cond, cons, alt } => scan_direct_eval(prog, cond) || scan_direct_eval(prog, cons) || scan_direct_eval(prog, alt),
+        .Member { object, property, computed } => scan_direct_eval(prog, object) || (computed && scan_direct_eval(prog, property)),
+        .PrivateIn { right, .. } => scan_direct_eval(prog, right),
+        .New { callee, args } => {
+            if scan_direct_eval(prog, callee) { return true }
+            for a in args { if scan_direct_eval(prog, a) { return true } }
+            false
+        },
+        .Seq(items) => {
+            for e in items { if scan_direct_eval(prog, e) { return true } }
+            false
+        },
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) {
+                    if scan_direct_eval(prog, el.target) { return true }
+                    if el.default is .Some(d) && scan_direct_eval(prog, d) { return true }
+                }
+            }
+            false
+        },
+        .PatObject(props) => {
+            for p in props {
+                if p.computed && scan_direct_eval(prog, p.key_expr) { return true }
+                if scan_direct_eval(prog, p.target) { return true }
+                if p.default is .Some(d) && scan_direct_eval(prog, d) { return true }
+            }
+            false
+        },
+        .ClassDecl(c) | .ClassExpr(c) => {
+            // Class bodies are strict and separate scopes; arrows inside them
+            // belong to the class element functions, which are not entered.
+            if c.super_class is .Some(sc) { return scan_direct_eval(prog, sc) }
+            false
+        },
+        .Yield { arg, .. } => arg is .Some(a) && scan_direct_eval(prog, a),
+        _ => false,
+    }
+}
+
+/// True when the function node `fn_node` contains a direct eval call in its
+/// body, its parameter defaults, or nested arrows.
+pub fn contains_direct_eval(prog: Program, fn_node: u32) -> bool {
+    let f = match prog.node(fn_node) {
+        .Function(g) | .FunctionExpr(g) => g,
+        _ => return false,
+    }
+    for p in f.params {
+        if scan_direct_eval(prog, p.pattern) { return true }
+        if p.default is .Some(d) && scan_direct_eval(prog, d) { return true }
+    }
+    scan_direct_eval(prog, f.body)
+}
+
+/// True when function `f` is sloppy and contains direct eval, so sloppy eval
+/// can add var bindings to its scope.
+priv fn sloppy_with_direct_eval(prog: Program, id: u32, outer_strict: bool) -> bool {
+    let f = match prog.node(id) {
+        .Function(g) | .FunctionExpr(g) => g,
+        _ => return false,
+    }
+    if f.strict || outer_strict { return false }
+    contains_direct_eval(prog, id)
+}
+
+priv fn fn_is_strict(prog: Program, id: u32, outer_strict: bool) -> bool {
+    match prog.node(id) {
+        .Function(g) | .FunctionExpr(g) => g.strict || outer_strict,
+        _ => outer_strict,
+    }
+}
+
+/// Walks looking for `target`. `inside` is true when some enclosing function
+/// is sloppy and contains direct eval. `strict` is the strictness of the
+/// enclosing code. Returns 1 if found and nested, 0 if found and not, -1 if
+/// not found.
+priv fn scan_nested(prog: Program, id: u32, target: u32, inside: bool, strict: bool) -> i64 {
+    if id == target {
+        if prog.node(id) is .Function(_) | .FunctionExpr(_) {
+            return if inside { 1 } else { 0 }
+        }
+    }
+    match prog.node(id) {
+        .Function(f) | .FunctionExpr(f) => {
+            let s = f.strict || strict
+            let inner = inside || sloppy_with_direct_eval(prog, id, strict)
+            for p in f.params {
+                let r = scan_nested(prog, p.pattern, target, inner, s)
+                if r >= 0 { return r }
+                if p.default is .Some(d) {
+                    let r2 = scan_nested(prog, d, target, inner, s)
+                    if r2 >= 0 { return r2 }
+                }
+            }
+            scan_nested(prog, f.body, target, inner, s)
+        },
+        .Program(s) | .Block(s) => {
+            for x in s {
+                let r = scan_nested(prog, x, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            -1
+        },
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                if d.target != 0 {
+                    let r = scan_nested(prog, d.target, target, inside, strict)
+                    if r >= 0 { return r }
+                }
+                if d.init is .Some(i) {
+                    let r = scan_nested(prog, i, target, inside, strict)
+                    if r >= 0 { return r }
+                }
+            }
+            -1
+        },
+        .Return(e) => {
+            if e is .Some(x) { return scan_nested(prog, x, target, inside, strict) }
+            -1
+        },
+        .If { cond, cons, alt } => {
+            let r = scan_nested(prog, cond, target, inside, strict)
+            if r >= 0 { return r }
+            let r2 = scan_nested(prog, cons, target, inside, strict)
+            if r2 >= 0 { return r2 }
+            if alt is .Some(a) { return scan_nested(prog, a, target, inside, strict) }
+            -1
+        },
+        .While { cond, body } | .DoWhile { body, cond } => {
+            let r = scan_nested(prog, cond, target, inside, strict)
+            if r >= 0 { return r }
+            scan_nested(prog, body, target, inside, strict)
+        },
+        .For { init, cond, update, body } => {
+            if init is .Some(i) {
+                let r = scan_nested(prog, i, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            if cond is .Some(c) {
+                let r = scan_nested(prog, c, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            if update is .Some(u) {
+                let r = scan_nested(prog, u, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            scan_nested(prog, body, target, inside, strict)
+        },
+        .ForIn { left, right, body, .. } => {
+            let r = scan_nested(prog, left, target, inside, strict)
+            if r >= 0 { return r }
+            let r2 = scan_nested(prog, right, target, inside, strict)
+            if r2 >= 0 { return r2 }
+            scan_nested(prog, body, target, inside, strict)
+        },
+        .Throw(e) | .ExprStmt(e) | .Unary { arg: e, .. } | .Update { arg: e, .. } | .Spread(e) | .Await(e) => scan_nested(prog, e, target, inside, strict),
+        .Try { block, catch_param, catch_body, finally_body } => {
+            let r = scan_nested(prog, block, target, inside, strict)
+            if r >= 0 { return r }
+            if catch_param is .Some(c) {
+                let r1 = scan_nested(prog, c, target, inside, strict)
+                if r1 >= 0 { return r1 }
+            }
+            if catch_body is .Some(c) {
+                let r2 = scan_nested(prog, c, target, inside, strict)
+                if r2 >= 0 { return r2 }
+            }
+            if finally_body is .Some(f) { return scan_nested(prog, f, target, inside, strict) }
+            -1
+        },
+        .Switch { cond, cases } => {
+            let r = scan_nested(prog, cond, target, inside, strict)
+            if r >= 0 { return r }
+            for c in cases {
+                if c.cond is .Some(x) {
+                    let r1 = scan_nested(prog, x, target, inside, strict)
+                    if r1 >= 0 { return r1 }
+                }
+                for s in c.body {
+                    let r2 = scan_nested(prog, s, target, inside, strict)
+                    if r2 >= 0 { return r2 }
+                }
+            }
+            -1
+        },
+        .Labeled { body, .. } => scan_nested(prog, body, target, inside, strict),
+        .Template { exprs, .. } => {
+            for e in exprs {
+                let r = scan_nested(prog, e, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            -1
+        },
+        .TaggedTemplate { tag, template } => {
+            let r = scan_nested(prog, tag, target, inside, strict)
+            if r >= 0 { return r }
+            scan_nested(prog, template, target, inside, strict)
+        },
+        .Array(items) => {
+            for x in items {
+                if x is .Some(e) {
+                    let r = scan_nested(prog, e, target, inside, strict)
+                    if r >= 0 { return r }
+                }
+            }
+            -1
+        },
+        .Object(props) => {
+            for p in props {
+                if p.computed {
+                    let r = scan_nested(prog, p.key_expr, target, inside, strict)
+                    if r >= 0 { return r }
+                }
+                let r2 = scan_nested(prog, p.value, target, inside, strict)
+                if r2 >= 0 { return r2 }
+            }
+            -1
+        },
+        .Binary { left, right, .. } | .Assign { target: left, value: right, .. } => {
+            let r = scan_nested(prog, left, target, inside, strict)
+            if r >= 0 { return r }
+            scan_nested(prog, right, target, inside, strict)
+        },
+        .Cond { cond, cons, alt } => {
+            let r = scan_nested(prog, cond, target, inside, strict)
+            if r >= 0 { return r }
+            let r2 = scan_nested(prog, cons, target, inside, strict)
+            if r2 >= 0 { return r2 }
+            scan_nested(prog, alt, target, inside, strict)
+        },
+        .Member { object, property, computed } => {
+            let r = scan_nested(prog, object, target, inside, strict)
+            if r >= 0 { return r }
+            if computed { return scan_nested(prog, property, target, inside, strict) }
+            -1
+        },
+        .PrivateIn { right, .. } => scan_nested(prog, right, target, inside, strict),
+        .Call { callee, args } | .New { callee, args } => {
+            let r = scan_nested(prog, callee, target, inside, strict)
+            if r >= 0 { return r }
+            for a in args {
+                let r2 = scan_nested(prog, a, target, inside, strict)
+                if r2 >= 0 { return r2 }
+            }
+            -1
+        },
+        .Seq(items) => {
+            for e in items {
+                let r = scan_nested(prog, e, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            -1
+        },
+        .PatArray(elems) => {
+            for e in elems {
+                if e is .Some(el) {
+                    let r = scan_nested(prog, el.target, target, inside, strict)
+                    if r >= 0 { return r }
+                    if el.default is .Some(d) {
+                        let r2 = scan_nested(prog, d, target, inside, strict)
+                        if r2 >= 0 { return r2 }
+                    }
+                }
+            }
+            -1
+        },
+        .PatObject(props) => {
+            for p in props {
+                if p.computed {
+                    let r = scan_nested(prog, p.key_expr, target, inside, strict)
+                    if r >= 0 { return r }
+                }
+                let r2 = scan_nested(prog, p.target, target, inside, strict)
+                if r2 >= 0 { return r2 }
+                if p.default is .Some(d) {
+                    let r3 = scan_nested(prog, d, target, inside, strict)
+                    if r3 >= 0 { return r3 }
+                }
+            }
+            -1
+        },
+        .ClassDecl(c) | .ClassExpr(c) => {
+            if c.super_class is .Some(sc) {
+                let r = scan_nested(prog, sc, target, inside, strict)
+                if r >= 0 { return r }
+            }
+            for el in c.body {
+                if el.computed {
+                    let r = scan_nested(prog, el.key_expr, target, inside, strict)
+                    if r >= 0 { return r }
+                }
+                // Class element functions are strict.
+                let r2 = scan_nested(prog, el.value, target, inside, true)
+                if r2 >= 0 { return r2 }
+            }
+            -1
+        },
+        .Yield { arg, .. } => {
+            if arg is .Some(a) { return scan_nested(prog, a, target, inside, strict) }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+/// True when the function node `fn_node` is lexically nested inside a
+/// function that is sloppy and contains direct eval.
+pub fn nested_in_sloppy_direct_eval(prog: Program, fn_node: u32) -> bool {
+    let strict = list_has_use_strict(prog, match prog.node(prog.root) {
+        .Program(s) => s,
+        _ => [],
+    })
+    scan_nested(prog, prog.root, fn_node, false, strict) == 1
+}

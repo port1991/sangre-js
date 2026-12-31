@@ -3,6 +3,7 @@ namespace sangre_js
 pub fn Interp.call_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, fo: u32, this_val: Value, args: Vec<Value>, construct: bool) -> Value fails { Thrown } {
     if id == 0 { return .Undefined }
     if id == 435 { return it.string_raw(mut host, args)? }
+    if id == N_EVAL { return it.indirect_eval(mut host, args)? }
     if id == 434 { fail it.type_error(mut host, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them") }
     if id == N_BOUND {
         if it.rt.objects[fo.to_u64()].bound is .Some((target, bt, ba)) {
