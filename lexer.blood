@@ -58,6 +58,10 @@ pub struct Token {
     pub newline_before: bool = false,
     /// True when an identifier spelling contains a unicode escape.
     pub escaped: bool = false,
+    /// True for a string literal containing a legacy octal (\1, \01) or
+    /// non-octal decimal (\8, \9) escape, or a legacy octal/decimal literal
+    /// (012, 08). These are Syntax Errors in strict code.
+    pub legacy: bool = false,
 }
 
 pub struct Lexer {
@@ -68,6 +72,8 @@ pub struct Lexer {
     newline: bool = false,
     /// Brace depth of each open template substitution, innermost last.
     template_braces: Vec<u64> = [],
+    /// Set while scanning a string that contains a legacy escape.
+    legacy_escape: bool = false,
     /// True when '/' at the current position starts a regular expression literal.
     allow_regex: bool = true,
     prev_kind: TokenKind = .Eof,
@@ -124,15 +130,13 @@ priv fn hex_value(c: u32) -> u64 {
 priv fn is_ident_start(c: u32) -> bool {
     if c == '_' || c == '$' { return true }
     if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
-    if c == 0x1885 || c == 0x1886 || c == 0x2118 || c == 0x212e || c == 0x309b || c == 0x309c { return true }
-    std.text.is_alphabetic(as_char(c))
+    unicode_id_start(c)
 }
 
 priv fn is_ident_part(c: u32) -> bool {
-    if is_ident_start(c) || is_digit(c) || c == 0x200c || c == 0x200d { return true }
-    if c < 128 { return false }
-    if c == 0x00b7 || c == 0x0387 || (c >= 0x1369 && c <= 0x1371) || c == 0x19da || c == 0x30fb || c == 0xff65 { return true }
-    std.text.is_alphanumeric(as_char(c))
+    if c == '_' || c == '$' || c == 0x200c || c == 0x200d { return true }
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+    unicode_id_continue(c)
 }
 
 pub fn is_reserved_word(s: str) -> bool {
@@ -298,16 +302,20 @@ priv fn Lexer.read_escape_mode(mut l: Lexer, template: bool) -> u32 fails { Synt
             if !is_digit(l.peek()) { 0 } else if template {
                 let _ = l.read_legacy_octal(0)
                 0x110001
-            } else { l.read_legacy_octal(0) }
+            } else {
+                l.legacy_escape = true
+                l.read_legacy_octal(0)
+            }
         },
-        '8' => { if template { 0x110001 } else { fail l.error("invalid escape sequence") } },
-        '9' => { if template { 0x110001 } else { fail l.error("invalid escape sequence") } },
+        '8' => { if template { 0x110001 } else { l.legacy_escape = true; '8' } },
+        '9' => { if template { 0x110001 } else { l.legacy_escape = true; '9' } },
         _ => {
             if c >= '1' && c <= '7' {
                 if template {
                     let _ = l.read_legacy_octal((c - '0').to_u64())
                     0x110001
                 } else {
+                    l.legacy_escape = true
                     l.read_legacy_octal((c - '0').to_u64())
                 }
             } else {
@@ -413,6 +421,7 @@ priv fn Lexer.scan_string(mut l: Lexer) -> Token fails { SyntaxError } {
     let sc = l.col
     let quote = l.advance()
     let value = ""
+    l.legacy_escape = false
     loop {
         if l.at_end() { fail l.error_at("unterminated string literal", sl, sc) }
         let c = l.peek()
@@ -434,7 +443,9 @@ priv fn Lexer.scan_string(mut l: Lexer) -> Token fails { SyntaxError } {
             push_code_point(mut value, c)
         }
     }
-    Token { kind: .Str, text: l.src[start..l.pos].clone(), value: move value }
+    let legacy = l.legacy_escape
+    l.legacy_escape = false
+    Token { kind: .Str, text: l.src[start..l.pos].clone(), value: move value, legacy }
 }
 
 // ---------------------------------------------------------------- templates
@@ -550,6 +561,7 @@ priv fn Lexer.scan_number(mut l: Lexer) -> Token fails { SyntaxError } {
                 if octal {
                     value = v
                     if l.peek() == '.' || l.byte_at(0) == 'e' || l.byte_at(0) == 'E' { fail l.error("legacy octal literal cannot have a fraction or exponent") }
+                    l.legacy_escape = true
                     return l.finish_number(start, value)?
                 }
                 let digits = ""
@@ -557,6 +569,7 @@ priv fn Lexer.scan_number(mut l: Lexer) -> Token fails { SyntaxError } {
                 let raw = l.src[start..l.pos].clone()
                 value = std.num.parse_f64(raw) ?? 0.0
                 let _ = digits
+                l.legacy_escape = true
                 return l.finish_number(start, value)?
             }
             if l.peek() == '_' { fail l.error("separator not allowed after leading zero") }
@@ -619,7 +632,9 @@ priv fn Lexer.finish_number(mut l: Lexer, start: u64, value: f64) -> Token fails
             fail l.error("identifier starts immediately after numeric literal")
         }
     }
-    Token { kind: .Number, text: l.src[start..l.pos].clone(), number: value }
+    let legacy = l.legacy_escape
+    l.legacy_escape = false
+    Token { kind: .Number, text: l.src[start..l.pos].clone(), number: value, legacy }
 }
 
 // ---------------------------------------------------------------- punctuators

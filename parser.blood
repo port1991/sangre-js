@@ -38,6 +38,12 @@ pub struct Parser {
     in_static_block: bool = false,
     /// Template nodes with an invalid escape; only allowed as tagged templates.
     invalid_templates: Vec<u32> = [],
+    /// Token indices of legacy octal/decimal literals and escapes.
+    legacy_tokens: Vec<u64> = [],
+    /// Strictness of the enclosing code (inherited by nested functions).
+    strict_ctx: bool = false,
+    /// Nodes that were directly wrapped in parentheses.
+    paren_nodes: Vec<u32> = [],
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -92,6 +98,7 @@ priv fn Parser.is_eof(p: Parser) -> bool { p.kind() == .Eof }
 
 priv fn Parser.next(mut p: Parser) -> Token {
     let t = p.cur()
+    if t.legacy { p.legacy_tokens.push(p.pos) }
     if p.pos + 1 < p.toks.len() { p.pos = p.pos + 1 }
     t
 }
@@ -665,6 +672,7 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
                 let e = p.expression()?
                 p.no_in = saved
                 p.expect_punct(")")?
+                p.paren_nodes.push(e)
                 return e
             }
             if t.text == "[" { return p.array_literal()? }
@@ -882,6 +890,8 @@ priv fn Parser.object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
 
 /// Parses parameters in parentheses and the body. The 'function' keyword is consumed.
 priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u32 fails { SyntaxError } {
+    let fn_start = p.pos
+    let outer_strict = p.strict_ctx
     let name = ""
     let is_gen = p.eat_punct("*")
     if p.kind() == .Ident {
@@ -928,6 +938,7 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
     p.allow_super_call = false
     p.in_generator = is_gen
     p.in_async = is_async
+    p.strict_ctx = outer_strict || p.in_class > 0 || p.block_has_use_strict(p.pos)
     let body_start = p.pos
     let body = p.block()?
     p.in_generator = saved_gen
@@ -944,6 +955,8 @@ priv fn Parser.function_rest(mut p: Parser, is_expr: bool, is_async: bool) -> u3
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
     let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
+    p.strict_ctx = outer_strict
+    if is_strict || outer_strict { p.check_legacy(fn_start)? }
     let f = Func { name, params: move params, body, strict: is_strict, is_generator: is_gen, is_async }
     if is_expr { return p.add(.FunctionExpr(f)) }
     p.add(.Function(f))
@@ -958,6 +971,8 @@ priv fn Parser.method_function_with(mut p: Parser, super_prop: bool, super_call:
 }
 
 priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: bool, is_gen: bool, is_async: bool) -> u32 fails { SyntaxError } {
+    let fn_start = p.pos
+    let outer_strict = p.strict_ctx
     let saved_sp = p.allow_super_prop
     let saved_sc = p.allow_super_call
     let saved_gen = p.in_generator
@@ -986,6 +1001,7 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
     p.label_on_loop = []
     p.in_generator = is_gen
     p.in_async = is_async
+    p.strict_ctx = outer_strict || p.in_class > 0 || p.block_has_use_strict(p.pos)
     let body_start = p.pos
     let body = p.block()?
     p.in_generator = saved_gen
@@ -1002,6 +1018,8 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
     p.functions = p.functions - 1
     p.check_strict_params(params, body)?
     let is_strict = p.in_class > 0 || p.block_has_use_strict(body_start)
+    p.strict_ctx = outer_strict
+    if is_strict || outer_strict { p.check_legacy(fn_start)? }
     p.add(.FunctionExpr(Func { name: "", params: move params, body, is_method: true, strict: is_strict, is_generator: is_gen, is_async }))
 }
 
@@ -1039,6 +1057,8 @@ priv fn Parser.check_params(p: Parser, params: Vec<Param>) -> () fails { SyntaxE
 }
 
 priv fn Parser.arrow_function_with(mut p: Parser, is_async: bool) -> u32 fails { SyntaxError } {
+    let fn_start = p.pos
+    let outer_strict = p.strict_ctx
     let saved_gen = p.in_generator
     let saved_async = p.in_async
     let saved_gp = p.in_gen_params
@@ -1071,6 +1091,7 @@ priv fn Parser.arrow_function_with(mut p: Parser, is_async: bool) -> u32 fails {
     if saved_sb { p.in_field_init = true }
     p.in_static_block = false
     let expression_body = !p.is_punct("{")
+    p.strict_ctx = outer_strict || p.in_class > 0 || (!expression_body && p.block_has_use_strict(p.pos))
     let body_start = p.pos
     let body = if expression_body { p.assignment()? } else { p.block()? }
     p.in_generator = saved_gen
@@ -1088,6 +1109,8 @@ priv fn Parser.arrow_function_with(mut p: Parser, is_async: bool) -> u32 fails {
     p.check_duplicate_names(anames)?
     if !expression_body { p.check_strict_params(params, body)? }
     let is_strict = p.in_class > 0 || (!expression_body && p.block_has_use_strict(body_start))
+    p.strict_ctx = outer_strict
+    if is_strict || outer_strict { p.check_legacy(fn_start)? }
     p.add(.FunctionExpr(Func { params: move params, body, arrow: true, expression_body, strict: is_strict, is_async }))
 }
 
@@ -1470,6 +1493,7 @@ pub fn parse_with_privs(src: str, outer_privs: Vec<str>) -> Program fails { Synt
     if p.has_cover(root) { fail p.error("invalid shorthand property initializer") }
     p.validate_priv_names(root, outer_privs)?
     if !p.invalid_templates.is_empty() { fail p.error("invalid escape sequence in untagged template literal") }
+    if p.list_tokens_use_strict() { p.check_legacy(0)? }
     let prog = Program { nodes: move p.nodes, root }
     check_early_errors(prog, false)?
     prog
@@ -1680,13 +1704,29 @@ priv fn Parser.is_literal_pattern(p: Parser, id: u32) -> bool {
     }
 }
 
+priv fn Parser.is_paren_node(p: Parser, id: u32) -> bool {
+    for x in p.paren_nodes { if x == id { return true } }
+    false
+}
+
+/// Parenthesized array/object patterns and parenthesized assignments are not
+/// valid destructuring targets.
+priv fn Parser.check_pattern_parens(p: Parser, e: u32) -> () fails { SyntaxError } {
+    if !p.is_paren_node(e) { return }
+    let n = p.nodes[e.to_u64()].clone()
+    if n is .Array(_) || n is .Object(_) || n is .PatArray(_) || n is .PatObject(_) || n is .Assign { .. } {
+        fail p.error("invalid destructuring assignment target")
+    }
+}
+
 /// Converts an assignment target expression into a pattern node, checking that
 /// it is a valid destructuring assignment target. Identifiers and member
 /// expressions are returned unchanged.
 priv fn Parser.to_assign_pattern(mut p: Parser, id: u32) -> u32 fails { SyntaxError } {
     let n = p.nodes[id.to_u64()].clone()
     match n {
-        .Ident(_) | .Member { .. } | .PrivateMember { .. } => id,
+        // Patterns already refined when parsed as assignment targets.
+        .Ident(_) | .Member { .. } | .PrivateMember { .. } | .PatArray(_) | .PatObject(_) => id,
         .Array(items) => p.array_assign_pattern(items)?,
         .Object(props) => p.object_assign_pattern(props)?,
         _ => fail p.error("invalid destructuring assignment target"),
@@ -1709,11 +1749,14 @@ priv fn Parser.array_assign_pattern(mut p: Parser, items: Vec<Option<u32>>) -> u
             let en = p.nodes[e.to_u64()].clone()
             if en is .Spread(inner) {
                 if i + 1 != items.len() { fail p.error("rest element must be last in an array pattern") }
+                p.check_pattern_parens(inner)?
                 let target = p.to_assign_pattern(inner)?
                 elems.push(.Some(ArrayElem { target, rest: true }))
                 continue
             }
+            p.check_pattern_parens(e)?
             let (t, d) = p.split_default(e)
+            p.check_pattern_parens(t)?
             let target = p.to_assign_pattern(t)?
             elems.push(.Some(ArrayElem { target, default: d }))
         } else {
@@ -1741,11 +1784,16 @@ priv fn Parser.object_assign_pattern(mut p: Parser, props: Vec<Prop>) -> u32 fai
             }
         }
         if pr.kind != .Init { fail p.error("invalid destructuring assignment target") }
+        if pr.shorthand && p.in_generator && pr.key == "yield" {
+            fail p.error("'yield' is not allowed as a destructuring target in a generator")
+        }
         if pr.cover {
             elems.push(ObjElem { key: pr.key.clone(), target: p.add(.PatIdent(pr.key.clone())), default: .Some(pr.value), shorthand: true })
             continue
         }
+        p.check_pattern_parens(pr.value)?
         let (t, d) = p.split_default(pr.value)
+        p.check_pattern_parens(t)?
         let target = p.to_assign_pattern(t)?
         elems.push(ObjElem { key: pr.key.clone(), key_expr: pr.key_expr, computed: pr.computed, target, default: d, shorthand: pr.shorthand })
     }
@@ -1850,6 +1898,28 @@ priv fn Parser.check_rest_comma(p: Parser, id: u32) -> () fails { SyntaxError } 
 }
 
 /// True when a block starting at '{' (token index start) has an unescaped "use strict" directive.
+/// True when any legacy literal or escape token appears at or after start.
+priv fn Parser.check_legacy(p: Parser, start: u64) -> () fails { SyntaxError } {
+    for i in p.legacy_tokens {
+        if i >= start { fail p.error("legacy octal literals and escapes are not allowed in strict mode") }
+    }
+}
+
+/// True when the script starts with a "use strict" directive.
+priv fn Parser.list_tokens_use_strict(p: Parser) -> bool {
+    let i = 0
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind != .Str { return false }
+        let next_is_sep = i + 1 >= p.toks.len() || p.toks[i + 1].text == ";" || p.toks[i + 1].text == "}" || p.toks[i + 1].newline_before
+        if !next_is_sep { return false }
+        if t.text == "\"use strict\"" || t.text == "'use strict'" { return true }
+        i = i + 1
+        if i < p.toks.len() && p.toks[i].text == ";" { i = i + 1 }
+    }
+    false
+}
+
 priv fn Parser.block_has_use_strict(p: Parser, start: u64) -> bool {
     let i = start + 1
     while i < p.toks.len() {
@@ -1946,6 +2016,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
     }
     let derived = super_class is .Some(_)
     p.expect_punct("{")?
+    let class_start = p.pos
     p.in_class = p.in_class + 1
     let body: Vec<ClassElem> = []
     let has_ctor = false
@@ -2124,6 +2195,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
         if kind == .Get || kind == .Set { p.check_accessor_params(kind, fn_node)? }
         body.push(ClassElem { key, key_expr, computed, is_static, is_private, kind, value: fn_node })
     }
+    p.check_legacy(class_start)?
     p.in_class = p.in_class - 1
     p.expect_punct("}")?
     let def = ClassDef { name, super_class: move super_class, body: move body }

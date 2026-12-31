@@ -322,6 +322,13 @@ priv fn EE.check_stmt(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError }
                 ee.check_body(body, strict, false)?
             },
             .ForIn { left, right, body, .. } => {
+                if ee.node(left) is .VarDecl { kind, decls } {
+                    if kind != .Var {
+                        for nm in ee.decl_names(decls) {
+                            if nm == "let" { fail ee_error("'let' is not allowed as a lexical binding name") }
+                        }
+                    }
+                }
                 if ee.node(left) is .VarDecl { .. } { ee.check_stmt(left, strict)? } else { ee.check_expr(left, strict)? }
                 ee.check_expr(right, strict)?
                 ee.check_body(body, strict, false)?
