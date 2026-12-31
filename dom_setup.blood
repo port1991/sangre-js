@@ -191,8 +191,27 @@ pub fn Interp.install_dom<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
 
 /// Returns the wrapper for a node, creating it on first use.
 pub fn Interp.wrap_node<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: sangre_js.binding.NodeId) -> Value {
-    for (id, obj) in it.rt.dom.wrappers {
-        if node_eq(id, n) { return .Obj(obj) }
+    if it.rt.dom.wrappers.len() >= 16 {
+        if it.rt.dom.wrapper_index.get_view(n) is .Some(pos) {
+            let p = pos
+            if p < it.rt.dom.wrappers.len() {
+                if node_eq(it.rt.dom.wrappers[p].0, n) {
+                    return .Obj(it.rt.dom.wrappers[p].1)
+                }
+            }
+        }
+        // Collections and destroyed nodes shift wrappers. The index holds every
+        // wrapper, but a position may be out of date.
+        if it.rt.dom.wrapper_index_gc != it.rt.gc_collections || it.rt.dom.wrapper_index.contains(n) {
+            it.rebuild_wrapper_index()
+            if it.rt.dom.wrapper_index.get_view(n) is .Some(p2) {
+                return .Obj(it.rt.dom.wrappers[p2].1)
+            }
+        }
+    } else {
+        for (id, obj) in it.rt.dom.wrappers {
+            if node_eq(id, n) { return .Obj(obj) }
+        }
     }
     let k = try { host.kind(n)? }
     let proto = it.rt.dom.node_proto
@@ -204,8 +223,19 @@ pub fn Interp.wrap_node<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
     let o = it.rt.new_object(.Some(proto))
     it.rt.objects[o.to_u64()].class = .Wrapper
     it.rt.objects[o.to_u64()].node = .Some(n)
+    let position = it.rt.dom.wrappers.len()
     it.rt.dom.wrappers.push((n, o))
+    it.rt.dom.wrapper_index.insert(n, position)
     .Obj(o)
+}
+
+priv fn Interp.rebuild_wrapper_index(mut it: Interp) {
+    it.rt.dom.wrapper_index.clear()
+    for i in 0..it.rt.dom.wrappers.len() {
+        let id = it.rt.dom.wrappers[i].0
+        it.rt.dom.wrapper_index.insert(id, i)
+    }
+    it.rt.dom.wrapper_index_gc = it.rt.gc_collections
 }
 
 pub fn Interp.wrap_opt<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, n: Option<sangre_js.binding.NodeId>) -> Value {

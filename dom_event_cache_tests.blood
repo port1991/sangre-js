@@ -1,0 +1,138 @@
+namespace sangre_js
+
+priv fn cache_test_run(mut r: Realm, mut h: FakeHost, src: str) {
+    let c = r.eval(mut h, src, "test")
+    assert c is .Value(_)
+}
+
+priv fn cache_inline_scenario(mode: u8) {
+    let h = page_with_button()
+    let btn = h.by_id("btn")
+    let assert .Some(b) = btn
+    h.nodes[b.index.to_u64()].attrs.push(("onclick", "log.push('first:' + this.id + ':' + event.type);"))
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    r.set_gc_mode(mode)
+    cache_test_run(mut r, mut h, "var log = []; var b = document.getElementById('btn'); var o = document.getElementById('out');")
+    let p0 = r.it.rt.progs.len()
+    let _ = click(mut r, mut h, "btn")
+    let compiled = r.it.rt.progs.len()
+    assert compiled == p0 + 1
+    let _ = click(mut r, mut h, "btn")
+    let _ = r.collect(h)
+    let _ = click(mut r, mut h, "btn")
+    assert r.it.rt.progs.len() == compiled
+
+    cache_test_run(mut r, mut h, "b.setAttribute('onclick', \"log.push('second');\");")
+    let _ = click(mut r, mut h, "btn")
+    let _ = click(mut r, mut h, "btn")
+
+    cache_test_run(mut r, mut h, "b.removeAttribute('onclick');")
+    let cached: u64 = 0
+    for l in r.it.rt.dom.listeners { if l.inline && !l.removed { cached = cached + 1 } }
+    assert cached == 0
+    let _ = r.collect(h)
+    let _ = click(mut r, mut h, "btn")
+
+    cache_test_run(mut r, mut h, "b.setAttribute('onclick', \"log.push('third');\"); b.setAttribute('onmouseover', \"log.push('mouse');\"); o.setAttribute('onclick', \"log.push('out inline');\");")
+    let _ = click(mut r, mut h, "btn")
+    let _ = r.dispatch_event(mut h, b, sangre_js.binding.Event { kind: "mouseover" })
+
+    // The host may change attributes directly between dispatches.
+    for i in 0..h.nodes[b.index.to_u64()].attrs.len() {
+        if h.nodes[b.index.to_u64()].attrs[i].0 == "onclick" {
+            h.nodes[b.index.to_u64()].attrs[i] = ("onclick", "log.push('host');")
+        }
+    }
+    let _ = click(mut r, mut h, "btn")
+    let kept: Vec<(str, str)> = []
+    for (k, v) in h.nodes[b.index.to_u64()].attrs {
+        if k != "onclick" { kept.push((k.clone(), v.clone())) }
+    }
+    h.nodes[b.index.to_u64()].attrs = kept
+    let _ = click(mut r, mut h, "btn")
+    let remaining: u64 = 0
+    for l in r.it.rt.dom.listeners {
+        if l.inline && !l.removed && node_eq(l.node, b) && l.kind == "click" { remaining = remaining + 1 }
+    }
+    assert remaining == 0
+
+    // Invalid syntax is ignored, as before; a later valid value runs.
+    cache_test_run(mut r, mut h, "b.setAttribute('onclick', 'log.push(');")
+    let bad = click(mut r, mut h, "btn")
+    assert bad.errors.len() == 0
+    cache_test_run(mut r, mut h, "b.setAttribute('onclick', \"log.push('nested'); if (log.length < 30) { b.setAttribute('onclick', \\\"log.push('inner');\\\"); b.dispatchEvent(new Event('click')); }\");")
+    let _ = click(mut r, mut h, "btn")
+
+    cache_test_run(mut r, mut h, "b.setAttribute('onclick', \"log.push('throw'); throw new Error('inline failure');\");")
+    let e1 = click(mut r, mut h, "btn")
+    let e2 = click(mut r, mut h, "btn")
+    assert e1.errors.len() == 1
+    assert e2.errors.len() == 1
+
+    cache_test_run(mut r, mut h, "console.log(log.join('|'));")
+    assert output_of(r) == "first:btn:click|first:btn:click|first:btn:click|second|second|third|mouse|host|nested|inner|throw|throw\n"
+
+    // Destroying the node releases its cached handlers.
+    h.destroy(b.index)
+    r.nodes_destroyed([b])
+    let _ = r.collect(h)
+    for l in r.it.rt.dom.listeners {
+        assert !node_eq(l.node, b)
+    }
+}
+
+test "dom inline handler cache follows attribute changes" {
+    cache_inline_scenario(1)
+}
+
+test "dom inline handler cache follows attribute changes under gc stress" {
+    cache_inline_scenario(2)
+}
+
+priv fn indexed_dispatch_scenario(mode: u8) {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    r.set_gc_mode(mode)
+    let src = "var log = []; var all = []; for (var i = 0; i < 24; i++) { var x = document.createElement('span'); x.id = 's' + i; x.textContent = '' + i; document.getElementById('list').appendChild(x); all.push(x); x.addEventListener('click', function(e) { log.push('side'); }); } "
+    src.push("var b = document.getElementById('btn'); ")
+    src.push("var first = function(e) { log.push('first'); b.removeEventListener('click', second); b.addEventListener('click', late); }; ")
+    src.push("var second = function(e) { log.push('second'); }; ")
+    src.push("var late = function(e) { log.push('late'); }; ")
+    src.push("var once = function(e) { log.push('once'); }; ")
+    src.push("b.addEventListener('other', function(e) { log.push('other'); }); ")
+    src.push("b.addEventListener('click', first); ")
+    src.push("b.addEventListener('click', second); ")
+    src.push("b.addEventListener('click', function(e) { log.push('capture'); }, true); ")
+    src.push("b.addEventListener('click', once, { once: true }); ")
+    src.push("b.addEventListener('click', function(e) { log.push('nested'); if (log.length < 5) b.dispatchEvent(new Event('other')); }); ")
+    cache_test_run(mut r, mut h, src)
+    // Warm the index, then remove and add listeners across a collection while keeping the same length.
+    let _ = click(mut r, mut h, "btn")
+    let _ = r.collect(h)
+    cache_test_run(mut r, mut h, "log.push('--'); b.removeEventListener('click', first); b.addEventListener('click', function(e) { log.push('replacement'); });")
+    let _ = r.collect(h)
+    let _ = click(mut r, mut h, "btn")
+
+    // Destroying earlier wrappers shifts the remaining wrappers.
+    cache_test_run(mut r, mut h, "log.push('--');")
+    let destroyed: Vec<sangre_js.binding.NodeId> = []
+    for i in 0..3 {
+        let name = "s"
+        std.text.push_u64(mut name, i)
+        if h.by_id(name) is .Some(id) {
+            h.destroy(id.index)
+            destroyed.push(id)
+        }
+    }
+    r.nodes_destroyed(destroyed)
+    cache_test_run(mut r, mut h, "for (var j = 3; j < 24; j++) { var y = document.getElementById('s' + j); if (y !== all[j] || y.textContent != '' + j) log.push('bad wrapper'); } all[23].dispatchEvent(new Event('click')); console.log(log.join('|'));")
+    assert output_of(r) == "capture|first|once|nested|other|--|capture|nested|late|replacement|--|side\n"
+}
+
+test "dom indexed dispatch preserves listener changes and wrapper identity" {
+    indexed_dispatch_scenario(1)
+}
+
+test "dom indexed dispatch preserves listener changes and wrapper identity under gc stress" {
+    indexed_dispatch_scenario(2)
+}

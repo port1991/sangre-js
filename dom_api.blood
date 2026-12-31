@@ -236,7 +236,7 @@ pub fn Interp.dom_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         let name = lower(it.to_string(mut host, a0)?)
         let v = it.to_string(mut host, a1)?
         match try { host.set_attr(n, name, v)? } {
-            .Ok(_) => {},
+            .Ok(_) => { it.invalidate_inline_attribute(n, name) },
             .Err(e) => fail it.host_fail(mut host, e),
         }
         return .Undefined
@@ -245,7 +245,7 @@ pub fn Interp.dom_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         let n = it.this_node(mut host, this_val)?
         let name = lower(it.to_string(mut host, a0)?)
         match try { host.remove_attr(n, name)? } {
-            .Ok(_) => {},
+            .Ok(_) => { it.invalidate_inline_attribute(n, name) },
             .Err(e) => fail it.host_fail(mut host, e),
         }
         return .Undefined

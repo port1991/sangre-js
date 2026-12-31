@@ -104,3 +104,15 @@ pub fn Interp.indexed_inline(mut it: Interp, node: sangre_js.binding.NodeId, kin
     }
     .None
 }
+
+/// Drop a cached handler immediately when script changes or removes its attribute.
+/// Host-side changes are still detected by comparing the attribute at dispatch.
+pub fn Interp.invalidate_inline_attribute(mut it: Interp, n: sangre_js.binding.NodeId, name: str) {
+    if name.len() < 2 { return }
+    if name.byte(0) != 111 || name.byte(1) != 110 { return }
+    let kind = name[2..name.len()].clone()
+    if it.indexed_inline(n, kind) is .Some(c) {
+        it.rt.dom.listeners[c].removed = true
+        it.rt.dom.listeners[c].cb = .Undefined
+    }
+}
