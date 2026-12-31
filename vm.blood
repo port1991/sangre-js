@@ -1288,17 +1288,25 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
             if it.rt.vm_regs[base + a] is .Obj(arr) {
                 let rec = it.get_iterator(mut host, it.rt.vm_regs[base + b])?
                 let len = it.array_length(mut host, arr)
-                loop {
-                    it.vm_charge(mut host, 1)?
-                    match it.iterator_step(mut host, mut rec)? {
-                        .None => break,
-                        .Some(ev) => {
-                            let k = if len < it.rt.small_index_keys.len() { it.rt.small_index_keys[len].clone() } else { let s = ""; std.text.push_u64(mut s, len); s }
-                            it.rt.put_own(arr, k, ev)
-                            len = len + 1
-                        },
+                // Root the iterator record: it lives only in this native local while
+                // vm_charge below may run a mid-run collection.
+                let spread_mark = it.rt.vm_iters.len()
+                it.rt.vm_iters.push(VmIter { kind: 1, obj: rec.iter, next_method: rec.next_method, pos: 0, active: true })
+                let spread_res = try {
+                    loop {
+                        it.vm_charge(mut host, 1)?
+                        match it.iterator_step(mut host, mut rec)? {
+                            .None => break,
+                            .Some(ev) => {
+                                let k = if len < it.rt.small_index_keys.len() { it.rt.small_index_keys[len].clone() } else { let s = ""; std.text.push_u64(mut s, len); s }
+                                it.rt.put_own(arr, k, ev)
+                                len = len + 1
+                            },
+                        }
                     }
                 }
+                if it.rt.vm_iters.len() > spread_mark { it.rt.vm_iters.truncate(spread_mark) }
+                spread_res?
                 it.set_array_length(mut host, arr, len)
             }
         },
@@ -1597,11 +1605,23 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 let pk = it.to_key(mut host, inf_v)?
                 it.rt.prop_key_name(pk)
             }
-            let v = match it.node(mut host, node_id) {
+            // Class evaluation runs on the tree-walker, whose temporaries live in native
+            // frames. Mark it active so VM charges in nested calls do not collect mid-run.
+            it.rt.tree_depth = it.rt.tree_depth + 1
+            let v = match try {
+                match it.node(mut host, node_id) {
                 .ClassDecl(cd) => it.eval_class(mut host, cd, env, cd.name)?,
                 .ClassExpr(cd) => it.eval_class(mut host, cd, env, if cd.name.is_empty() { inferred } else { "" })?,
                 _ => Value.Undefined,
+                }
+            } {
+                .Ok(cv) => cv,
+                .Err(t) => {
+                    it.rt.tree_depth = it.rt.tree_depth - 1
+                    fail t
+                },
             }
+            it.rt.tree_depth = it.rt.tree_depth - 1
             it.rt.vm_regs[base + a] = v
         },
         112 => { // SuperCall (a=dst, b=args_arr_reg)
