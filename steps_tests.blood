@@ -25,16 +25,18 @@ test "steps_used is positive and stable for a small script" {
     assert r.steps_used() == 0
 }
 
+// The tree-walker reports exactly steps_per_task + 1; the VM charges whole basic
+// blocks, so an aborted entry may report a little more. Both must exceed the limit.
 test "steps_used includes the aborting step" {
     let (r, h) = limited(2000)
     let c = r.eval(mut h, "try { while (true) {} } catch (e) {}", "t")
     assert c is .Aborted(_)
     assert r.steps_used() >= 2000
-    assert r.steps_used() == 2001
+    assert r.steps_used() > 2000
     r.queue_task(sangre_js.binding.Task.Script { source: "while (true) {}", origin: "s" })?
     let t = r.run_task(mut h)
     assert t.aborted
-    assert r.steps_used() == 2001
+    assert r.steps_used() > 2000
 }
 
 test "steps_used separates dispatch_event and run_microtasks" {

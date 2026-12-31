@@ -308,6 +308,8 @@ test "gc stress: tree-walker back-edge safepoints and ineligible loop edges" {
 
     // 3. Nested top-level loops checking script completion value (ExprStmt object survives GC)
     let it3 = Interp.new()
+    // This checks the tree-walker's script completion value, so pin it to Tree mode.
+    it3.rt.exec_mode = .Tree
     it3.rt.gc_stress = true
     let h3 = NoHost {}
     let r3 = try { it3.eval_script(mut h3, "
