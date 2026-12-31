@@ -3,9 +3,7 @@
  * Run:   LD_PRELOAD=/tmp/dom_alloc.so BINARY 1000 10000 30 mixed
  */
 #define _GNU_SOURCE
-#include <dlfcn.h>
 #include <stdio.h>
-#include <stdlib.h>
 
 static unsigned long long calls, bytes;
 extern void *__libc_malloc(size_t);

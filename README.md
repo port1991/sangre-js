@@ -82,6 +82,7 @@ Each parse corpus file starts with `# ok <expected S-expression>` or `# error <t
 - `binding.blood`, `realm.blood`, `dom*.blood`: DOM binding types, Engine API and bindings
 - `fake_host.blood`, `fake_host_impl.blood`: fake in-memory Host for tests
 - `tools/test262.py`: test262 subset runner
+- `tools/dom_bench/run.py`: DOM event dispatch benchmark; see the script for usage
 - `docs/DESIGN.md`: design notes
 - `.github/workflows/ci.yml`: CI workflow (check, lint, test, parse corpus)
 - `ci/github-workflow.yml`: copy of the CI workflow
