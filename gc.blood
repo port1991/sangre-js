@@ -13,6 +13,9 @@ priv struct GcState {
     mark_afsi: Vec<bool> = [],
     mark_ag_cb: Vec<bool> = [],
     mark_re_iter: Vec<bool> = [],
+    mark_chunk: Vec<bool> = [],
+    mark_vm_cell: Vec<bool> = [],
+    mark_vm_upval_list: Vec<bool> = [],
     work_obj: Vec<u32> = [],
     work_env: Vec<u32> = [],
     live_weaks: Vec<u32> = [],
@@ -28,6 +31,9 @@ priv fn GcState.new(rt: Rt) -> GcState {
     for _ in 0..rt.afsi.len() { st.mark_afsi.push(false) }
     for _ in 0..rt.ag_cbs.len() { st.mark_ag_cb.push(false) }
     for _ in 0..rt.regexp_iters.len() { st.mark_re_iter.push(false) }
+    for _ in 0..rt.chunks.len() { st.mark_chunk.push(false) }
+    for _ in 0..rt.vm_cells.len() { st.mark_vm_cell.push(false) }
+    for _ in 0..rt.vm_upval_lists.len() { st.mark_vm_upval_list.push(false) }
     st
 }
 
@@ -134,6 +140,30 @@ priv fn GcState.mark_ag_cb_state(mut st: GcState, rt: Rt, id: u32) {
     st.mark_pending(cb.comp)
 }
 
+priv fn GcState.mark_vm_cell_state(mut st: GcState, rt: Rt, cid: u32) {
+    let idx = cid.to_u64()
+    if idx >= st.mark_vm_cell.len() || st.mark_vm_cell[idx] { return }
+    st.mark_vm_cell[idx] = true
+    st.mark_val(rt.vm_cells[idx].value)
+}
+
+priv fn GcState.mark_upval_list_state(mut st: GcState, rt: Rt, uid: u32) {
+    let idx = uid.to_u64()
+    if idx >= st.mark_vm_upval_list.len() || st.mark_vm_upval_list[idx] { return }
+    st.mark_vm_upval_list[idx] = true
+    for c in rt.vm_upval_lists[idx] { st.mark_vm_cell_state(rt, c) }
+}
+
+priv fn GcState.mark_chunk_state(mut st: GcState, rt: Rt, cid: u32) {
+    let idx = cid.to_u64()
+    if idx >= st.mark_chunk.len() || st.mark_chunk[idx] { return }
+    st.mark_chunk[idx] = true
+    for v in rt.chunks[idx].consts { st.mark_val(v) }
+    for sf in rt.chunks[idx].subfns {
+        if sf.chunk_id != COMPILE_FALLBACK { st.mark_chunk_state(rt, sf.chunk_id) }
+    }
+}
+
 priv fn GcState.trace_obj(mut st: GcState, rt: Rt, id: u32) {
     let o = rt.objects[id.to_u64()]
     if o.proto is .Some(p) { st.mark_o(p) }
@@ -148,6 +178,10 @@ priv fn GcState.trace_obj(mut st: GcState, rt: Rt, id: u32) {
         st.mark_e(u.env)
         st.mark_val(u.lexical_this)
         if u.home_obj is .Some(h) { st.mark_o(h) }
+        if u.code is .Some(cid) {
+            if cid != COMPILE_FALLBACK { st.mark_chunk_state(rt, cid) }
+        }
+        if u.upval_id > 0 { st.mark_upval_list_state(rt, u.upval_id - 1) }
     }
     if o.primitive is .Some(pv) { st.mark_val(pv) }
     if o.bound is .Some((target, this_v, args)) {
@@ -329,6 +363,23 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         st.mark_o(f.promise)
     }
 
+    // 4b. Root live VM frames, register window, and pending exception.
+    st.mark_val(rt.vm_pending_ex)
+    for v in rt.vm_regs { st.mark_val(v) }
+    for vi in rt.vm_iters {
+        st.mark_o(vi.obj)
+        st.mark_val(vi.next_method)
+    }
+    for fr in rt.vm_frames {
+        st.mark_chunk_state(rt, fr.chunk_id)
+        st.mark_val(fr.this_val)
+        st.mark_val(fr.callee)
+        st.mark_val(fr.new_target)
+        st.mark_e(fr.outer_env)
+        for c in fr.local_cells { st.mark_vm_cell_state(rt, c) }
+        for c in fr.upvals { st.mark_vm_cell_state(rt, c) }
+    }
+
     // 5. Drain primary mark worklist.
     st.drain(rt)
 
@@ -450,7 +501,36 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         }
     }
 
-    freed_bytes = freed_bytes + rt.release_dead_programs(st.mark_obj, st.mark_gen)
+    while rt.chunk_free.len() < rt.chunks.len() { rt.chunk_free.push(false) }
+    for i in 0..rt.chunks.len() {
+        if !st.mark_chunk[i] && !rt.chunk_free[i] {
+            let est = 128 + rt.chunks[i].code.len() * 4 + rt.chunks[i].consts.len() * 16
+            freed_bytes = freed_bytes + est
+            rt.chunks[i] = Chunk {}
+            rt.chunk_free[i] = true
+            rt.free_chunks.push(i.to_u32())
+        }
+    }
+    while rt.vm_cell_free.len() < rt.vm_cells.len() { rt.vm_cell_free.push(false) }
+    for i in 0..rt.vm_cells.len() {
+        if !st.mark_vm_cell[i] && !rt.vm_cell_free[i] {
+            freed_bytes = freed_bytes + 24
+            rt.vm_cells[i] = VmCell {}
+            rt.vm_cell_free[i] = true
+            rt.free_vm_cells.push(i.to_u32())
+        }
+    }
+    while rt.vm_upval_list_free.len() < rt.vm_upval_lists.len() { rt.vm_upval_list_free.push(false) }
+    for i in 0..rt.vm_upval_lists.len() {
+        if !st.mark_vm_upval_list[i] && !rt.vm_upval_list_free[i] {
+            freed_bytes = freed_bytes + 32 + rt.vm_upval_lists[i].len() * 4
+            rt.vm_upval_lists[i] = []
+            rt.vm_upval_list_free[i] = true
+            rt.free_vm_upval_lists.push(i.to_u32())
+        }
+    }
+
+    freed_bytes = freed_bytes + rt.release_dead_programs(st.mark_obj, st.mark_gen, st.mark_chunk)
     if freed_bytes >= rt.heap_bytes { rt.heap_bytes = 0 } else { rt.heap_bytes = rt.heap_bytes - freed_bytes }
     rt.trim_arenas(freed_bytes)
     rt.gc_collections = rt.gc_collections + 1
@@ -489,7 +569,7 @@ fn program_bytes(p: Program) -> u64 {
 /// generator state, or class initializer refers to. The newest program is kept,
 /// because the program currently being evaluated may have no function yet.
 /// Program ids are indexes, so freed slots stay in place as empty programs.
-fn Rt.release_dead_programs(mut rt: Rt, mark_obj: Vec<bool>, mark_gen: Vec<bool>) -> u64 {
+fn Rt.release_dead_programs(mut rt: Rt, mark_obj: Vec<bool>, mark_gen: Vec<bool>, mark_chunk: Vec<bool>) -> u64 {
     let n = rt.progs.len()
     if n == 0 { return 0 }
     let live: Vec<bool> = [false for _ in 0..n]
@@ -513,6 +593,21 @@ fn Rt.release_dead_programs(mut rt: Rt, mark_obj: Vec<bool>, mark_gen: Vec<bool>
         if i < mark_gen.len() && mark_gen[i] {
             let s = rt.gens[i].source.to_u64()
             if s < n { live[s] = true }
+        }
+    }
+    for i in 0..rt.chunks.len() {
+        if i < mark_chunk.len() && mark_chunk[i] {
+            let s = rt.chunks[i].source.to_u64()
+            if s < n { live[s] = true }
+        }
+    }
+    for fr in rt.vm_frames {
+        let s1 = fr.saved_src.to_u64()
+        if s1 < n { live[s1] = true }
+        let cid = fr.chunk_id.to_u64()
+        if cid < rt.chunks.len() {
+            let s2 = rt.chunks[cid].source.to_u64()
+            if s2 < n { live[s2] = true }
         }
     }
     let total: u64 = 0

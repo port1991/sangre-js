@@ -66,6 +66,10 @@ pub struct UserFn {
     pub strict: bool = false,
     pub is_generator: bool = false,
     pub is_async: bool = false,
+    /// Compiled bytecode chunk index in Rt.chunks (Some(COMPILE_FALLBACK) if fallback).
+    pub code: Option<u32> = .None,
+    /// 1-based index into Rt.vm_upval_lists for VM closures (0 = none).
+    pub upval_id: u32 = 0,
 }
 
 /// Hash indexes from canonical collection key to entry position.

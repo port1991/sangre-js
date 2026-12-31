@@ -119,6 +119,73 @@ pub struct Rt {
     pub afsi_free: Vec<bool> = [],
     pub ag_cb_free: Vec<bool> = [],
     pub re_iter_free: Vec<bool> = [],
+    // Bytecode VM state (docs/vm.md)
+    pub exec_mode: ExecMode = .Tree,
+    pub chunks: Vec<Chunk> = [],
+    pub free_chunks: Vec<u32> = [],
+    pub chunk_free: Vec<bool> = [],
+    pub vm_cells: Vec<VmCell> = [],
+    pub free_vm_cells: Vec<u32> = [],
+    pub vm_cell_free: Vec<bool> = [],
+    pub vm_upval_lists: Vec<Vec<u32>> = [],
+    pub free_vm_upval_lists: Vec<u32> = [],
+    pub vm_upval_list_free: Vec<bool> = [],
+    pub vm_frames: Vec<VmFrame> = [],
+    pub vm_regs: Vec<Value> = [],
+    pub vm_iters: Vec<VmIter> = [],
+    pub vm_pending_ex: Value = .Undefined,
+    /// Active tree-walker frames; mid-run GC runs only when tree_depth == 0.
+    pub tree_depth: u64 = 0,
+    pub vm_compiled_count: u64 = 0,
+    pub vm_fallback_count: u64 = 0,
+}
+
+// ------------------------------------------------------------ VM arenas
+
+pub fn Rt.new_chunk(mut rt: Rt, move ch: Chunk) -> u32 {
+    let est = 128 + ch.code.len() * 4 + ch.consts.len() * 16
+    rt.account_alloc(est)
+    let n = rt.free_chunks.len()
+    if n > 0 {
+        let id = rt.free_chunks[n - 1]
+        rt.free_chunks.truncate(n - 1)
+        rt.chunks[id.to_u64()] = move ch
+        if id.to_u64() < rt.chunk_free.len() { rt.chunk_free[id.to_u64()] = false }
+        return id
+    }
+    rt.chunks.push(move ch)
+    rt.chunk_free.push(false)
+    (rt.chunks.len() - 1).to_u32()
+}
+
+pub fn Rt.new_vm_cell(mut rt: Rt, c: VmCell) -> u32 {
+    rt.account_alloc(24)
+    let n = rt.free_vm_cells.len()
+    if n > 0 {
+        let id = rt.free_vm_cells[n - 1]
+        rt.free_vm_cells.truncate(n - 1)
+        rt.vm_cells[id.to_u64()] = c
+        if id.to_u64() < rt.vm_cell_free.len() { rt.vm_cell_free[id.to_u64()] = false }
+        return id
+    }
+    rt.vm_cells.push(c)
+    rt.vm_cell_free.push(false)
+    (rt.vm_cells.len() - 1).to_u32()
+}
+
+pub fn Rt.new_vm_upval_list(mut rt: Rt, move cells: Vec<u32>) -> u32 {
+    rt.account_alloc(32 + cells.len() * 4)
+    let n = rt.free_vm_upval_lists.len()
+    if n > 0 {
+        let id = rt.free_vm_upval_lists[n - 1]
+        rt.free_vm_upval_lists.truncate(n - 1)
+        rt.vm_upval_lists[id.to_u64()] = move cells
+        if id.to_u64() < rt.vm_upval_list_free.len() { rt.vm_upval_list_free[id.to_u64()] = false }
+        return id + 1
+    }
+    rt.vm_upval_lists.push(move cells)
+    rt.vm_upval_list_free.push(false)
+    rt.vm_upval_lists.len().to_u32()
 }
 
 // ------------------------------------------------------------ strings

@@ -35,6 +35,21 @@ pub fn Interp.eval_script<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
 
 pub fn Interp.run_script_body<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, env: u32) -> Value fails { Thrown } {
     it.hoist(mut host, stmts, env, env)
+    if it.rt.exec_mode == .Vm && env == it.rt.global_env {
+        if compile_script(mut it.rt, it.src, stmts) is .Some(cid) {
+            return it.vm_run_script(mut host, cid)?
+        }
+    }
+    it.rt.tree_depth = it.rt.tree_depth + 1
+    let res = try { it.run_script_body_tree(mut host, stmts, env)? }
+    it.rt.tree_depth = it.rt.tree_depth - 1
+    match res {
+        .Ok(v) => v,
+        .Err(t) => fail t,
+    }
+}
+
+priv fn Interp.run_script_body_tree<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, stmts: Vec<u32>, env: u32) -> Value fails { Thrown } {
     let last = Value.Undefined
     for s in stmts {
         let c = it.eval_stmt(mut host, s, env)?
@@ -47,9 +62,10 @@ pub fn Interp.run_script_body<H: sangre_js.binding.Host>(mut it: Interp, mut hos
     last
 }
 
-/// Runs source in a fresh realm and collects console output.
-pub fn run_source(src: str) -> RunResult {
+/// Runs source in a fresh realm with the given execution mode.
+pub fn run_source_with_mode(src: str, mode: ExecMode) -> RunResult {
     let it = Interp.new()
+    it.rt.exec_mode = mode
     let host = NoHost {}
     let r = try { it.eval_script(mut host, src)? }
     let job_errors = it.drain_jobs(mut host)
@@ -80,4 +96,9 @@ pub fn Interp.format_thrown<H: sangre_js.binding.Host>(mut it: Interp, mut host:
         return out
     }
     "uncaught exception"
+}
+
+/// Runs source in a fresh realm (default Tree execution mode).
+pub fn run_source(src: str) -> RunResult {
+    run_source_with_mode(src, .Tree)
 }

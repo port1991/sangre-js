@@ -67,7 +67,7 @@ priv fn Interp.mapped_name(it: Interp, o: u32, key: str) -> Option<str> {
     .None
 }
 
-priv fn Interp.unmap_index(mut it: Interp, o: u32, key: str) {
+pub fn Interp.unmap_index(mut it: Interp, o: u32, key: str) {
     if index_of_key(key) is .Some(i) {
         if it.rt.objects[o.to_u64()].class == .Arguments {
             if it.rt.objects[o.to_u64()].bound.clone() is .Some((h, c, names)) {

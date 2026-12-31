@@ -19,6 +19,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let _ = r.steps_used()
         let _ = r.wrapper_nodes()
         let _ = r.take_released()
+        r.set_exec_mode(.Tree)
         let f = sangre_js.FakeHost.new_page()
         let b = f.body_index()
         let e = f.add_element(b, "div", "x", "")
@@ -26,17 +27,29 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let _ = sangre_js.drive(mut r, mut f, 1)
         return 0
     }
-    if args.len() != 1 {
-        std.sys.Stdio.eprintln("usage: sangre-js <file.js>")
+    let mode = sangre_js.ExecMode.Tree
+    let file_path = ""
+    for a in args {
+        if a == "--vm" {
+            mode = sangre_js.ExecMode.Vm
+        } else if file_path.is_empty() {
+            file_path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("usage: sangre-js [--vm] <file.js>")
+            return 2
+        }
+    }
+    if file_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: sangre-js [--vm] <file.js>")
         return 2
     }
-    let read: Option<str> = try { std.sys.Fs.read_text(args[0])? }
+    let read: Option<str> = try { std.sys.Fs.read_text(file_path)? }
     if read is .None {
-        std.sys.Stdio.eprintln("cannot read ${args[0]}")
+        std.sys.Stdio.eprintln("cannot read ${file_path}")
         return 2
     }
     let src = read ?? ""
-    let r = sangre_js.run_source(src)
+    let r = sangre_js.run_source_with_mode(src, mode)
     for line in r.output {
         std.sys.Stdio.write_out("${line}\n") ?? return 1
     }

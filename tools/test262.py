@@ -42,12 +42,15 @@ def listval(md, key):
 # for example test262/manifest-core.txt for the original subset.
 MANIFEST = None
 VERBOSE = False
+USE_VM = False
 args = []
 for a in sys.argv[1:]:
     if a.startswith('--manifest='):
         MANIFEST = a[len('--manifest='):]
     elif a == '-v':
         VERBOSE = True
+    elif a == '--vm':
+        USE_VM = True
     else:
         args.append(a)
 ROOT = args[0] if len(args) > 0 else ROOT
@@ -100,7 +103,7 @@ def run_one(path):
             out.write(code)
         try:
             p = subprocess.run(
-                [BIN, tmp],
+                ([BIN, '--vm', tmp] if USE_VM else [BIN, tmp]),
                 capture_output=True,
                 text=True,
                 timeout=20,

@@ -1,0 +1,44 @@
+namespace sangre_js_cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: dom_bench script.js clicks [steps]")
+        return 2
+    }
+    let read: Option<str> = try { std.sys.Fs.read_text(args[0])? }
+    let src = read ?? ""
+    let clicks = std.text.parse_u64(args[1]) ?? 0
+    let h = sangre_js.FakeHost.new_page()
+    let body = h.body_index()
+    let _ = h.add_element(body, "button", "btn", "Count")
+    let _ = h.add_element(body, "p", "out", "")
+    let r = sangre_js.Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://bench.example/" })
+    let c = r.eval(mut h, src, args[0])
+    if c is .Thrown(e) {
+        std.sys.Stdio.eprintln(e.message)
+        return 1
+    }
+    let eval_steps = r.steps_used()
+    let _ = r.run_microtasks(mut h)
+    let target = h.by_id("btn")
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < clicks {
+        if target is .Some(t) {
+            let d = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" })
+            let _ = d
+        }
+        total = total + r.steps_used()
+        let _ = r.run_microtasks(mut h)
+        total = total + r.steps_used()
+        i = i + 1
+    }
+    if args.len() == 3 {
+        std.sys.Stdio.write_out("eval_steps ${eval_steps} dispatch_steps ${total}\n") ?? return 1
+    }
+    for line in r.output() {
+        std.sys.Stdio.write_out("${line}\n") ?? return 1
+    }
+    0
+}

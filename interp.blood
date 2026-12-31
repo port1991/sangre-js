@@ -549,7 +549,13 @@ pub fn Interp.call_value<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 match c {
                     .Native { id, name } => {
                         let _ = name
-                        it.call_native(mut host, id, o, this_val, args, false)?
+                        it.rt.tree_depth = it.rt.tree_depth + 1
+                        let nr = try { it.call_native(mut host, id, o, this_val, args, false)? }
+                        it.rt.tree_depth = it.rt.tree_depth - 1
+                        match nr {
+                            .Ok(v) => v,
+                            .Err(t) => fail t,
+                        }
                     },
                     .User(f) => it.call_user_ex(mut host, o, f, this_val, args, .Undefined)?,
                 }
@@ -577,6 +583,25 @@ pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     if f.is_generator || f.is_async {
         return it.call_suspendable(mut host, fo, f, this_val, args, new_target)?
     }
+    if it.rt.exec_mode == .Vm && !f.derived && f.home_obj is .None {
+        let cid = match f.code {
+            .Some(c) => c,
+            .None => {
+                let compiled = compile_user_fn(mut it.rt, f)
+                let stored = compiled ?? COMPILE_FALLBACK
+                if it.rt.objects[fo.to_u64()].callable is .Some(.User(u2)) {
+                    let nu = u2.clone()
+                    nu.code = .Some(stored)
+                    it.rt.objects[fo.to_u64()].callable = .Some(.User(nu))
+                }
+                stored
+            },
+        }
+        if cid != COMPILE_FALLBACK {
+            return it.vm_call_user(mut host, fo, f, cid, this_val, args, new_target)?
+        }
+    }
+    it.rt.tree_depth = it.rt.tree_depth + 1
     let saved = it.src
     it.src = f.source
     let func = match it.node(mut host, f.node) {
@@ -610,7 +635,7 @@ pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
     }
     let bp = try { it.bind_params(mut host, func.params, args, penv)? }
-    if bp is .Err(t) { it.src = saved; fail t }
+    if bp is .Err(t) { it.src = saved; it.rt.tree_depth = it.rt.tree_depth - 1; fail t }
     let benv = if separate { it.rt.new_env(.Some(penv), true) } else { fenv }
     let body_res = try {
         if func.expression_body {
@@ -622,6 +647,7 @@ pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
     }
     it.src = saved
+    it.rt.tree_depth = it.rt.tree_depth - 1
     let result = match body_res {
         .Ok(v) => v,
         .Err(t) => fail t,

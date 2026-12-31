@@ -1,0 +1,375 @@
+namespace sangre_js
+
+// Unit tests, differential tests (Tree vs Vm), compile coverage reporting,
+// and GC stress tests with the bytecode VM enabled.
+
+priv fn assert_tree_vm_same(src: str) {
+    let rt_tree = run_source_with_mode(src, .Tree)
+    let rt_vm = run_source_with_mode(src, .Vm)
+    assert rt_tree.ok == rt_vm.ok
+    assert rt_tree.output.len() == rt_vm.output.len()
+    for i in 0..rt_tree.output.len() {
+        assert rt_tree.output[i] == rt_vm.output[i]
+    }
+    if !rt_tree.ok {
+        assert rt_tree.error == rt_vm.error
+    }
+}
+
+test "vm: compiler, disassembler, arguments elision, and eval fallback" {
+    let it = Interp.new()
+    it.rt.exec_mode = .Vm
+    let host = NoHost {}
+    let src = "
+        function eval() { return 0; }
+        function add(a, b) { return a + b; }
+        function usesArgsSloppy(a) { return arguments[0] + a; }
+        function usesArgsStrict(a) { 'use strict'; return arguments.length + a; }
+        function hasEval(x) { return eval('x + 1'); }
+        function outerSloppyEval(x) {
+            eval('');
+            function inner() { return x; }
+            return inner();
+        }
+        console.log(add(2, 3), usesArgsSloppy(4), usesArgsStrict(5), hasEval(6), outerSloppyEval(7));
+    "
+    let er = try { it.eval_script(mut host, src)? }
+    assert er is .Ok(_)
+    // Verify add compiled cleanly and disassemble produces output
+    let add_v = try { it.get_property(mut host, .Obj(it.rt.global), "add")? }
+    assert add_v is .Ok(.Obj(_))
+    if add_v is .Ok(.Obj(fo)) {
+        if it.rt.objects[fo.to_u64()].callable is .Some(.User(u)) {
+            assert u.code is .Some(_)
+            if u.code is .Some(cid) {
+                assert cid != COMPILE_FALLBACK
+                let ch = it.rt.chunks[cid.to_u64()]
+                assert !ch.needs_arguments
+                let dis = ch.disassemble()
+                assert dis.contains("chunk add")
+                assert dis.contains("Add")
+            }
+        }
+    }
+    // Sloppy function mentioning 'arguments' must fall back to tree-walker (mapped arguments)
+    let sloppy_v = try { it.get_property(mut host, .Obj(it.rt.global), "usesArgsSloppy")? }
+    if sloppy_v is .Ok(.Obj(fo)) {
+        if it.rt.objects[fo.to_u64()].callable is .Some(.User(u)) {
+            assert u.code == .Some(COMPILE_FALLBACK)
+        }
+    }
+    // Strict function mentioning 'arguments' compiles with needs_arguments = true
+    let strict_v = try { it.get_property(mut host, .Obj(it.rt.global), "usesArgsStrict")? }
+    if strict_v is .Ok(.Obj(fo)) {
+        if it.rt.objects[fo.to_u64()].callable is .Some(.User(u)) {
+            if u.code is .Some(cid) {
+                assert cid != COMPILE_FALLBACK
+                assert it.rt.chunks[cid.to_u64()].needs_arguments
+            } else {
+                assert false
+            }
+        }
+    }
+    // Direct eval function must fall back
+    let eval_v = try { it.get_property(mut host, .Obj(it.rt.global), "hasEval")? }
+    if eval_v is .Ok(.Obj(fo)) {
+        if it.rt.objects[fo.to_u64()].callable is .Some(.User(u)) {
+            assert u.code == .Some(COMPILE_FALLBACK)
+        }
+    }
+}
+
+test "vm: differential core language features" {
+    // Loops, arithmetic, bitwise, ternary, compound assign, ++/--
+    assert_tree_vm_same("
+        var s = 0;
+        for (var i = 0; i < 50; i++) { s += (i % 2 === 0) ? i * 2 : -i; }
+        var j = 10;
+        while (j > 0) { s ^= j; j--; }
+        do { j++; } while (j < 5);
+        console.log(s, j, ~5, 16 >> 2, -1 >>> 24, 2 ** 8);
+    ")
+    // Multi-level closures and upvalues
+    assert_tree_vm_same("
+        function outer(x) {
+            var y = 10;
+            return function mid(z) {
+                return function inner(w) {
+                    y += 1;
+                    return x + y + z + w;
+                };
+            };
+        }
+        var f = outer(1)(2);
+        console.log(f(3), f(4));
+    ")
+    // Property ICs, delete, in, instanceof, new, computed member
+    assert_tree_vm_same("
+        function Pt(x, y) { this.x = x; this.y = y; }
+        var p = new Pt(3, 4);
+        var sum = 0;
+        for (var i = 0; i < 20; i++) { p.x += 1; sum += p.x + p.y; }
+        console.log(sum, 'x' in p, p instanceof Pt, delete p.y, 'y' in p);
+    ")
+    // try / catch / finally with throw, return, break, continue, labels
+    assert_tree_vm_same("
+        var log = [];
+        function testTry(n) {
+            try {
+                if (n === 1) throw 'boom';
+                if (n === 2) return 'early';
+                return 'normal';
+            } catch (e) {
+                log.push('catch:' + e);
+                return 'caught';
+            } finally {
+                log.push('fin:' + n);
+            }
+        }
+        log.push(testTry(0));
+        log.push(testTry(1));
+        log.push(testTry(2));
+        outer: for (var i = 0; i < 4; i++) {
+            try {
+                if (i === 1) continue outer;
+                if (i === 3) break outer;
+                log.push('loop:' + i);
+            } finally {
+                log.push('lfin:' + i);
+            }
+        }
+        console.log(log.join(','));
+    ")
+    // switch, typeof undeclared, for-of with break and custom iterator
+    assert_tree_vm_same("
+        var out = [];
+        for (var k = 0; k < 3; k++) {
+            switch (k) {
+                case 0: out.push('z'); break;
+                case 1: out.push('o');
+                default: out.push('d');
+            }
+        }
+        var arr = [10, 20, 30, 40];
+        var total = 0;
+        for (var x of arr) {
+            if (x === 30) break;
+            total += x;
+        }
+        console.log(out.join(''), total, typeof neverDeclaredGlobal);
+    ")
+}
+
+test "vm: step and memory aborts are deterministic, monotonic, and uncatchable" {
+    let h1 = NoHost {}
+    let r1 = Realm.create_realm(mut h1, sangre_js.binding.RealmConfig { url: "https://vm.test/" })
+    r1.set_exec_mode(.Vm)
+    r1.set_limits(sangre_js.binding.Limits { steps_per_task: 500, heap_bytes: 16777216, max_call_depth: 200 })
+    let src = "var x = 0; try { while (true) { x++; } } catch (e) { x = -1; } finally { x = -2; }"
+    let c1 = r1.eval(mut h1, src, "abort.js")
+    assert c1 is .Aborted(_)
+    assert r1.aborted()
+    let s1 = r1.steps_used()
+    assert s1 > 500
+
+    // Deterministic across runs
+    let h2 = NoHost {}
+    let r2 = Realm.create_realm(mut h2, sangre_js.binding.RealmConfig { url: "https://vm.test/" })
+    r2.set_exec_mode(.Vm)
+    r2.set_limits(sangre_js.binding.Limits { steps_per_task: 500, heap_bytes: 16777216, max_call_depth: 200 })
+    let c2 = r2.eval(mut h2, src, "abort.js")
+    assert c2 is .Aborted(_)
+    assert r2.aborted()
+    assert r2.steps_used() == s1
+
+    // Monotonic: larger loop => more steps
+    let h3 = NoHost {}
+    let r3 = Realm.create_realm(mut h3, sangre_js.binding.RealmConfig { url: "https://vm.test/" })
+    r3.set_exec_mode(.Vm)
+    let _ = r3.eval(mut h3, "var s = 0; for (var i = 0; i < 10; i++) s += i;", "m1.js")
+    let small_steps = r3.steps_used()
+    let _ = r3.eval(mut h3, "var s = 0; for (var i = 0; i < 100; i++) s += i;", "m2.js")
+    let big_steps = r3.steps_used()
+    assert big_steps > small_steps
+}
+
+test "vm: differential corpus run and compile coverage" {
+    provide { std.sys.Host } {
+        let names = std.sys.Fs.list("corpus/run")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let diffs: u64 = 0
+        let compiled_total: u64 = 0
+        let fallback_total: u64 = 0
+        for f in files {
+            let path = "corpus/run/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let t_res = run_source_with_mode(text, .Tree)
+            let it = Interp.new()
+            it.rt.exec_mode = .Vm
+            let host = NoHost {}
+            let er = try { it.eval_script(mut host, text)? }
+            let jerrs = it.drain_jobs(mut host)
+            let v_res = RunResult { output: it.rt.output.clone() }
+            if er is .Ok(_) && jerrs.len() > 0 {
+                v_res.ok = false
+                v_res.error = it.format_thrown(mut host, jerrs[0].value)
+            }
+            if er is .Err(t) {
+                v_res.ok = false
+                v_res.error = it.format_thrown(mut host, t.value)
+            }
+            compiled_total = compiled_total + it.rt.vm_compiled_count
+            fallback_total = fallback_total + it.rt.vm_fallback_count
+            let same = t_res.ok == v_res.ok && t_res.output.len() == v_res.output.len()
+            if same {
+                for i in 0..t_res.output.len() {
+                    if t_res.output[i] != v_res.output[i] { same = false }
+                }
+            }
+            if same && !t_res.ok && t_res.error != v_res.error { same = false }
+            if !same {
+                diffs = diffs + 1
+                dbg("VM CORPUS DIFF: ${f} tree_ok=${t_res.ok} vm_ok=${v_res.ok}")
+            }
+        }
+        let total = compiled_total + fallback_total
+        let pct = if total > 0 { (compiled_total * 100) / total } else { 0 }
+        dbg("vm corpus/run: ${files.len()} files, ${diffs} diffs, compiled=${compiled_total}/${total} (${pct}%)")
+        assert files.len() > 0
+        assert diffs == 0
+        assert compiled_total > 0
+    }
+}
+
+test "vm + gc stress: corpus dom and click counter with mid-run safepoints" {
+    provide { std.sys.Host } {
+        // 1. DOM corpus under VM + GC stress
+        let names = std.sys.Fs.list("corpus/dom")?
+        let files: Vec<str> = []
+        for n in names {
+            if n.name.ends_with(".js") { files.push(n.name.clone()) }
+        }
+        files.sort()
+        let failed: u64 = 0
+        let collections: u64 = 0
+        let compiled: u64 = 0
+        let fallback: u64 = 0
+        for f in files {
+            let path = "corpus/dom/"
+            path.push(f)
+            let text = std.sys.Fs.read_text(path)?
+            let epath = path[0..path.len() - 3].clone()
+            epath.push(".expected")
+            let etext = std.sys.Fs.read_text(epath)?
+            let h = FakeHost.new_page()
+            let body = h.body_index()
+            let _ = h.add_element(body, "button", "btn", "Count")
+            let _ = h.add_element(body, "p", "out", "")
+            let _ = h.add_element(body, "ul", "list", "")
+            let inp = h.add_element(body, "input", "name", "")
+            h.nodes[inp.to_u64()].attrs.push(("value", "Ada"))
+            let _ = h.add_element(body, "button", "add", "Add")
+            let _ = h.add_element(body, "button", "greet", "Greet")
+            h.canned.push(("/todos.json", 200, "[\"one\", \"two\"]"))
+            let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+            r.set_exec_mode(.Vm)
+            r.set_gc_mode(2)
+            let c = r.eval(mut h, text, f)
+            let got = ""
+            if c is .Thrown(e) {
+                got.push("throws: ")
+                got.push(e.name)
+                got.push(": ")
+                got.push(e.message)
+                got.push("\n")
+            }
+            let _ = r.run_microtasks(mut h)
+            for line in text.split("\n") {
+                let l = line.trim()
+                if l.starts_with("// click: ") {
+                    let id = l[10..l.len()].trim().clone()
+                    if h.by_id(id) is .Some(t) {
+                        let dd = r.dispatch_event(mut h, t, sangre_js.binding.Event { kind: "click" }); for de in dd.errors { dbg("DISPATCH ERR ${f}: ${de.name}: ${de.message}") }
+                    }
+                    for me in r.run_microtasks(mut h) { dbg("CLICK MICRO ERR ${f}: ${me.name}: ${me.message}") }
+                } else if l.starts_with("// input: ") {
+                    let spec = l[10..l.len()].trim().clone()
+                    let eq = 0
+                    for i in 0..spec.len() { if spec[i..i + 1] == "=" { eq = i; break } }
+                    let id = spec[0..eq].clone()
+                    let v = spec[eq + 1..spec.len()].clone()
+                    if h.by_id(id) is .Some(t) { h.nodes[t.index.to_u64()].value = .Some(v) }
+                } else if l == "// drive" {
+                    let _ = drive(mut r, mut h, 50)
+                }
+            }
+            let merrs = r.run_microtasks(mut h)
+            for me in merrs { dbg("MICRO ERR ${f}: ${me.name}: ${me.message}") }
+            for o in r.output() { got.push(o); got.push("\n") }
+            for child in h.nodes[body.to_u64()].children {
+                if h.nodes[child.to_u64()].kind is .Element {
+                    got.push("dom: ")
+                    got.push(h.serialize_node(child, true))
+                    got.push("\n")
+                }
+            }
+            collections = collections + r.heap_stats().collections
+            compiled = compiled + r.it.rt.vm_compiled_count
+            fallback = fallback + r.it.rt.vm_fallback_count
+            // Compare non-dom and dom lines
+            let g: Vec<str> = []
+            let gd: Vec<str> = []
+            for l in got.split("\n") {
+                if l.starts_with("dom: ") { gd.push(l.clone()) } else if l != "" { g.push(l.clone()) }
+            }
+            let w: Vec<str> = []
+            let wd: Vec<str> = []
+            for l in etext.split("\n") {
+                if l.starts_with("dom: ") { wd.push(l.clone()) } else if l != "" { w.push(l.clone()) }
+            }
+            let ok = g.len() == w.len() && r.heap_stats().collections > 0
+            if ok {
+                for i in 0..g.len() { if g[i] != w[i] { ok = false } }
+                for d in wd { if !gd.contains(d) { ok = false } }
+            }
+            if !ok { failed = failed + 1; dbg("vm+gc stress corpus/dom FAIL ${f} GOT=[${got}] WANT=[${etext}]") }
+        }
+
+        // 2. Click-counter acceptance page under VM + GC stress
+        let page = std.sys.Fs.read_text("tests/pages/click-counter.html")?
+        let b_pos: u64 = match try { std.text.find(page, "<body>")? } { .Ok(v) => v + 6, .Err(_) => 0 }
+        let be_pos: u64 = match try { std.text.find(page, "</body>")? } { .Ok(v) => v, .Err(_) => 0 }
+        let body_html = page[b_pos..be_pos].clone()
+        let s_pos: u64 = match try { std.text.find(body_html, "<script>")? } { .Ok(v) => v, .Err(_) => 0 }
+        let se_pos: u64 = match try { std.text.find(body_html, "</script>")? } { .Ok(v) => v, .Err(_) => 0 }
+        let script = body_html[s_pos + 8..se_pos].clone()
+        let markup = body_html[0..s_pos].clone()
+        let ph = FakeHost.new_page()
+        let pb = ph.body_index()
+        for root in ph.parse_fragment(markup) { ph.attach(pb, root) }
+        let pr = Realm.create_realm(mut ph, sangre_js.binding.RealmConfig { url: "https://example.test/click-counter.html" })
+        pr.set_exec_mode(.Vm)
+        pr.set_gc_mode(2)
+        let pc = pr.eval(mut ph, script, "click-counter.html")
+        assert pc is .Value(_)
+        assert pr.run_microtasks(mut ph).len() == 0
+        if ph.by_id("inc") is .Some(inc_btn) {
+            let _ = pr.dispatch_event(mut ph, inc_btn, sangre_js.binding.Event { kind: "click" })
+            let _ = pr.dispatch_event(mut ph, inc_btn, sangre_js.binding.Event { kind: "click" })
+        }
+        if ph.by_id("count") is .Some(cnt_el) {
+            assert ph.text_of(cnt_el.index) == "2"
+        } else {
+            assert false
+        }
+        collections = collections + pr.heap_stats().collections
+        dbg("vm+gc stress: dom=${files.len()} failed=${failed} collections=${collections} compiled=${compiled} fallback=${fallback}")
+        assert files.len() > 0
+        assert failed == 0
+    }
+}

@@ -1,0 +1,489 @@
+namespace sangre_js
+
+/// Execution mode for JS functions and scripts.
+@derive(Copy, Eq)
+pub enum ExecMode {
+    Tree,
+    Vm,
+}
+
+/// Sentinel stored in UserFn.code when compilation was attempted and fell back
+/// to the tree-walker, so subsequent calls do not re-attempt compilation.
+pub const COMPILE_FALLBACK: u32 = 4294967295
+
+/// Register-based bytecode opcodes.
+/// Each instruction is a u32: (op << 24) | (a << 16) | (b << 8) | c
+/// or (op << 24) | (a << 16) | bx, where bx = (b << 8) | c.
+@derive(Copy, Eq)
+pub enum VmOp {
+    Nop,
+    // Moves and constants
+    Mov,
+    LoadConst,
+    LoadUndef,
+    LoadNull,
+    LoadBool,
+    LoadThis,
+    LoadInt,
+    // TDZ tracking for let/const registers
+    SetInit,
+    CheckInit,
+    // Closure cells (local and captured upvalues)
+    NewCell,
+    GetLocalCell,
+    SetLocalCell,
+    SetLocalCellInit,
+    CheckLocalCellInit,
+    GetUpval,
+    SetUpval,
+    CheckUpvalInit,
+    // Globals (inline-cached)
+    GetGlobal,
+    SetGlobal,
+    TypeofGlobal,
+    // Properties and elements
+    GetProp,
+    SetProp,
+    GetElem,
+    SetElem,
+    DeleteProp,
+    DeleteElem,
+    ToPropKey,
+    // Literals and closures
+    NewArray,
+    NewObject,
+    DefineOwnProp,
+    DefineOwnElem,
+    Closure,
+    // Arithmetic, bitwise, comparison, unary
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    StrictEq,
+    StrictNe,
+    In,
+    InstanceOf,
+    Neg,
+    Pos,
+    Not,
+    BitNot,
+    Typeof,
+    Void,
+    ToNum,
+    Inc,
+    Dec,
+    // Control flow and step charging
+    Jump,
+    JumpIfFalse,
+    JumpIfTrue,
+    JumpIfNullish,
+    JumpIfNotNullish,
+    LoopBack,
+    Charge,
+    // Calls and returns
+    Call,
+    CallMethod,
+    Construct,
+    Return,
+    ReturnUndef,
+    // Exceptions and finally
+    Throw,
+    CatchVal,
+    EndFinally,
+    // For-of iteration
+    ForOfInit,
+    ForOfNext,
+    ForOfClose,
+    // Reserved for direct eval (docs/vm.md section 14)
+    Eval,
+}
+
+pub fn op_code(op: VmOp) -> u32 {
+    match op {
+        .Nop => 0,
+        .Mov => 1,
+        .LoadConst => 2,
+        .LoadUndef => 3,
+        .LoadNull => 4,
+        .LoadBool => 5,
+        .LoadThis => 6,
+        .LoadInt => 7,
+        .SetInit => 8,
+        .CheckInit => 9,
+        .NewCell => 10,
+        .GetLocalCell => 11,
+        .SetLocalCell => 12,
+        .SetLocalCellInit => 13,
+        .CheckLocalCellInit => 14,
+        .GetUpval => 15,
+        .SetUpval => 16,
+        .CheckUpvalInit => 17,
+        .GetGlobal => 18,
+        .SetGlobal => 19,
+        .TypeofGlobal => 20,
+        .GetProp => 21,
+        .SetProp => 22,
+        .GetElem => 23,
+        .SetElem => 24,
+        .DeleteProp => 25,
+        .DeleteElem => 26,
+        .NewArray => 27,
+        .NewObject => 28,
+        .DefineOwnProp => 29,
+        .DefineOwnElem => 30,
+        .Closure => 31,
+        .Add => 32,
+        .Sub => 33,
+        .Mul => 34,
+        .Div => 35,
+        .Mod => 36,
+        .Pow => 37,
+        .BitAnd => 38,
+        .BitOr => 39,
+        .BitXor => 40,
+        .Shl => 41,
+        .Shr => 42,
+        .Ushr => 43,
+        .Lt => 44,
+        .Le => 45,
+        .Gt => 46,
+        .Ge => 47,
+        .Eq => 48,
+        .Ne => 49,
+        .StrictEq => 50,
+        .StrictNe => 51,
+        .In => 52,
+        .InstanceOf => 53,
+        .Neg => 54,
+        .Pos => 55,
+        .Not => 56,
+        .BitNot => 57,
+        .Typeof => 58,
+        .Void => 59,
+        .ToNum => 60,
+        .Inc => 61,
+        .Dec => 62,
+        .Jump => 63,
+        .JumpIfFalse => 64,
+        .JumpIfTrue => 65,
+        .JumpIfNullish => 66,
+        .JumpIfNotNullish => 67,
+        .LoopBack => 68,
+        .Charge => 69,
+        .Call => 70,
+        .CallMethod => 71,
+        .Construct => 72,
+        .Return => 73,
+        .ReturnUndef => 74,
+        .Throw => 75,
+        .CatchVal => 76,
+        .EndFinally => 77,
+        .ForOfInit => 78,
+        .ForOfNext => 79,
+        .ForOfClose => 80,
+        .ToPropKey => 81,
+        .Eval => 82,
+    }
+}
+
+pub fn op_name(code: u32) -> str {
+    match code {
+        0 => "Nop",
+        1 => "Mov",
+        2 => "LoadConst",
+        3 => "LoadUndef",
+        4 => "LoadNull",
+        5 => "LoadBool",
+        6 => "LoadThis",
+        7 => "LoadInt",
+        8 => "SetInit",
+        9 => "CheckInit",
+        10 => "NewCell",
+        11 => "GetLocalCell",
+        12 => "SetLocalCell",
+        13 => "SetLocalCellInit",
+        14 => "CheckLocalCellInit",
+        15 => "GetUpval",
+        16 => "SetUpval",
+        17 => "CheckUpvalInit",
+        18 => "GetGlobal",
+        19 => "SetGlobal",
+        20 => "TypeofGlobal",
+        21 => "GetProp",
+        22 => "SetProp",
+        23 => "GetElem",
+        24 => "SetElem",
+        25 => "DeleteProp",
+        26 => "DeleteElem",
+        27 => "NewArray",
+        28 => "NewObject",
+        29 => "DefineOwnProp",
+        30 => "DefineOwnElem",
+        31 => "Closure",
+        32 => "Add",
+        33 => "Sub",
+        34 => "Mul",
+        35 => "Div",
+        36 => "Mod",
+        37 => "Pow",
+        38 => "BitAnd",
+        39 => "BitOr",
+        40 => "BitXor",
+        41 => "Shl",
+        42 => "Shr",
+        43 => "Ushr",
+        44 => "Lt",
+        45 => "Le",
+        46 => "Gt",
+        47 => "Ge",
+        48 => "Eq",
+        49 => "Ne",
+        50 => "StrictEq",
+        51 => "StrictNe",
+        52 => "In",
+        53 => "InstanceOf",
+        54 => "Neg",
+        55 => "Pos",
+        56 => "Not",
+        57 => "BitNot",
+        58 => "Typeof",
+        59 => "Void",
+        60 => "ToNum",
+        61 => "Inc",
+        62 => "Dec",
+        63 => "Jump",
+        64 => "JumpIfFalse",
+        65 => "JumpIfTrue",
+        66 => "JumpIfNullish",
+        67 => "JumpIfNotNullish",
+        68 => "LoopBack",
+        69 => "Charge",
+        70 => "Call",
+        71 => "CallMethod",
+        72 => "Construct",
+        73 => "Return",
+        74 => "ReturnUndef",
+        75 => "Throw",
+        76 => "CatchVal",
+        77 => "EndFinally",
+        78 => "ForOfInit",
+        79 => "ForOfNext",
+        80 => "ForOfClose",
+        81 => "ToPropKey",
+        82 => "Eval",
+        _ => "Unknown",
+    }
+}
+
+pub fn pack_abc(op: VmOp, a: u32, b: u32, c: u32) -> u32 {
+    (op_code(op) << 24) | ((a & 255) << 16) | ((b & 255) << 8) | (c & 255)
+}
+
+pub fn pack_abx(op: VmOp, a: u32, bx: u32) -> u32 {
+    (op_code(op) << 24) | ((a & 255) << 16) | (bx & 65535)
+}
+
+pub fn ins_op(ins: u32) -> u32 { (ins >> 24) & 255 }
+pub fn ins_a(ins: u32) -> u32 { (ins >> 16) & 255 }
+pub fn ins_b(ins: u32) -> u32 { (ins >> 8) & 255 }
+pub fn ins_c(ins: u32) -> u32 { ins & 255 }
+pub fn ins_bx(ins: u32) -> u32 { ins & 65535 }
+
+/// Inline cache slot for a property GetProp or SetProp site.
+/// Lives in Chunk.ics (never inside Obj). Validated against key, dead flag,
+/// and gc_epoch (rt.gc_collections) so reused object/slot ids cannot stale-hit.
+/// Designed so shape_id or interned property atoms can be added here later.
+pub struct IcSlot {
+    pub key: str = "",
+    /// Cached slot index in Obj.props.
+    pub slot: u64 = 0,
+    /// Holder object id when hit is on a prototype (0 = own property on receiver).
+    pub holder: u32 = 0,
+    /// Receiver's cached prototype id when holder != 0.
+    pub proto_id: u32 = 0,
+    /// 0 = empty, 1 = own data property, 2 = prototype data property.
+    pub state: u8 = 0,
+    /// rt.gc_collections stamp when this entry was populated.
+    pub gc_epoch: u64 = 0,
+}
+
+/// Inline cache slot for a global variable read/write site.
+pub struct GlobalIcSlot {
+    pub name: str = "",
+    /// Cached slot index in rt.objects[rt.global].props.
+    pub slot: u64 = 0,
+    pub valid: bool = false,
+    pub gc_epoch: u64 = 0,
+}
+
+/// Exception handler range in a compiled chunk.
+/// Inner handlers appear before outer handlers in Chunk.handlers.
+@derive(Copy)
+pub struct VmHandler {
+    pub start_pc: u32 = 0,
+    pub end_pc: u32 = 0,
+    /// Catch entry pc (0 if none).
+    pub catch_pc: u32 = 0,
+    /// Finally entry pc (0 if none).
+    pub finally_pc: u32 = 0,
+    /// Registers used by finally to record pending completion (kind, value, target_pc).
+    pub fin_kind_reg: u32 = 0,
+    pub fin_val_reg: u32 = 0,
+    pub fin_target_reg: u32 = 0,
+    pub iter_depth: u32 = 0,
+}
+
+/// Describes how a nested closure captures one upvalue from its enclosing frame.
+@derive(Copy)
+pub struct UpvalCapture {
+    /// True if captured from enclosing frame's local_cells; false if from enclosing frame's upvals.
+    pub is_local: bool = true,
+    /// Index in enclosing frame's local_cells or upvals.
+    pub index: u32 = 0,
+}
+
+/// Descriptor for a nested function/arrow created by the Closure opcode.
+pub struct SubFnDesc {
+    pub node: u32 = 0,
+    pub source: u32 = 0,
+    pub name: str = "",
+    pub arrow: bool = false,
+    pub strict: bool = false,
+    pub is_generator: bool = false,
+    pub is_async: bool = false,
+    pub captures: Vec<UpvalCapture> = [],
+    /// Pre-compiled chunk id in Rt.chunks.
+    pub chunk_id: u32 = 0,
+}
+
+/// Active for-of iterator on the VM iterator stack.
+@derive(Copy)
+pub struct VmIter {
+    /// 0 = fast Array iterator, 1 = generic protocol iterator.
+    pub kind: u8 = 0,
+    pub obj: u32 = 0,
+    pub next_method: Value = .Undefined,
+    pub pos: u64 = 0,
+    pub active: bool = true,
+}
+
+/// A heap-allocated mutable cell for a variable captured by one or more closures.
+@derive(Copy)
+pub struct VmCell {
+    pub value: Value = .Undefined,
+    pub initialized: bool = true,
+    pub mutable: bool = true,
+}
+
+/// A compiled bytecode function or top-level script.
+pub struct Chunk {
+    pub code: Vec<u32> = [],
+    pub consts: Vec<Value> = [],
+    pub names: Vec<str> = [],
+    pub ics: Vec<IcSlot> = [],
+    pub global_ics: Vec<GlobalIcSlot> = [],
+    pub handlers: Vec<VmHandler> = [],
+    pub subfns: Vec<SubFnDesc> = [],
+    /// Total register window size (params + locals + temps).
+    pub n_regs: u32 = 0,
+    /// Number of formal parameters (placed in regs 0..n_params).
+    pub n_params: u32 = 0,
+    /// Number of local closure cells allocated in this frame.
+    pub n_local_cells: u32 = 0,
+    /// Number of captured upvalues expected by this function.
+    pub n_upvals: u32 = 0,
+    /// Parameter indices that are captured into local cells: (param_idx, cell_slot).
+    pub captured_params: Vec<(u32, u32)> = [],
+    pub strict: bool = false,
+    pub arrow: bool = false,
+    pub is_script: bool = false,
+    pub has_tdz: bool = false,
+    /// True if the function observes 'arguments' (strict unmapped only; sloppy falls back).
+    pub needs_arguments: bool = false,
+    pub arguments_reg: u32 = 0,
+    pub arguments_cell: Option<u32> = .None,
+    pub source: u32 = 0,
+    pub name: str = "",
+}
+
+/// One live activation frame on the VM call stack.
+/// All values live here or in Rt.vm_regs so GC can trace them precisely.
+pub struct VmFrame {
+    pub chunk_id: u32 = 0,
+    pub pc: u32 = 0,
+    /// Base index in Rt.vm_regs for this frame's register window.
+    pub base: u64 = 0,
+    pub n_regs: u32 = 0,
+    /// Destination register in caller frame (ignored for bottom frame).
+    pub ret_reg: u32 = 0,
+    pub this_val: Value = .Undefined,
+    pub callee: Value = .Undefined,
+    pub new_target: Value = .Undefined,
+    /// Enclosing tree-walker Env for closures created inside tree-walker frames
+    /// (or global_env for top-level functions).
+    pub outer_env: u32 = 0,
+    /// True when outer_env is not global_env, so unresolved names must check outer_env.
+    pub has_outer_env: bool = false,
+    /// Local closure cells owned by this frame (indices into Rt.vm_cells).
+    pub local_cells: Vec<u32> = [],
+    /// Captured upvalue cells (indices into Rt.vm_cells).
+    pub upvals: Vec<u32> = [],
+    /// Per-register initialized flags (populated only when chunk.has_tdz is true).
+    pub reg_init: Vec<bool> = [],
+    /// Base index in Rt.vm_iters for this frame (for unwinding).
+    pub iter_base: u64 = 0,
+    /// Saved it.src before entering this frame.
+    pub saved_src: u32 = 0,
+}
+
+/// Formats a compiled chunk as human-readable assembly for debugging and unit tests.
+pub fn Chunk.disassemble(ch: Chunk) -> str {
+    let out = "chunk "
+    out.push(if ch.name.is_empty() { "<anon>" } else { ch.name.clone() })
+    out.push(" regs=")
+    std.text.push_u64(mut out, ch.n_regs.to_u64())
+    out.push(" params=")
+    std.text.push_u64(mut out, ch.n_params.to_u64())
+    out.push(" cells=")
+    std.text.push_u64(mut out, ch.n_local_cells.to_u64())
+    out.push(" upvals=")
+    std.text.push_u64(mut out, ch.n_upvals.to_u64())
+    out.push("\n")
+    for pc in 0..ch.code.len() {
+        let ins = ch.code[pc]
+        let op = ins_op(ins)
+        let a = ins_a(ins)
+        let b = ins_b(ins)
+        let c = ins_c(ins)
+        let bx = ins_bx(ins)
+        out.push("  ")
+        std.text.push_u64(mut out, pc)
+        out.push(": ")
+        out.push(op_name(op))
+        out.push(" a=")
+        std.text.push_u64(mut out, a.to_u64())
+        out.push(" b=")
+        std.text.push_u64(mut out, b.to_u64())
+        out.push(" c=")
+        std.text.push_u64(mut out, c.to_u64())
+        out.push(" (bx=")
+        std.text.push_u64(mut out, bx.to_u64())
+        out.push(")\n")
+    }
+    out
+}

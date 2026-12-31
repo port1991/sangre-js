@@ -79,7 +79,10 @@ pub fn Realm.eval<H: sangre_js.binding.Host>(mut r: Realm, mut host: H, source: 
 pub fn Realm.run_microtasks<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> Vec<sangre_js.binding.Exception> {
     r.begin()
     let out: Vec<sangre_js.binding.Exception> = []
-    for t in r.it.drain_jobs(mut host) { out.push(r.it.exception_of(mut host, t)) }
+    r.it.rt.tree_depth = r.it.rt.tree_depth + 1
+    let jerrs = r.it.drain_jobs(mut host)
+    r.it.rt.tree_depth = r.it.rt.tree_depth - 1
+    for t in jerrs { out.push(r.it.exception_of(mut host, t)) }
     r.maybe_gc(host)
     out
 }
@@ -149,13 +152,18 @@ pub fn Realm.run_task<H: sangre_js.binding.Host>(mut r: Realm, mut host: H) -> s
         },
         .Event { target, event } => {
             let eo = r.it.new_event(mut host, event)
-            let res = try { r.it.dispatch_dom_event(mut host, target, eo)? }
+            r.it.rt.tree_depth = r.it.rt.tree_depth + 1
+    let res = try { r.it.dispatch_dom_event(mut host, target, eo)? }
+    r.it.rt.tree_depth = r.it.rt.tree_depth - 1
             if res is .Ok(errs) {
                 for e in errs { errors.push(r.it.exception_of(mut host, e)) }
             }
         },
     }
-    for t2 in r.it.drain_jobs(mut host) { errors.push(r.it.exception_of(mut host, t2)) }
+    r.it.rt.tree_depth = r.it.rt.tree_depth + 1
+    let jerrs = r.it.drain_jobs(mut host)
+    r.it.rt.tree_depth = r.it.rt.tree_depth - 1
+    for t2 in jerrs { errors.push(r.it.exception_of(mut host, t2)) }
     let was_aborted = stopped || r.it.rt.aborted
     r.maybe_gc(host)
     sangre_js.binding.TaskRun { ran: true, errors, queued: r.it.rt.dom.tasks.len(), aborted: was_aborted }
@@ -188,7 +196,9 @@ pub fn Realm.dispatch_event<H: sangre_js.binding.Host>(mut r: Realm, mut host: H
     r.begin()
     let eo = r.it.new_event(mut host, event)
     let errors: Vec<sangre_js.binding.Exception> = []
+    r.it.rt.tree_depth = r.it.rt.tree_depth + 1
     let res = try { r.it.dispatch_dom_event(mut host, target, eo)? }
+    r.it.rt.tree_depth = r.it.rt.tree_depth - 1
     if res is .Ok(errs) {
         for e in errs { errors.push(r.it.exception_of(mut host, e)) }
     }
@@ -279,6 +289,11 @@ pub fn Realm.take_released(mut r: Realm) -> Vec<sangre_js.binding.NodeId> {
 }
 
 /// Configures prototype GC mode: 0 = off, 1 = auto at safepoints, 2 = stress (collect + verify at every safepoint).
+/// Selects the execution engine (Tree by default, or Vm).
+pub fn Realm.set_exec_mode(mut r: Realm, mode: ExecMode) {
+    r.it.rt.exec_mode = mode
+}
+
 pub fn Realm.set_gc_mode(mut r: Realm, mode: u8) {
     r.it.rt.gc_enabled = mode >= 1
     r.it.rt.gc_stress = mode >= 2

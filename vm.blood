@@ -1,0 +1,1165 @@
+namespace sangre_js
+
+// Register-based bytecode VM dispatch loop (docs/vm.md).
+
+/// Charges `cost` steps, checks abort / memory / step limits, and runs a
+/// mid-run GC safepoint when no tree-walker frame is active.
+priv fn Interp.vm_charge<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, cost: u64) -> () fails { Thrown } {
+    if it.rt.aborted { fail it.stop_error(mut host) }
+    if it.rt.heap_limit_bytes > 0 && it.rt.heap_bytes > it.rt.heap_limit_bytes {
+        it.rt.aborted = true
+        it.rt.abort_reason = "script exceeded the memory limit"
+        fail it.stop_error(mut host)
+    }
+    it.rt.steps = it.rt.steps + cost
+    if it.rt.steps > it.rt.step_limit {
+        it.rt.aborted = true
+        it.rt.abort_reason = "script exceeded the step limit"
+        fail it.stop_error(mut host)
+    }
+    // Mid-run GC safepoint (only when no tree-walker frame is active on the native stack).
+    if it.rt.tree_depth == 0 && (it.rt.gc_stress || (it.rt.gc_enabled && it.rt.heap_bytes >= it.rt.gc_threshold)) {
+        let col = it.rt.collect_gc(host)
+        for n in col.released {
+            if it.rt.dom.pending_released_set.get_view(n) is .None {
+                it.rt.dom.pending_released_set.insert(n, true)
+                it.rt.dom.pending_released.push(n)
+            }
+        }
+    }
+}
+
+priv fn Interp.vm_prepare_this<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, f: UserFn, this_val: Value) -> Value fails { Thrown } {
+    if f.arrow { return f.lexical_this }
+    if f.strict { return this_val }
+    if this_val is .Undefined || this_val is .Null { return .Obj(it.rt.global) }
+    if this_val is .Obj(_) { return this_val }
+    .Obj(it.box_primitive(mut host, this_val)?)
+}
+
+priv fn Interp.vm_make_strict_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>) -> Value {
+    let a = it.make_arguments(mut host, args)
+    if a is .Obj(o) {
+        let t = it.throw_type_error_fn()
+        it.rt.define(o, "callee", Property { kind: .Accessor, getter: t, setter: t, writable: false, enumerable: false, configurable: false })
+        it.rt.objects[o.to_u64()].bound = .Some((.Undefined, .Undefined, []))
+    }
+    a
+}
+
+priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    fo: u32,
+    f: UserFn,
+    chunk_id: u32,
+    this_val: Value,
+    args_start: u64,
+    argc: u64,
+    args_vec: Option<Vec<Value>>,
+    new_target: Value,
+    ret_reg: u32,
+) -> () fails { Thrown } {
+    let prepared_this = it.vm_prepare_this(mut host, f, this_val)?
+    let n_regs = it.rt.chunks[chunk_id.to_u64()].n_regs
+    let n_params = it.rt.chunks[chunk_id.to_u64()].n_params
+    let n_cells = it.rt.chunks[chunk_id.to_u64()].n_local_cells
+    let has_tdz = it.rt.chunks[chunk_id.to_u64()].has_tdz
+    let needs_args = it.rt.chunks[chunk_id.to_u64()].needs_arguments
+
+    let base = it.rt.vm_regs.len()
+    for _ in 0..n_regs.to_u64() { it.rt.vm_regs.push(.Undefined) }
+
+    // Copy arguments into parameter registers 0..n_params
+    let copy_n = if argc < n_params.to_u64() { argc } else { n_params.to_u64() }
+    match args_vec {
+        .Some(av) => {
+            for i in 0..copy_n { it.rt.vm_regs[base + i] = av[i] }
+        },
+        .None => {
+            for i in 0..copy_n { it.rt.vm_regs[base + i] = it.rt.vm_regs[args_start + i] }
+        },
+    }
+
+    // Allocate local closure cells
+    let local_cells: Vec<u32> = []
+    for _ in 0..n_cells.to_u64() { local_cells.push(0) }
+    let cap_params = it.rt.chunks[chunk_id.to_u64()].captured_params.clone()
+    for (pidx, cslot) in cap_params {
+        let pv = it.rt.vm_regs[base + pidx.to_u64()]
+        local_cells[cslot.to_u64()] = it.rt.new_vm_cell(VmCell { value: pv, initialized: true, mutable: true })
+    }
+
+    // If strict function observes 'arguments', create unmapped arguments object
+    if needs_args {
+        let av: Vec<Value> = match args_vec {
+            .Some(v) => v,
+            .None => {
+                let tmp: Vec<Value> = []
+                for i in 0..argc { tmp.push(it.rt.vm_regs[args_start + i]) }
+                tmp
+            },
+        }
+        let arg_obj = it.vm_make_strict_args(mut host, av)
+        if it.rt.chunks[chunk_id.to_u64()].arguments_cell is .Some(cs) {
+            local_cells[cs.to_u64()] = it.rt.new_vm_cell(VmCell { value: arg_obj, initialized: true, mutable: true })
+        } else {
+            let ar = it.rt.chunks[chunk_id.to_u64()].arguments_reg
+            it.rt.vm_regs[base + ar.to_u64()] = arg_obj
+        }
+    }
+
+    let upvals: Vec<u32> = if f.upval_id > 0 {
+        it.rt.vm_upval_lists[(f.upval_id - 1).to_u64()].clone()
+    } else {
+        []
+    }
+
+    let reg_init: Vec<bool> = []
+    if has_tdz {
+        for _ in 0..n_regs.to_u64() { reg_init.push(false) }
+    }
+
+    let saved_src = it.src
+    it.src = it.rt.chunks[chunk_id.to_u64()].source
+    let iter_base = it.rt.vm_iters.len()
+    it.rt.vm_frames.push(VmFrame {
+        chunk_id,
+        pc: 0,
+        base,
+        n_regs,
+        ret_reg,
+        this_val: prepared_this,
+        callee: .Obj(fo),
+        new_target,
+        outer_env: f.env,
+        has_outer_env: f.env != it.rt.global_env,
+        local_cells: move local_cells,
+        upvals: move upvals,
+        reg_init: move reg_init,
+        iter_base,
+        saved_src,
+    })
+}
+
+/// Runs a compiled UserFn on the register VM.
+pub fn Interp.vm_call_user<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    fo: u32,
+    f: UserFn,
+    chunk_id: u32,
+    this_val: Value,
+    args: Vec<Value>,
+    new_target: Value,
+) -> Value fails { Thrown } {
+    let entry_depth = it.rt.vm_frames.len()
+    let argc = args.len()
+    it.vm_push_frame(mut host, fo, f, chunk_id, this_val, 0, argc, .Some(args.clone()), new_target, 0)?
+    it.vm_run_loop(mut host, entry_depth)?
+}
+
+/// Runs a compiled top-level script chunk on the register VM.
+pub fn Interp.vm_run_script<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, chunk_id: u32) -> Value fails { Thrown } {
+    let entry_depth = it.rt.vm_frames.len()
+    let n_regs = it.rt.chunks[chunk_id.to_u64()].n_regs
+    let n_cells = it.rt.chunks[chunk_id.to_u64()].n_local_cells
+    let has_tdz = it.rt.chunks[chunk_id.to_u64()].has_tdz
+    let base = it.rt.vm_regs.len()
+    for _ in 0..n_regs.to_u64() { it.rt.vm_regs.push(.Undefined) }
+    let local_cells: Vec<u32> = []
+    for _ in 0..n_cells.to_u64() { local_cells.push(0) }
+    let reg_init: Vec<bool> = []
+    if has_tdz {
+        for _ in 0..n_regs.to_u64() { reg_init.push(false) }
+    }
+    let saved_src = it.src
+    it.src = it.rt.chunks[chunk_id.to_u64()].source
+    let iter_base = it.rt.vm_iters.len()
+    it.rt.vm_frames.push(VmFrame {
+        chunk_id,
+        pc: 0,
+        base,
+        n_regs,
+        ret_reg: 0,
+        this_val: .Obj(it.rt.global),
+        callee: .Undefined,
+        new_target: .Undefined,
+        outer_env: it.rt.global_env,
+        has_outer_env: false,
+        local_cells: move local_cells,
+        upvals: [],
+        reg_init: move reg_init,
+        iter_base,
+        saved_src,
+    })
+    it.vm_run_loop(mut host, entry_depth)?
+}
+
+priv fn Interp.vm_pop_frame_iters<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, iter_base: u64, is_throw: bool) {
+    while it.rt.vm_iters.len() > iter_base {
+        let idx = it.rt.vm_iters.len() - 1
+        let vi = it.rt.vm_iters[idx]
+        it.rt.vm_iters.truncate(idx)
+        if vi.active && vi.kind == 1 {
+            let rec = IteratorRecord { iter: vi.obj, next_method: vi.next_method }
+            let ab: Option<Thrown> = if is_throw { .Some(Thrown { value: .Undefined }) } else { .None }
+            match try { it.iterator_close(mut host, rec, ab)? } { .Ok(_) => {}, .Err(_) => {} }
+        }
+    }
+}
+
+/// Unwinds VM frames on a thrown exception. Returns true if caught by a VM
+/// handler (execution continues), or false if unwound past `entry_depth`.
+priv fn Interp.vm_unwind<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, entry_depth: u64, ex: Value) -> bool {
+    // Aborts (step or memory limit) are never catchable.
+    if it.rt.aborted {
+        while it.rt.vm_frames.len() > entry_depth {
+            let top = it.rt.vm_frames.len() - 1
+            let base = it.rt.vm_frames[top].base
+            let ib = it.rt.vm_frames[top].iter_base
+            let ssrc = it.rt.vm_frames[top].saved_src
+            it.rt.vm_iters.truncate(ib)
+            it.rt.vm_regs.truncate(base)
+            it.rt.vm_frames.truncate(top)
+            it.src = ssrc
+            if top > entry_depth && it.rt.depth > 0 { it.rt.depth = it.rt.depth - 1 }
+        }
+        return false
+    }
+
+    while it.rt.vm_frames.len() > entry_depth {
+        let top = it.rt.vm_frames.len() - 1
+        let cid = it.rt.vm_frames[top].chunk_id.to_u64()
+        let ex_pc = if it.rt.vm_frames[top].pc > 0 { it.rt.vm_frames[top].pc - 1 } else { 0 }
+        let base = it.rt.vm_frames[top].base
+        let n_h = it.rt.chunks[cid].handlers.len()
+        for hi in 0..n_h {
+            let h = it.rt.chunks[cid].handlers[hi]
+            if ex_pc >= h.start_pc && ex_pc < h.end_pc {
+                let target_ib = it.rt.vm_frames[top].iter_base + h.iter_depth.to_u64()
+                it.vm_pop_frame_iters(mut host, target_ib, true)
+                if h.catch_pc != 0 {
+                    it.rt.vm_pending_ex = ex
+                    it.rt.vm_frames[top].pc = h.catch_pc
+                    return true
+                }
+                if h.finally_pc != 0 {
+                    it.rt.vm_regs[base + h.fin_kind_reg.to_u64()] = .Num(1.0)
+                    it.rt.vm_regs[base + h.fin_val_reg.to_u64()] = ex
+                    it.rt.vm_frames[top].pc = h.finally_pc
+                    return true
+                }
+            }
+        }
+        // No handler in this frame: pop it and unwind to caller.
+        let ib = it.rt.vm_frames[top].iter_base
+        let ssrc = it.rt.vm_frames[top].saved_src
+        it.vm_pop_frame_iters(mut host, ib, true)
+        it.rt.vm_regs.truncate(base)
+        it.rt.vm_frames.truncate(top)
+        it.src = ssrc
+        if top > entry_depth && it.rt.depth > 0 { it.rt.depth = it.rt.depth - 1 }
+    }
+    false
+}
+
+/// Executes one potentially-throwing VM step helper; separated so the main loop
+/// can catch Thrown and call vm_unwind cleanly.
+priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, entry_depth: u64) -> Value fails { Thrown } {
+    loop {
+        let top = it.rt.vm_frames.len() - 1
+        let cid = it.rt.vm_frames[top].chunk_id.to_u64()
+        let pc = it.rt.vm_frames[top].pc
+        let ins = it.rt.chunks[cid].code[pc.to_u64()]
+        it.rt.vm_frames[top].pc = pc + 1
+
+        let op = ins_op(ins)
+        let a = ins_a(ins).to_u64()
+        let b = ins_b(ins).to_u64()
+        let c = ins_c(ins).to_u64()
+        let bx = ins_bx(ins).to_u64()
+        let base = it.rt.vm_frames[top].base
+
+        // Ultra-fast non-throwing opcodes inline!
+        if op == 1 { // Mov
+            it.rt.vm_regs[base + a] = it.rt.vm_regs[base + b]
+            continue
+        }
+        if op == 2 { // LoadConst
+            it.rt.vm_regs[base + a] = it.rt.chunks[cid].consts[bx]
+            continue
+        }
+        if op == 3 { // LoadUndef
+            it.rt.vm_regs[base + a] = .Undefined
+            continue
+        }
+        if op == 4 { // LoadNull
+            it.rt.vm_regs[base + a] = .Null
+            continue
+        }
+        if op == 5 { // LoadBool
+            it.rt.vm_regs[base + a] = .Bool(b != 0)
+            continue
+        }
+        if op == 6 { // LoadThis
+            it.rt.vm_regs[base + a] = it.rt.vm_frames[top].this_val
+            continue
+        }
+        if op == 7 { // LoadInt
+            it.rt.vm_regs[base + a] = .Num(bx.to_f64())
+            continue
+        }
+        if op == 8 { // SetInit
+            it.rt.vm_frames[top].reg_init[a] = true
+            continue
+        }
+        if op == 11 { // GetLocalCell
+            let cell_id = it.rt.vm_frames[top].local_cells[b].to_u64()
+            it.rt.vm_regs[base + a] = it.rt.vm_cells[cell_id].value
+            continue
+        }
+        if op == 12 { // SetLocalCell
+            let cell_id = it.rt.vm_frames[top].local_cells[a].to_u64()
+            it.rt.vm_cells[cell_id].value = it.rt.vm_regs[base + b]
+            continue
+        }
+        if op == 13 { // SetLocalCellInit
+            let cell_id = it.rt.vm_frames[top].local_cells[a].to_u64()
+            it.rt.vm_cells[cell_id].value = it.rt.vm_regs[base + b]
+            it.rt.vm_cells[cell_id].initialized = true
+            continue
+        }
+        if op == 15 { // GetUpval
+            let cell_id = it.rt.vm_frames[top].upvals[b].to_u64()
+            it.rt.vm_regs[base + a] = it.rt.vm_cells[cell_id].value
+            continue
+        }
+        if op == 16 { // SetUpval
+            let cell_id = it.rt.vm_frames[top].upvals[a].to_u64()
+            it.rt.vm_cells[cell_id].value = it.rt.vm_regs[base + b]
+            continue
+        }
+        if op == 63 { // Jump
+            it.rt.vm_frames[top].pc = bx.to_u32()
+            continue
+        }
+        if op == 64 { // JumpIfFalse
+            if !to_boolean(it.rt, it.rt.vm_regs[base + a]) {
+                it.rt.vm_frames[top].pc = bx.to_u32()
+            }
+            continue
+        }
+        if op == 65 { // JumpIfTrue
+            if to_boolean(it.rt, it.rt.vm_regs[base + a]) {
+                it.rt.vm_frames[top].pc = bx.to_u32()
+            }
+            continue
+        }
+        if op == 66 { // JumpIfNullish
+            let v = it.rt.vm_regs[base + a]
+            if v is .Undefined || v is .Null {
+                it.rt.vm_frames[top].pc = bx.to_u32()
+            }
+            continue
+        }
+        if op == 67 { // JumpIfNotNullish
+            let v = it.rt.vm_regs[base + a]
+            if !(v is .Undefined || v is .Null) {
+                it.rt.vm_frames[top].pc = bx.to_u32()
+            }
+            continue
+        }
+        // Fast numeric arithmetic / comparison / inc / dec!
+        if op == 32 { // Add
+            let lv = it.rt.vm_regs[base + b]
+            let rv = it.rt.vm_regs[base + c]
+            if lv is .Num(x) {
+                if rv is .Num(y) {
+                    it.rt.vm_regs[base + a] = .Num(x + y)
+                    continue
+                }
+            }
+        }
+        if op == 33 { // Sub
+            let lv = it.rt.vm_regs[base + b]
+            let rv = it.rt.vm_regs[base + c]
+            if lv is .Num(x) {
+                if rv is .Num(y) {
+                    it.rt.vm_regs[base + a] = .Num(x - y)
+                    continue
+                }
+            }
+        }
+        if op == 34 { // Mul
+            let lv = it.rt.vm_regs[base + b]
+            let rv = it.rt.vm_regs[base + c]
+            if lv is .Num(x) {
+                if rv is .Num(y) {
+                    it.rt.vm_regs[base + a] = .Num(x * y)
+                    continue
+                }
+            }
+        }
+        if op == 44 { // Lt
+            let lv = it.rt.vm_regs[base + b]
+            let rv = it.rt.vm_regs[base + c]
+            if lv is .Num(x) {
+                if rv is .Num(y) {
+                    it.rt.vm_regs[base + a] = .Bool(x < y)
+                    continue
+                }
+            }
+        }
+        if op == 45 { // Le
+            let lv = it.rt.vm_regs[base + b]
+            let rv = it.rt.vm_regs[base + c]
+            if lv is .Num(x) {
+                if rv is .Num(y) {
+                    it.rt.vm_regs[base + a] = .Bool(x <= y)
+                    continue
+                }
+            }
+        }
+        if op == 50 { // StrictEq
+            it.rt.vm_regs[base + a] = .Bool(it.strict_equals(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c]))
+            continue
+        }
+        if op == 51 { // StrictNe
+            it.rt.vm_regs[base + a] = .Bool(!it.strict_equals(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c]))
+            continue
+        }
+        if op == 56 { // Not
+            it.rt.vm_regs[base + a] = .Bool(!to_boolean(it.rt, it.rt.vm_regs[base + b]))
+            continue
+        }
+        if op == 61 { // Inc
+            if it.rt.vm_regs[base + a] is .Num(x) {
+                it.rt.vm_regs[base + a] = .Num(x + 1.0)
+                continue
+            }
+        }
+        if op == 62 { // Dec
+            if it.rt.vm_regs[base + a] is .Num(x) {
+                it.rt.vm_regs[base + a] = .Num(x - 1.0)
+                continue
+            }
+        }
+        // Fast inline-cached GetGlobal!
+        if op == 18 { // GetGlobal
+            if !it.rt.vm_frames[top].has_outer_env && it.rt.chunks[cid].global_ics[bx].valid && it.rt.chunks[cid].global_ics[bx].gc_epoch == it.rt.gc_collections {
+                let slot = it.rt.chunks[cid].global_ics[bx].slot
+                let g = it.rt.global.to_u64()
+                if slot < it.rt.objects[g].props.len() {
+                    let p = it.rt.objects[g].props[slot].1
+                    if !p.dead && p.kind == .Data && it.rt.objects[g].props[slot].0 == it.rt.chunks[cid].global_ics[bx].name {
+                        it.rt.vm_regs[base + a] = p.value
+                        continue
+                    }
+                }
+            }
+        }
+        // Fast inline-cached SetGlobal!
+        if op == 19 { // SetGlobal
+            if !it.rt.vm_frames[top].has_outer_env && it.rt.chunks[cid].global_ics[bx].valid && it.rt.chunks[cid].global_ics[bx].gc_epoch == it.rt.gc_collections {
+                let slot = it.rt.chunks[cid].global_ics[bx].slot
+                let g = it.rt.global.to_u64()
+                if slot < it.rt.objects[g].props.len() {
+                    let p = it.rt.objects[g].props[slot].1
+                    if !p.dead && p.kind == .Data && p.writable && it.rt.objects[g].props[slot].0 == it.rt.chunks[cid].global_ics[bx].name {
+                        it.rt.objects[g].props[slot].1.value = it.rt.vm_regs[base + a]
+                        continue
+                    }
+                }
+            }
+        }
+        // Fast inline-cached GetProp!
+        if op == 21 { // GetProp
+            if it.rt.vm_regs[base + b] is .Obj(oid) {
+                if it.rt.chunks[cid].ics[c].state == 1 && it.rt.chunks[cid].ics[c].gc_epoch == it.rt.gc_collections {
+                    let oi = oid.to_u64()
+                    let cls = it.rt.objects[oi].class
+                    if cls != .StyleDecl && cls != .Arguments && !it.rt.objects[oi].boxed {
+                        let slot = it.rt.chunks[cid].ics[c].slot
+                        if slot < it.rt.objects[oi].props.len() {
+                            let p = it.rt.objects[oi].props[slot].1
+                            if !p.dead && p.kind == .Data && it.rt.objects[oi].props[slot].0 == it.rt.chunks[cid].ics[c].key {
+                                it.rt.vm_regs[base + a] = p.value
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fast inline-cached SetProp!
+        if op == 22 { // SetProp
+            if it.rt.vm_regs[base + a] is .Obj(oid) {
+                if it.rt.chunks[cid].ics[c].state == 1 && it.rt.chunks[cid].ics[c].gc_epoch == it.rt.gc_collections {
+                    let oi = oid.to_u64()
+                    let cls = it.rt.objects[oi].class
+                    if cls != .StyleDecl && cls != .Array && cls != .Arguments && !it.rt.objects[oi].boxed {
+                        let slot = it.rt.chunks[cid].ics[c].slot
+                        if slot < it.rt.objects[oi].props.len() {
+                            let p = it.rt.objects[oi].props[slot].1
+                            if !p.dead && p.kind == .Data && p.writable && it.rt.objects[oi].props[slot].0 == it.rt.chunks[cid].ics[c].key {
+                                it.rt.objects[oi].props[slot].1.value = it.rt.vm_regs[base + b]
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fast Return / ReturnUndef!
+        if op == 73 || op == 74 { // Return / ReturnUndef
+            let ret_val = if op == 73 { it.rt.vm_regs[base + a] } else { Value.Undefined }
+            let ret_reg = it.rt.vm_frames[top].ret_reg
+            let ib = it.rt.vm_frames[top].iter_base
+            let ssrc = it.rt.vm_frames[top].saved_src
+            it.vm_pop_frame_iters(mut host, ib, false)
+            it.rt.vm_regs.truncate(base)
+            it.rt.vm_frames.truncate(top)
+            it.src = ssrc
+            if top == entry_depth { return ret_val }
+            if it.rt.depth > 0 { it.rt.depth = it.rt.depth - 1 }
+            let caller = top - 1
+            let cbase = it.rt.vm_frames[caller].base
+            it.rt.vm_regs[cbase + ret_reg.to_u64()] = ret_val
+            continue
+        }
+        // Fast LoopBack!
+        if op == 68 { // LoopBack
+            let res = try { it.vm_charge(mut host, a)? }
+            if res is .Err(t) {
+                if it.vm_unwind(mut host, entry_depth, t.value) { continue }
+                fail t
+            }
+            it.rt.vm_frames[top].pc = bx.to_u32()
+            continue
+        }
+
+        // General / slow-path / potentially-throwing opcodes
+        let step_res = try { it.vm_exec_slow(mut host, top, cid, base, op, a, b, c, bx, entry_depth)? }
+        match step_res {
+            .Ok(done) => {
+                if done is .Some(rv) { return rv }
+            },
+            .Err(t) => {
+                if it.vm_unwind(mut host, entry_depth, t.value) { continue }
+                fail t
+            },
+        }
+    }
+}
+
+priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    top: u64,
+    cid: u64,
+    base: u64,
+    op: u32,
+    a: u64,
+    b: u64,
+    c: u64,
+    bx: u64,
+    entry_depth: u64,
+) -> Option<Value> fails { Thrown } {
+    match op {
+        0 => {}, // Nop
+        9 => { // CheckInit
+            if !it.rt.vm_frames[top].reg_init[a] {
+                let name = it.rt.chunks[cid].names[bx]
+                let msg = "cannot access '"
+                msg.push(name)
+                msg.push("' before initialization")
+                fail it.throw_error(mut host, 4, msg)
+            }
+        },
+        10 => { // NewCell (a=cell_slot, b=init_reg, c=1 if uninit/TDZ)
+            let init_v = it.rt.vm_regs[base + b]
+            let cell_id = it.rt.new_vm_cell(VmCell { value: init_v, initialized: c == 0, mutable: true })
+            it.rt.vm_frames[top].local_cells[a] = cell_id
+        },
+        14 => { // CheckLocalCellInit
+            let cell_id = it.rt.vm_frames[top].local_cells[a].to_u64()
+            if !it.rt.vm_cells[cell_id].initialized {
+                let name = it.rt.chunks[cid].names[bx]
+                let msg = "cannot access '"
+                msg.push(name)
+                msg.push("' before initialization")
+                fail it.throw_error(mut host, 4, msg)
+            }
+        },
+        17 => { // CheckUpvalInit
+            let cell_id = it.rt.vm_frames[top].upvals[a].to_u64()
+            if !it.rt.vm_cells[cell_id].initialized {
+                let name = it.rt.chunks[cid].names[bx]
+                let msg = "cannot access '"
+                msg.push(name)
+                msg.push("' before initialization")
+                fail it.throw_error(mut host, 4, msg)
+            }
+        },
+        18 => { // GetGlobal slow path
+            let name = it.rt.chunks[cid].global_ics[bx].name.clone()
+            if it.rt.vm_frames[top].has_outer_env {
+                let v = it.get_ident(mut host, it.rt.vm_frames[top].outer_env, name)?
+                it.rt.vm_regs[base + a] = v
+            } else if it.rt.envs[it.rt.global_env.to_u64()].vars.contains(name) {
+                let v = it.get_binding(mut host, it.rt.global_env, name)?
+                it.rt.vm_regs[base + a] = v
+            } else {
+                let g = it.rt.global.to_u64()
+                if it.rt.objects[g].prop_slot(name) is .Some(slot) {
+                    let p = it.rt.objects[g].props[slot].1
+                    if !p.dead && p.kind == .Data {
+                        it.rt.chunks[cid].global_ics[bx].slot = slot
+                        it.rt.chunks[cid].global_ics[bx].valid = true
+                        it.rt.chunks[cid].global_ics[bx].gc_epoch = it.rt.gc_collections
+                        it.rt.vm_regs[base + a] = p.value
+                        return .None
+                    }
+                }
+                let v = it.get_ident(mut host, it.rt.global_env, name)?
+                it.rt.vm_regs[base + a] = v
+            }
+        },
+        19 => { // SetGlobal slow path
+            let name = it.rt.chunks[cid].global_ics[bx].name.clone()
+            let val = it.rt.vm_regs[base + a]
+            let strict = it.rt.chunks[cid].strict
+            if it.rt.vm_frames[top].has_outer_env {
+                let oe = it.rt.vm_frames[top].outer_env
+                let resolved = it.resolve(mut host, oe, name)
+                it.put_ref(mut host, .Binding { name, env: resolved, strict }, val)?
+            } else if it.rt.envs[it.rt.global_env.to_u64()].vars.contains(name) {
+                it.put_ref(mut host, .Binding { name, env: .Some(it.rt.global_env), strict }, val)?
+            } else {
+                if strict && it.rt.find_prop(it.rt.global, name) is .None {
+                    let msg = name.clone()
+                    msg.push(" is not defined")
+                    fail it.throw_error(mut host, 4, msg)
+                }
+                it.set_property(mut host, .Obj(it.rt.global), name, val)?
+                let g = it.rt.global.to_u64()
+                if it.rt.objects[g].prop_slot(name) is .Some(slot) {
+                    let p = it.rt.objects[g].props[slot].1
+                    if !p.dead && p.kind == .Data && p.writable {
+                        it.rt.chunks[cid].global_ics[bx].slot = slot
+                        it.rt.chunks[cid].global_ics[bx].valid = true
+                        it.rt.chunks[cid].global_ics[bx].gc_epoch = it.rt.gc_collections
+                    }
+                }
+            }
+        },
+        20 => { // TypeofGlobal
+            let name = it.rt.chunks[cid].global_ics[bx].name.clone()
+            let env = if it.rt.vm_frames[top].has_outer_env { it.rt.vm_frames[top].outer_env } else { it.rt.global_env }
+            let val = if it.resolve(mut host, env, name) is .Some(e) {
+                it.get_binding(mut host, e, name)?
+            } else if it.rt.find_prop(it.rt.global, name) is .Some(_) {
+                it.get_property(mut host, .Obj(it.rt.global), name)?
+            } else {
+                Value.Undefined
+            }
+            it.rt.vm_regs[base + a] = it.rt.intern(it.typeof_str(val))
+        },
+        21 => { // GetProp slow path
+            let obj = it.rt.vm_regs[base + b]
+            let key = it.rt.chunks[cid].ics[c].key.clone()
+            let v = it.get_property(mut host, obj, key)?
+            it.rt.vm_regs[base + a] = v
+            if obj is .Obj(oid) && key != "caller" && key != "arguments" {
+                let oi = oid.to_u64()
+                let cls = it.rt.objects[oi].class
+                if cls != .StyleDecl && cls != .Arguments && !it.rt.objects[oi].boxed {
+                    if it.rt.objects[oi].prop_slot(key) is .Some(slot) {
+                        let p = it.rt.objects[oi].props[slot].1
+                        if !p.dead && p.kind == .Data {
+                            it.rt.chunks[cid].ics[c].slot = slot
+                            it.rt.chunks[cid].ics[c].state = 1
+                            it.rt.chunks[cid].ics[c].gc_epoch = it.rt.gc_collections
+                        }
+                    }
+                }
+            }
+        },
+        22 => { // SetProp slow path
+            let obj = it.rt.vm_regs[base + a]
+            let val = it.rt.vm_regs[base + b]
+            let key = it.rt.chunks[cid].ics[c].key.clone()
+            it.set_property(mut host, obj, key, val)?
+            if obj is .Obj(oid) && key != "caller" && key != "arguments" {
+                let oi = oid.to_u64()
+                let cls = it.rt.objects[oi].class
+                if cls != .StyleDecl && cls != .Array && cls != .Arguments && !it.rt.objects[oi].boxed {
+                    if it.rt.objects[oi].prop_slot(key) is .Some(slot) {
+                        let p = it.rt.objects[oi].props[slot].1
+                        if !p.dead && p.kind == .Data && p.writable {
+                            it.rt.chunks[cid].ics[c].slot = slot
+                            it.rt.chunks[cid].ics[c].state = 1
+                            it.rt.chunks[cid].ics[c].gc_epoch = it.rt.gc_collections
+                        }
+                    }
+                }
+            }
+        },
+        23 => { // GetElem
+            let obj = it.rt.vm_regs[base + b]
+            let key = it.rt.vm_regs[base + c]
+            let pk = it.to_key(mut host, key)?
+            let v = it.get_prop_key(mut host, obj, pk)?
+            it.rt.vm_regs[base + a] = v
+        },
+        24 => { // SetElem
+            let obj = it.rt.vm_regs[base + a]
+            let key = it.rt.vm_regs[base + b]
+            let val = it.rt.vm_regs[base + c]
+            let pk = it.to_key(mut host, key)?
+            it.set_prop_key(mut host, obj, pk, val)?
+        },
+        25 => { // DeleteProp
+            let obj = it.rt.vm_regs[base + b]
+            let key = it.rt.chunks[cid].names[c].clone()
+            let strict = it.rt.chunks[cid].strict
+            let ok = it.vm_delete_key(mut host, obj, .Str(key), strict)?
+            it.rt.vm_regs[base + a] = .Bool(ok)
+        },
+        26 => { // DeleteElem
+            let obj = it.rt.vm_regs[base + b]
+            let key = it.rt.vm_regs[base + c]
+            let pk = it.to_key(mut host, key)?
+            let strict = it.rt.chunks[cid].strict
+            let ok = it.vm_delete_key(mut host, obj, pk, strict)?
+            it.rt.vm_regs[base + a] = .Bool(ok)
+        },
+        27 => { // NewArray (a=dst, b=start_reg, c=count)
+            let arr = it.new_array(mut host)
+            for i in 0..c {
+                let k = if i < it.rt.small_index_keys.len() {
+                    it.rt.small_index_keys[i].clone()
+                } else {
+                    let s = ""
+                    std.text.push_u64(mut s, i)
+                    s
+                }
+                it.rt.put_own(arr, k, it.rt.vm_regs[base + b + i])
+            }
+            it.set_array_length(mut host, arr, c)
+            it.rt.vm_regs[base + a] = .Obj(arr)
+        },
+        28 => { // NewObject
+            let o = it.rt.new_object(.Some(it.rt.object_proto))
+            it.rt.vm_regs[base + a] = .Obj(o)
+        },
+        29 => { // DefineOwnProp (a=obj, b=val, c=name_idx)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let key = it.rt.chunks[cid].names[c].clone()
+                it.rt.put_own(o, key, it.rt.vm_regs[base + b])
+            }
+        },
+        30 => { // DefineOwnElem (a=obj, b=key, c=val)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let pk = it.to_key(mut host, it.rt.vm_regs[base + b])?
+                it.rt.put_own_key(o, pk, it.rt.vm_regs[base + c])
+            }
+        },
+        31 => { // Closure (a=dst, bx=subfn_idx)
+            let sf = it.rt.chunks[cid].subfns[bx].clone()
+            let upval_id: u32 = 0
+            if sf.captures.len() > 0 {
+                let cells: Vec<u32> = []
+                for cap in sf.captures {
+                    if cap.is_local {
+                        cells.push(it.rt.vm_frames[top].local_cells[cap.index.to_u64()])
+                    } else {
+                        cells.push(it.rt.vm_frames[top].upvals[cap.index.to_u64()])
+                    }
+                }
+                upval_id = it.rt.new_vm_upval_list(move cells)
+            }
+            let lex_this = if sf.arrow { it.rt.vm_frames[top].this_val } else { Value.Undefined }
+            let fo = it.rt.new_object(.Some(it.rt.function_proto))
+            it.rt.objects[fo.to_u64()].class = .Function
+            it.rt.objects[fo.to_u64()].is_constructor = !sf.arrow
+            it.rt.objects[fo.to_u64()].callable = .Some(.User(UserFn {
+                node: sf.node,
+                env: it.rt.vm_frames[top].outer_env,
+                arrow: sf.arrow,
+                lexical_this: lex_this,
+                name: sf.name.clone(),
+                source: sf.source,
+                strict: sf.strict,
+                code: .Some(sf.chunk_id),
+                upval_id,
+            }))
+            let n_params = it.rt.chunks[sf.chunk_id.to_u64()].n_params
+            it.rt.define(fo, "length", Property { value: .Num(n_params.to_f64()), writable: false, enumerable: false, configurable: true })
+            let name_v = it.rt.intern(sf.name)
+            it.rt.define(fo, "name", Property { value: name_v, writable: false, enumerable: false, configurable: true })
+            if !sf.arrow {
+                let p = it.rt.new_object(.Some(it.rt.object_proto))
+                it.rt.define(p, "constructor", Property { value: .Obj(fo), enumerable: false })
+                it.rt.define(fo, "prototype", Property { value: .Obj(p), writable: true, enumerable: false, configurable: false })
+            }
+            it.rt.vm_regs[base + a] = .Obj(fo)
+        },
+        32 => { // Add slow path
+            let v = it.add(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])?
+            it.rt.vm_regs[base + a] = v
+        },
+        33 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "-", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        34 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "*", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        35 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "/", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        36 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "%", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        37 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "**", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        38 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "&", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        39 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "|", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        40 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "^", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        41 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, "<<", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        42 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, ">>", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        43 => { it.rt.vm_regs[base + a] = it.binary_num(mut host, ">>>", it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])? },
+        44 => { // Lt
+            let r = it.less_than(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c], true)?
+            it.rt.vm_regs[base + a] = .Bool(r ?? false)
+        },
+        45 => { // Le
+            let r = it.less_than(mut host, it.rt.vm_regs[base + c], it.rt.vm_regs[base + b], false)?
+            it.rt.vm_regs[base + a] = .Bool(if r is .Some(v) { !v } else { false })
+        },
+        46 => { // Gt
+            let r = it.less_than(mut host, it.rt.vm_regs[base + c], it.rt.vm_regs[base + b], false)?
+            it.rt.vm_regs[base + a] = .Bool(r ?? false)
+        },
+        47 => { // Ge
+            let r = it.less_than(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c], true)?
+            it.rt.vm_regs[base + a] = .Bool(if r is .Some(v) { !v } else { false })
+        },
+        48 => { // Eq
+            let eq = it.loose_equals(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])?
+            it.rt.vm_regs[base + a] = .Bool(eq)
+        },
+        49 => { // Ne
+            let eq = it.loose_equals(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])?
+            it.rt.vm_regs[base + a] = .Bool(!eq)
+        },
+        52 => { // In
+            let lv = it.rt.vm_regs[base + b]
+            let rv = it.rt.vm_regs[base + c]
+            if rv is .Obj(o) {
+                let pk = it.to_key(mut host, lv)?
+                it.rt.vm_regs[base + a] = .Bool(it.rt.find_prop_key(o, pk) is .Some(_))
+            } else {
+                fail it.type_error(mut host, "right-hand side of 'in' should be an object")
+            }
+        },
+        53 => { // InstanceOf
+            let r = it.instance_of(mut host, it.rt.vm_regs[base + b], it.rt.vm_regs[base + c])?
+            it.rt.vm_regs[base + a] = .Bool(r)
+        },
+        54 => { // Neg
+            let n = it.to_number(mut host, it.rt.vm_regs[base + b])?
+            it.rt.vm_regs[base + a] = .Num(-n)
+        },
+        55 => { // Pos
+            let n = it.to_number(mut host, it.rt.vm_regs[base + b])?
+            it.rt.vm_regs[base + a] = .Num(n)
+        },
+        57 => { // BitNot
+            let n = it.to_number(mut host, it.rt.vm_regs[base + b])?
+            let i = to_int32(n)
+            it.rt.vm_regs[base + a] = .Num((-i - 1).to_f64())
+        },
+        58 => { // Typeof
+            it.rt.vm_regs[base + a] = it.rt.intern(it.typeof_str(it.rt.vm_regs[base + b]))
+        },
+        59 => { // Void
+            it.rt.vm_regs[base + a] = .Undefined
+        },
+        60 => { // ToNum
+            let n = it.to_number(mut host, it.rt.vm_regs[base + b])?
+            it.rt.vm_regs[base + a] = .Num(n)
+        },
+        61 => { // Inc slow path
+            let n = it.to_number(mut host, it.rt.vm_regs[base + a])?
+            it.rt.vm_regs[base + a] = .Num(n + 1.0)
+        },
+        62 => { // Dec slow path
+            let n = it.to_number(mut host, it.rt.vm_regs[base + a])?
+            it.rt.vm_regs[base + a] = .Num(n - 1.0)
+        },
+        69 => { // Charge
+            it.vm_charge(mut host, bx)?
+        },
+        70 => { // Call (a=dst, b=callee_reg, c=argc)
+            let callee = it.rt.vm_regs[base + b]
+            let args_start = base + b + 1
+            it.vm_do_call(mut host, callee, .Undefined, args_start, c, a.to_u32())?
+        },
+        71 => { // CallMethod (a=dst, b=this_reg, b+1=callee_reg, b+2..=args, c=argc)
+            let this_v = it.rt.vm_regs[base + b]
+            let callee = it.rt.vm_regs[base + b + 1]
+            let args_start = base + b + 2
+            it.vm_do_call(mut host, callee, this_v, args_start, c, a.to_u32())?
+        },
+        72 => { // Construct (a=dst, b=callee_reg, c=argc)
+            let callee = it.rt.vm_regs[base + b]
+            let args: Vec<Value> = []
+            for i in 0..c { args.push(it.rt.vm_regs[base + b + 1 + i]) }
+            let rv = it.construct(mut host, callee, args)?
+            it.rt.vm_regs[base + a] = rv
+        },
+        75 => { // Throw
+            fail Thrown { value: it.rt.vm_regs[base + a] }
+        },
+        76 => { // CatchVal
+            it.rt.vm_regs[base + a] = it.rt.vm_pending_ex
+            it.rt.vm_pending_ex = .Undefined
+        },
+        77 => { // EndFinally (a=kind_reg, b=val_reg, c=target_reg)
+            let kind = match it.rt.vm_regs[base + a] {
+                .Num(n) => n.to_u32(),
+                _ => 0,
+            }
+            if kind == 1 { // Pending Throw
+                fail Thrown { value: it.rt.vm_regs[base + b] }
+            }
+            if kind == 2 { // Pending Return
+                let ret_val = it.rt.vm_regs[base + b]
+                // Check if an outer finally handler covers the current pc
+                let cur_pc = it.rt.vm_frames[top].pc - 1
+                let n_h = it.rt.chunks[cid].handlers.len()
+                for hi in 0..n_h {
+                    let h = it.rt.chunks[cid].handlers[hi]
+                    if h.finally_pc != 0 && cur_pc >= h.start_pc && cur_pc < h.end_pc {
+                        it.rt.vm_regs[base + h.fin_kind_reg.to_u64()] = .Num(2.0)
+                        it.rt.vm_regs[base + h.fin_val_reg.to_u64()] = ret_val
+                        it.rt.vm_frames[top].pc = h.finally_pc
+                        return .None
+                    }
+                }
+                let ret_reg = it.rt.vm_frames[top].ret_reg
+                let ib = it.rt.vm_frames[top].iter_base
+                let ssrc = it.rt.vm_frames[top].saved_src
+                it.vm_pop_frame_iters(mut host, ib, false)
+                it.rt.vm_regs.truncate(base)
+                it.rt.vm_frames.truncate(top)
+                it.src = ssrc
+                if top == entry_depth { return .Some(ret_val) }
+                if it.rt.depth > 0 { it.rt.depth = it.rt.depth - 1 }
+                let caller = top - 1
+                let cbase = it.rt.vm_frames[caller].base
+                it.rt.vm_regs[cbase + ret_reg.to_u64()] = ret_val
+                return .None
+            }
+            if kind == 3 { // Pending Jump (break / continue)
+                let target_pc = match it.rt.vm_regs[base + c] {
+                    .Num(n) => n.to_u32(),
+                    _ => 0,
+                }
+                // Check if target_pc leaves an outer finally handler
+                let cur_pc = it.rt.vm_frames[top].pc - 1
+                let n_h = it.rt.chunks[cid].handlers.len()
+                for hi in 0..n_h {
+                    let h = it.rt.chunks[cid].handlers[hi]
+                    if h.finally_pc != 0 && cur_pc >= h.start_pc && cur_pc < h.end_pc {
+                        if target_pc < h.start_pc || target_pc >= h.end_pc {
+                            it.rt.vm_regs[base + h.fin_kind_reg.to_u64()] = .Num(3.0)
+                            it.rt.vm_regs[base + h.fin_target_reg.to_u64()] = .Num(target_pc.to_f64())
+                            it.rt.vm_frames[top].pc = h.finally_pc
+                            return .None
+                        }
+                    }
+                }
+                it.rt.vm_frames[top].pc = target_pc
+            }
+        },
+        78 => { // ForOfInit (b=iterable_reg)
+            let rv = it.rt.vm_regs[base + b]
+            if rv is .Obj(o) {
+                let oi = o.to_u64()
+                if it.rt.objects[oi].class == .Array && it.rt.objects[oi].proto is .Some(pr) {
+                    if pr == it.rt.array_proto && it.rt.objects[oi].sym_props.len() == 0 {
+                        // Verify Array.prototype[Symbol.iterator] is still array_values_fn
+                        if it.rt.own_key(it.rt.array_proto, .Sym(it.rt.sym_iterator)) is .Some(sp) {
+                            if sp.kind == .Data && sp.value is .Obj(fn_id) && fn_id == it.rt.array_values_fn {
+                                it.rt.vm_iters.push(VmIter { kind: 0, obj: o, pos: 0, active: true })
+                                return .None
+                            }
+                        }
+                    }
+                }
+            }
+            let rec = it.get_iterator(mut host, rv)?
+            it.rt.vm_iters.push(VmIter { kind: 1, obj: rec.iter, next_method: rec.next_method, pos: 0, active: true })
+        },
+        79 => { // ForOfNext (a=dst_val_reg, bx=done_pc)
+            let idx = it.rt.vm_iters.len() - 1
+            if it.rt.vm_iters[idx].kind == 0 {
+                let o = it.rt.vm_iters[idx].obj
+                let pos = it.rt.vm_iters[idx].pos
+                let len = it.array_length(mut host, o)
+                if pos >= len {
+                    it.rt.vm_iters.truncate(idx)
+                    it.rt.vm_frames[top].pc = bx.to_u32()
+                    return .None
+                }
+                it.rt.vm_iters[idx].pos = pos + 1
+                let k = if pos < it.rt.small_index_keys.len() {
+                    it.rt.small_index_keys[pos].clone()
+                } else {
+                    let s = ""
+                    std.text.push_u64(mut s, pos)
+                    s
+                }
+                // Fast own data property read for dense arrays
+                let oi = o.to_u64()
+                if it.rt.objects[oi].prop_slot(k) is .Some(slot) {
+                    let p = it.rt.objects[oi].props[slot].1
+                    if !p.dead && p.kind == .Data {
+                        it.rt.vm_regs[base + a] = p.value
+                        return .None
+                    }
+                }
+                it.rt.vm_regs[base + a] = it.get_property(mut host, .Obj(o), k)?
+            } else {
+                let rec = IteratorRecord { iter: it.rt.vm_iters[idx].obj, next_method: it.rt.vm_iters[idx].next_method }
+                // Spec: if IteratorStep throws, do NOT call IteratorClose.
+                it.rt.vm_iters[idx].active = false
+                match it.iterator_step(mut host, mut rec)? {
+                    .None => {
+                        it.rt.vm_iters.truncate(idx)
+                        it.rt.vm_frames[top].pc = bx.to_u32()
+                    },
+                    .Some(val) => {
+                        it.rt.vm_iters[idx].active = true
+                        it.rt.vm_regs[base + a] = val
+                    },
+                }
+            }
+        },
+        81 => { // ToPropKey (a=dst, b=base_reg, c=key_reg)
+            let base_v = it.rt.vm_regs[base + b]
+            if base_v is .Undefined || base_v is .Null {
+                let d = it.describe(mut host, base_v)
+                let msg = "cannot read properties of "
+                msg.push(d)
+                fail it.type_error(mut host, msg)
+            }
+            let pk = it.to_key(mut host, it.rt.vm_regs[base + c])?
+            it.rt.vm_regs[base + a] = match pk {
+                .Str(s) => it.rt.intern(s),
+                .Sym(sid) => .Sym(sid),
+            }
+        },
+        80 => { // ForOfClose
+            if it.rt.vm_iters.len() > 0 {
+                let idx = it.rt.vm_iters.len() - 1
+                let vi = it.rt.vm_iters[idx]
+                it.rt.vm_iters.truncate(idx)
+                if vi.active && vi.kind == 1 {
+                    let rec = IteratorRecord { iter: vi.obj, next_method: vi.next_method }
+                    it.iterator_close(mut host, rec, .None)?
+                }
+            }
+        },
+        _ => {
+            fail it.throw_error(mut host, 0, "unimplemented VM opcode")
+        },
+    }
+    .None
+}
+
+/// Direct VM-to-VM call fast path, falling back to call_value for natives,
+/// tree-walker functions, generators/async, bound functions, and class ctors.
+priv fn Interp.vm_do_call<H: sangre_js.binding.Host>(
+    mut it: Interp,
+    mut host: H,
+    callee: Value,
+    this_val: Value,
+    args_start: u64,
+    argc: u64,
+    ret_reg: u32,
+) -> () fails { Thrown } {
+    if callee is .Obj(fo) {
+        let user_opt: Option<UserFn> = match it.rt.objects[fo.to_u64()].callable {
+            .Some(.User(u)) => .Some(u.clone()),
+            _ => .None,
+        }
+        if user_opt is .Some(uf) {
+            if !uf.is_class_ctor && !uf.implicit_ctor && !uf.is_generator && !uf.is_async && !uf.derived && uf.home_obj is .None {
+                let cid = match uf.code {
+                    .Some(c) => c,
+                    .None => {
+                        let compiled = compile_user_fn(mut it.rt, uf)
+                        let stored = compiled ?? COMPILE_FALLBACK
+                        if it.rt.objects[fo.to_u64()].callable is .Some(.User(u2)) {
+                            let nu = u2.clone()
+                            nu.code = .Some(stored)
+                            it.rt.objects[fo.to_u64()].callable = .Some(.User(nu))
+                        }
+                        stored
+                    },
+                }
+                if cid != COMPILE_FALLBACK {
+                    if it.rt.depth >= it.rt.max_depth {
+                        fail it.throw_error(mut host, 2, "maximum call stack size exceeded")
+                    }
+                    it.rt.depth = it.rt.depth + 1
+                    it.vm_push_frame(mut host, fo, uf, cid, this_val, args_start, argc, .None, .Undefined, ret_reg)?
+                    return
+                }
+            }
+        }
+    }
+    // Fallback to call_value (natives, tree-walker, gen_vm, bound, error).
+    let args: Vec<Value> = []
+    for i in 0..argc { args.push(it.rt.vm_regs[args_start + i]) }
+    let rv = it.call_value(mut host, callee, this_val, args)?
+    let top = it.rt.vm_frames.len() - 1
+    let base = it.rt.vm_frames[top].base
+    it.rt.vm_regs[base + ret_reg.to_u64()] = rv
+}
+
+priv fn Interp.typeof_str(it: Interp, v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Sym(_) => "symbol",
+        .Obj(o) => {
+            if it.rt.objects[o.to_u64()].callable is .Some(_) { "function" } else { "object" }
+        },
+    }
+}
+
+priv fn Interp.vm_delete_key<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: Value, pk: PropKey, strict: bool) -> bool fails { Thrown } {
+    if base is .Undefined || base is .Null {
+        let d = it.describe(mut host, base)
+        let msg = "cannot convert "
+        msg.push(d)
+        msg.push(" to object")
+        fail it.type_error(mut host, msg)
+    }
+    if base is .Obj(o) {
+        let ok = match pk {
+            .Str(k) => {
+                let deleted = it.rt.delete_own(o, k)
+                if deleted && it.rt.objects[o.to_u64()].class == .Arguments {
+                    it.unmap_index(o, k)
+                }
+                deleted
+            },
+            .Sym(sid) => it.rt.delete_own_key(o, .Sym(sid)),
+        }
+        if !ok && strict {
+            fail it.type_error(mut host, "cannot delete non-configurable property")
+        }
+        return ok
+    }
+    true
+}
