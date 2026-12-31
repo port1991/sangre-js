@@ -177,6 +177,7 @@ priv fn GcState.trace_obj(mut st: GcState, rt: Rt, id: u32) {
     if o.callable is .Some(.User(u)) {
         st.mark_e(u.env)
         st.mark_val(u.lexical_this)
+        st.mark_val(u.lexical_new_target)
         if u.home_obj is .Some(h) { st.mark_o(h) }
         if u.code is .Some(cid) {
             if cid != COMPILE_FALLBACK { st.mark_chunk_state(rt, cid) }

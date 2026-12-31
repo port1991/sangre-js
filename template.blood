@@ -44,10 +44,10 @@ priv fn Interp.make_template_object<H: sangre_js.binding.Host>(mut it: Interp, m
     .Obj(cooked)
 }
 
-/// Cached template object for the tagged template node at site.
-priv fn Interp.template_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, site: u32, quasis: Vec<str>, raws: Vec<str>, invalid: Vec<bool>) -> Value {
+/// Cached template object for the tagged template node at (src, site).
+pub fn Interp.template_object_for<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, src: u32, site: u32, quasis: Vec<str>, raws: Vec<str>, invalid: Vec<bool>) -> Value {
     let key = ""
-    std.text.push_u64(mut key, it.src.to_u64())
+    std.text.push_u64(mut key, src.to_u64())
     key.push(":")
     std.text.push_u64(mut key, site.to_u64())
     let g = it.rt.global
@@ -99,7 +99,7 @@ priv fn Interp.eval_tagged_call<H: sangre_js.binding.Host>(mut it: Interp, mut h
         .Template { quasis: q, raw: r, exprs: e, invalid: iv } => { quasis = q; raws = r; exprs = e; invalid = iv },
         _ => {},
     }
-    let strings = it.template_object(mut host, template, quasis, raws, invalid)
+    let strings = it.template_object_for(mut host, it.src, template, quasis, raws, invalid)
     let args: Vec<Value> = [strings]
     for e in exprs { args.push(it.eval_expr(mut host, e, env)?) }
     it.call_value(mut host, f, base, args)?

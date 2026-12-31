@@ -98,6 +98,10 @@ priv fn scan_node(prog: Program, id: u32, mut info: ScanInfo) {
         },
         .Labeled { body, .. } => scan_node(prog, body, mut info),
         .Template { exprs, .. } => { for e in exprs { scan_node(prog, e, mut info) } },
+        .TaggedTemplate { tag, template } => {
+            scan_node(prog, tag, mut info)
+            scan_node(prog, template, mut info)
+        },
         .Array(elems) => {
             for e in elems { if e is .Some(x) { scan_node(prog, x, mut info) } }
         },
@@ -212,6 +216,10 @@ priv fn collect_nested_refs(prog: Program, id: u32, inside_nested: bool, mut out
         },
         .Labeled { body, .. } => collect_nested_refs(prog, body, inside_nested, mut out),
         .Template { exprs, .. } => { for e in exprs { collect_nested_refs(prog, e, inside_nested, mut out) } },
+        .TaggedTemplate { tag, template } => {
+            collect_nested_refs(prog, tag, inside_nested, mut out)
+            collect_nested_refs(prog, template, inside_nested, mut out)
+        },
         .Array(elems) => {
             for e in elems { if e is .Some(x) { collect_nested_refs(prog, x, inside_nested, mut out) } }
         },
@@ -1096,11 +1104,108 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             c.compile_subfn(mut rt, id, g, dst)
         },
         .NewTarget => {
-            if c.chunk.arrow || c.is_script {
-                c.abort("new.target in arrow/script")
+            if c.is_script {
+                c.abort("new.target in script")
                 return
             }
             let _ = c.emit(pack_abc(.NewTarget, dst, 0, 0))
+        },
+        .TaggedTemplate { tag, template } => {
+            if template >= 65000 {
+                c.abort("tagged template node id overflow")
+                return
+            }
+            let exprs: Vec<u32> = match prog.node(template) {
+                .Template { exprs: e, .. } => e,
+                _ => [],
+            }
+            if prog.node(tag) is .PrivateMember { .. } {
+                c.abort("private member tagged template")
+                return
+            }
+            let saved = c.temp_top
+            if exprs.len() > 100 {
+                let base = c.alloc_temp()
+                let fn_reg = c.alloc_temp()
+                match prog.node(tag) {
+                    .Member { object, property, computed } => {
+                        c.compile_expr(mut rt, object, base)
+                        if computed {
+                            let kr = c.alloc_temp()
+                            c.compile_expr(mut rt, property, kr)
+                            let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                            c.temp_top = fn_reg + 1
+                        } else if prog.node(property) is .Ident(pk) {
+                            let ic = c.add_ic(pk)
+                            let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
+                        } else {
+                            c.abort("non-ident tagged template method")
+                            return
+                        }
+                    },
+                    _ => {
+                        let _ = c.emit(pack_abc(.LoadUndef, base, 0, 0))
+                        c.compile_expr(mut rt, tag, fn_reg)
+                    },
+                }
+                let arr_reg = c.alloc_temp()
+                let _ = c.emit(pack_abc(.NewArray, arr_reg, 0, 0))
+                let arg_saved = c.temp_top
+                let tr = c.alloc_temp()
+                let _ = c.emit(pack_abx(.GetTemplateObj, tr, template))
+                let _ = c.emit(pack_abc(.ArrayPush, arr_reg, tr, 0))
+                c.temp_top = arg_saved
+                for e in exprs {
+                    let ar = c.alloc_temp()
+                    c.compile_expr(mut rt, e, ar)
+                    let _ = c.emit(pack_abc(.ArrayPush, arr_reg, ar, 0))
+                    c.temp_top = arg_saved
+                }
+                c.flush_charge()
+                let _ = c.emit(pack_abc(.CallSpread, dst, base, arr_reg))
+                c.temp_top = saved
+                return
+            }
+            match prog.node(tag) {
+                .Member { object, property, computed } => {
+                    let base = c.alloc_temp()
+                    let fn_reg = c.alloc_temp()
+                    c.compile_expr(mut rt, object, base)
+                    if computed {
+                        let kr = c.alloc_temp()
+                        c.compile_expr(mut rt, property, kr)
+                        let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                        c.temp_top = fn_reg + 1
+                    } else if prog.node(property) is .Ident(pk) {
+                        let ic = c.add_ic(pk)
+                        let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
+                    } else {
+                        c.abort("non-ident tagged template method")
+                        return
+                    }
+                    let tr = c.alloc_temp()
+                    let _ = c.emit(pack_abx(.GetTemplateObj, tr, template))
+                    for e in exprs {
+                        let ar = c.alloc_temp()
+                        c.compile_expr(mut rt, e, ar)
+                    }
+                    c.flush_charge()
+                    let _ = c.emit(pack_abc(.CallMethod, dst, base, (exprs.len() + 1).to_u32()))
+                },
+                _ => {
+                    let base = c.alloc_temp()
+                    c.compile_expr(mut rt, tag, base)
+                    let tr = c.alloc_temp()
+                    let _ = c.emit(pack_abx(.GetTemplateObj, tr, template))
+                    for e in exprs {
+                        let ar = c.alloc_temp()
+                        c.compile_expr(mut rt, e, ar)
+                    }
+                    c.flush_charge()
+                    let _ = c.emit(pack_abc(.Call, dst, base, (exprs.len() + 1).to_u32()))
+                },
+            }
+            c.temp_top = saved
         },
         .ClassExpr(_) => {
             if id >= 65000 || c.class_captures_local(prog, id) {
@@ -1607,8 +1712,7 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
     match prog.node(id) {
         .Empty | .Debugger => {},
         .Function(_) => {
-            // Top-level function declarations are hoisted at function/script entry.
-            if c.scope_depth > 0 { c.abort("block-scoped function declaration") }
+            // Function declarations are hoisted at function/script/block/switch entry.
         },
         .ExprStmt(e) => {
             if c.is_script {
@@ -1767,15 +1871,26 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
     c.temp_top = saved_temp
 }
 
-priv fn Compiler.predeclare_block_lexicals(mut c: Compiler, prog: Program, stmts: Vec<u32>) {
+priv fn Compiler.find_local_in_scope(c: Compiler, name: str, depth: u32) -> Option<LocalSlot> {
+    let i = c.locals.len()
+    while i > 0 {
+        i = i - 1
+        if c.locals[i].depth < depth { break }
+        if c.locals[i].name == name { return .Some(c.locals[i].clone()) }
+    }
+    .None
+}
+
+priv fn Compiler.predeclare_block_lexicals(mut c: Compiler, mut rt: Rt, stmts: Vec<u32>) {
+    // Pass 1: declare all let/const/class (TDZ) and block-scoped function names.
     for s in stmts {
-        match prog.node(s) {
+        match rt.progs[c.src.to_u64()].node(s) {
             .VarDecl { kind, decls } => {
                 if kind == .Let || kind == .Const {
                     for d in decls {
                         let bnames: Vec<str> = []
                         if d.name.is_empty() {
-                            pattern_bound_names(prog, d.target, mut bnames)
+                            pattern_bound_names(rt.progs[c.src.to_u64()], d.target, mut bnames)
                         } else {
                             bnames.push(d.name.clone())
                         }
@@ -1791,8 +1906,16 @@ priv fn Compiler.predeclare_block_lexicals(mut c: Compiler, prog: Program, stmts
                     }
                 }
             },
-            .Function(_) => {
-                if c.scope_depth > 0 { c.abort("block-scoped function"); return }
+            .Function(fg) => {
+                if c.scope_depth > 0 && !fg.name.is_empty() && c.find_local_in_scope(fg.name, c.scope_depth) is .None {
+                    let ls = c.declare_local(fg.name, true, false)
+                    if ls.cell_slot is .Some(cs) {
+                        let ur = c.alloc_temp()
+                        let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+                        let _ = c.emit(pack_abc(.NewCell, cs, ur, 0))
+                        c.temp_top = c.temp_top - 1
+                    }
+                }
             },
             .ClassDecl(cd) => {
                 if !cd.name.is_empty() {
@@ -1808,14 +1931,30 @@ priv fn Compiler.predeclare_block_lexicals(mut c: Compiler, prog: Program, stmts
             _ => {},
         }
     }
+    // Pass 2: instantiate block-scoped function declarations (so mutual recursion & block let captures see all cells).
+    if c.scope_depth > 0 {
+    if c.temp_top < c.local_top { c.temp_top = c.local_top }
+    for s in stmts {
+        if rt.progs[c.src.to_u64()].node(s) is .Function(fg) {
+            if !fg.name.is_empty() {
+                if c.find_local_in_scope(fg.name, c.scope_depth) is .Some(ls) {
+                    let saved = c.temp_top
+                    let r = c.alloc_temp()
+                    c.compile_subfn(mut rt, s, fg, r)
+                    c.emit_store_local(ls, r, true)
+                    c.temp_top = saved
+                }
+            }
+        }
+    }
+    }
 }
 
 priv fn Compiler.compile_block(mut c: Compiler, mut rt: Rt, stmts: Vec<u32>) {
     let saved_locals = c.locals.len()
     let saved_ltop = c.local_top
     c.scope_depth = c.scope_depth + 1
-    let prog = rt.progs[c.src.to_u64()]
-    c.predeclare_block_lexicals(prog, stmts)
+    c.predeclare_block_lexicals(mut rt, stmts)
     for s in stmts {
         c.compile_stmt(mut rt, s)
         if c.failed { break }
@@ -2082,18 +2221,22 @@ priv fn Compiler.compile_for_in_of(mut c: Compiler, mut rt: Rt, left: u32, right
 }
 
 priv fn Compiler.compile_switch(mut c: Compiler, mut rt: Rt, cond: u32, cases: Vec<SwitchCase>) {
-    // Reject lexical declarations inside switch cases for Stage 1 (fall back)
-    let prog = rt.progs[c.src.to_u64()]
-    for ca in cases {
-        for s in ca.body {
-            if prog.node(s) is .VarDecl { kind, .. } {
-                if kind == .Let || kind == .Const { c.abort("lexical in switch"); return }
-            }
-        }
-    }
-    let saved = c.temp_top
-    let disc = c.alloc_temp()
+    let saved_locals = c.locals.len()
+    let saved_ltop = c.local_top
+    let disc = c.alloc_local_reg()
+    if c.temp_top < c.local_top { c.temp_top = c.local_top }
+    // Discriminant is evaluated in the outer scope before entering the switch's lexical scope.
     c.compile_expr(mut rt, cond, disc)
+
+    c.scope_depth = c.scope_depth + 1
+    let all_stmts: Vec<u32> = []
+    for ca in cases {
+        for s in ca.body { all_stmts.push(s) }
+    }
+    c.predeclare_block_lexicals(mut rt, all_stmts)
+    if c.temp_top < c.local_top { c.temp_top = c.local_top }
+    let case_saved = c.temp_top
+
     let case_jumps: Vec<u32> = []
     let default_idx: Option<u64> = .None
     for i in 0..cases.len() {
@@ -2104,14 +2247,14 @@ priv fn Compiler.compile_switch(mut c: Compiler, mut rt: Rt, cond: u32, cases: V
             let _ = c.emit(pack_abc(.StrictEq, eq, disc, cr))
             let j = c.emit(pack_abx(.JumpIfTrue, eq, 0))
             case_jumps.push(j)
-            c.temp_top = disc + 1
+            c.temp_top = case_saved
         } else {
             default_idx = .Some(i)
             case_jumps.push(0)
         }
     }
     let j_default = c.emit(pack_abx(.Jump, 0, 0))
-    c.temp_top = saved
+    c.temp_top = case_saved
 
     c.loops.push(VmLoopCtx { label: "", is_loop: false, is_switch: true, iter_depth: c.iter_depth, cont_iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
     for i in 0..cases.len() {
@@ -2123,6 +2266,7 @@ priv fn Compiler.compile_switch(mut c: Compiler, mut rt: Rt, cond: u32, cases: V
         }
         for s in cases[i].body {
             c.compile_stmt(mut rt, s)
+            if c.failed { break }
         }
     }
     let end_pc = c.chunk.code.len().to_u32()
@@ -2130,6 +2274,11 @@ priv fn Compiler.compile_switch(mut c: Compiler, mut rt: Rt, cond: u32, cases: V
     let ctx = c.loops[c.loops.len() - 1].clone()
     c.loops.truncate(c.loops.len() - 1)
     for p in ctx.break_patches { c.patch_bx(p, end_pc) }
+
+    c.scope_depth = c.scope_depth - 1
+    c.locals.truncate(saved_locals)
+    c.local_top = saved_ltop
+    if c.temp_top < c.local_top { c.temp_top = c.local_top }
 }
 
 priv fn Compiler.compile_try(mut c: Compiler, mut rt: Rt, block: u32, catch_param: Option<u32>, catch_body: Option<u32>, finally_body: Option<u32>) {
@@ -2491,7 +2640,7 @@ priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: 
             }
         }
         // Pre-declare top-level lexical declarations in the function body.
-        c.predeclare_block_lexicals(prog, stmts)
+        c.predeclare_block_lexicals(mut rt, stmts)
         // Emit hoisted function declarations.
         for s in stmts {
             if prog.node(s) is .Function(fg) {

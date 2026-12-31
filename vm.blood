@@ -158,7 +158,7 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
         ret_reg,
         this_val: prepared_this,
         callee: .Obj(fo),
-        new_target,
+        new_target: if f.arrow { f.lexical_new_target } else { new_target },
         outer_env: f.env,
         has_outer_env: f.env != it.rt.global_env,
         local_cells: move local_cells,
@@ -905,6 +905,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 upval_id = it.rt.new_vm_upval_list(move cells)
             }
             let lex_this = if sf.arrow { it.rt.vm_frames[top].this_val } else { Value.Undefined }
+            let lex_nt = if sf.arrow { it.rt.vm_frames[top].new_target } else { Value.Undefined }
             let fo = it.rt.new_object(.Some(it.rt.function_proto))
             it.rt.objects[fo.to_u64()].class = .Function
             let is_ctor = !sf.arrow && !sf.is_method
@@ -914,6 +915,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 env: it.rt.vm_frames[top].outer_env,
                 arrow: sf.arrow,
                 lexical_this: lex_this,
+                lexical_new_target: lex_nt,
                 name: sf.name.clone(),
                 source: sf.source,
                 strict: sf.strict,
@@ -1470,6 +1472,19 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
         },
         109 => { // NewTarget (a=dst)
             it.rt.vm_regs[base + a] = it.rt.vm_frames[top].new_target
+        },
+        111 => { // GetTemplateObj (a=dst, bx=template_node_id)
+            let src = it.rt.chunks[cid].source
+            let tid = bx.to_u32()
+            let quasis: Vec<str> = []
+            let raws: Vec<str> = []
+            let invalid: Vec<bool> = []
+            match it.rt.progs[src.to_u64()].node(tid) {
+                .Template { quasis: q, raw: r, invalid: iv, .. } => { quasis = q; raws = r; invalid = iv },
+                _ => {},
+            }
+            let v = it.template_object_for(mut host, src, tid, quasis, raws, invalid)
+            it.rt.vm_regs[base + a] = v
         },
         110 => { // EvalClass (a=dst (pre-loaded with inferred name key or Undef), bx=node_id)
             let env = if it.rt.vm_frames[top].has_outer_env { it.rt.vm_frames[top].outer_env } else { it.rt.global_env }

@@ -541,3 +541,87 @@ test "named async/generator function expression sloppy reassign in body and eval
     assert t.output.len() == 1 && t.output[0] == "true,true"
     assert v.output.len() == 1 && v.output[0] == "true,true"
 }
+
+
+test "vm stage3a: tagged templates, arrow new.target, switch lexicals, block functions" {
+    let src = "
+        // 1. Tagged templates: caching, substitutions, method receiver, raw
+        var seen = [];
+        function tag(s, a, b) {
+            seen.push(s);
+            return s[0] + a + s[1] + b + s[2] + '|' + s.raw[0];
+        }
+        function runTag(x) { return tag`a\n$${x}b$${x * 2}c`; }
+        var t1 = runTag(3);
+        var t2 = runTag(4);
+        var obj = { p: 'R:', m(s, v) { return this.p + s[0] + v + s[1]; } };
+        console.log(t1, t2, seen[0] === seen[1], Object.isFrozen(seen[0]), obj.m`[$${9}]`);
+
+        // 2. new.target in arrows (nested, with and without new)
+        function Ctor() {
+            var a = () => new.target;
+            var b = () => () => new.target === Ctor;
+            return { a: a(), b: b() };
+        }
+        var c1 = new Ctor();
+        var c2 = Ctor();
+        console.log(c1.a === Ctor, c1.b, c2.a === undefined, c2.b);
+
+        // 3. Lexical declarations in switch cases + TDZ
+        function sw(x) {
+            switch (x) {
+                case 1:
+                    let a = 10;
+                    const b = 20;
+                    return a + b;
+                case 2:
+                    function helper(v) { return v * 3; }
+                    return helper(7);
+                default:
+                    return 0;
+            }
+        }
+        var tdzHit = false;
+        function swTdz(x) {
+            switch (x) {
+                case y:
+                    let y = 1;
+                    return y;
+            }
+        }
+        try { swTdz(1); } catch (e) { tdzHit = e instanceof ReferenceError; }
+        console.log(sw(1), sw(2), sw(3), tdzHit);
+
+        // 4. Block-scoped function declarations (mutual recursion, let capture, shadowing)
+        function blk(n) {
+            var out = [];
+            {
+                let base = 100;
+                function even(k) { return k === 0 ? base : odd(k - 1); }
+                function odd(k) { return k === 0 ? -base : even(k - 1); }
+                out.push(even(n), odd(n));
+            }
+            {
+                function even(k) { return k + 1; }
+                out.push(even(n));
+            }
+            return out.join(',');
+        }
+        console.log(blk(4));
+    "
+    let it_t = Interp.new()
+    let ht = NoHost {}
+    let rt = try { it_t.eval_script(mut ht, src)? }
+    assert rt is .Ok(_)
+
+    let it_v = Interp.new()
+    it_v.rt.exec_mode = .Vm
+    let hv = NoHost {}
+    let rv = try { it_v.eval_script(mut hv, src)? }
+    assert rv is .Ok(_)
+    assert it_v.rt.vm_fallback_count == 0
+    assert it_t.rt.output.len() == it_v.rt.output.len()
+    for i in 0..it_t.rt.output.len() {
+        assert it_t.rt.output[i] == it_v.rt.output[i]
+    }
+}

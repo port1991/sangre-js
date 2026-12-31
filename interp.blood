@@ -527,7 +527,8 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     // Strictness is inherited from the defining code (strict functions, class
     // bodies, strict eval code).
     let fn_strict = f.strict || it.in_strict(mut host, env)
-    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, name: name.clone(), source: it.src, strict: fn_strict, is_generator: f.is_generator, is_async: f.is_async }))
+    let lex_nt = if arrow { it.eval_new_target(mut host, env) } else { Value.Undefined }
+    it.rt.objects[o.to_u64()].callable = .Some(.User(UserFn { node, env, arrow, lexical_new_target: lex_nt, name: name.clone(), source: it.src, strict: fn_strict, is_generator: f.is_generator, is_async: f.is_async }))
     it.rt.objects[o.to_u64()].is_constructor = is_ctor
     let fname = if name.is_empty() { f.name.clone() } else { name.clone() }
     it.rt.define(o, "name", Property { value: it.rt.intern(fname), writable: false, enumerable: false })

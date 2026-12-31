@@ -142,6 +142,8 @@ pub enum VmOp {
     // Stage 2C: new.target and uncaptured class evaluation
     NewTarget,
     EvalClass,
+    // Stage 3A: tagged templates
+    GetTemplateObj,
 }
 
 pub fn op_code(op: VmOp) -> u32 {
@@ -257,6 +259,7 @@ pub fn op_code(op: VmOp) -> u32 {
         .ThrowConst => 108,
         .NewTarget => 109,
         .EvalClass => 110,
+        .GetTemplateObj => 111,
     }
 }
 
@@ -373,6 +376,7 @@ pub fn op_name(code: u32) -> str {
         108 => "ThrowConst",
         109 => "NewTarget",
         110 => "EvalClass",
+        111 => "GetTemplateObj",
         _ => "Unknown",
     }
 }
