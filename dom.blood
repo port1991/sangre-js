@@ -11,6 +11,8 @@ pub struct Listener {
     pub removed: bool = false,
     /// Compiled on* attribute handler.
     pub inline: bool = false,
+    /// Source text of a cached on* attribute handler.
+    pub inline_source: str = "",
 }
 
 /// A function the host may call later, named by a CallbackId.
@@ -62,6 +64,11 @@ pub struct Dom {
     pub pending_released: Vec<sangre_js.binding.NodeId> = [],
     pub pending_released_set: Map<sangre_js.binding.NodeId, bool> = Map.new<sangre_js.binding.NodeId, bool>(),
     pub listeners: Vec<Listener> = [],
+    /// Derived index into listeners; holds no JavaScript values.
+    pub listener_types: Map<str, u64> = Map.new<str, u64>(),
+    pub listener_index: Vec<TypeListenerIndex> = [],
+    pub listener_indexed: u64 = 0,
+    pub listener_index_gc: u64 = 0,
     pub callbacks: Vec<CallbackSlot> = [],
     pub timers: Vec<TimerRec> = [],
     pub fetches: Vec<FetchRec> = [],

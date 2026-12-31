@@ -1,0 +1,106 @@
+namespace sangre_js
+
+/// Positions in rt.dom.listeners for one node and one event type.
+pub struct NodeListenerIndex {
+    pub capture: Vec<u64> = [],
+    pub bubble: Vec<u64> = [],
+    pub inline: Option<u64> = .None,
+}
+
+/// Listener index for one event type.
+pub struct TypeListenerIndex {
+    pub nodes: Map<sangre_js.binding.NodeId, u64> = Map.new<sangre_js.binding.NodeId, u64>(),
+    pub groups: Vec<NodeListenerIndex> = [],
+}
+
+/// Brings the listener index up to date. Listeners are appended during normal
+/// execution; a collection may compact the vector, so the index is rebuilt
+/// after every collection. Removed listeners stay indexed until then and are
+/// ignored by lookups.
+pub fn Interp.sync_listener_index(mut it: Interp) {
+    let len = it.rt.dom.listeners.len()
+    if it.rt.dom.listener_index_gc != it.rt.gc_collections || it.rt.dom.listener_indexed > len {
+        it.rt.dom.listener_index_gc = it.rt.gc_collections
+        it.rt.dom.listener_types.clear()
+        it.rt.dom.listener_index = []
+        it.rt.dom.listener_indexed = 0
+    }
+    let start = it.rt.dom.listener_indexed
+    for i in start..len {
+        it.index_listener(i)
+    }
+    it.rt.dom.listener_indexed = len
+}
+
+priv fn Interp.index_listener(mut it: Interp, i: u64) {
+    if it.rt.dom.listeners[i].removed { return }
+    let kind = it.rt.dom.listeners[i].kind.clone()
+    let node = it.rt.dom.listeners[i].node
+    let t: u64 = 0
+    if it.rt.dom.listener_types.get_view(kind) is .Some(found) {
+        t = found
+    } else {
+        t = it.rt.dom.listener_index.len()
+        it.rt.dom.listener_index.push(TypeListenerIndex {})
+        it.rt.dom.listener_types.insert(kind.clone(), t)
+    }
+    let g: u64 = 0
+    if it.rt.dom.listener_index[t].nodes.get_view(node) is .Some(found) {
+        g = found
+    } else {
+        g = it.rt.dom.listener_index[t].groups.len()
+        it.rt.dom.listener_index[t].groups.push(NodeListenerIndex {})
+        it.rt.dom.listener_index[t].nodes.insert(node, g)
+    }
+    if it.rt.dom.listeners[i].inline {
+        it.rt.dom.listener_index[t].groups[g].inline = .Some(i)
+    } else if it.rt.dom.listeners[i].capture {
+        it.rt.dom.listener_index[t].groups[g].capture.push(i)
+    } else {
+        it.rt.dom.listener_index[t].groups[g].bubble.push(i)
+    }
+}
+
+/// Active listeners for a node, event type and phase, in registration order.
+pub fn Interp.indexed_listeners(mut it: Interp, node: sangre_js.binding.NodeId, kind: str, capture: bool) -> Vec<u64> {
+    it.sync_listener_index()
+    if it.rt.dom.listener_types.get_view(kind) is .Some(tv) {
+        let t = tv
+        if it.rt.dom.listener_index[t].nodes.get_view(node) is .Some(gv) {
+            let g = gv
+            if capture {
+                return it.active_listener_ids(t, g, true)
+            }
+            return it.active_listener_ids(t, g, false)
+        }
+    }
+    []
+}
+
+priv fn Interp.active_listener_ids(it: Interp, t: u64, g: u64, capture: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if capture {
+        for i in it.rt.dom.listener_index[t].groups[g].capture {
+            if !it.rt.dom.listeners[i].removed { out.push(i) }
+        }
+    } else {
+        for i in it.rt.dom.listener_index[t].groups[g].bubble {
+            if !it.rt.dom.listeners[i].removed { out.push(i) }
+        }
+    }
+    out
+}
+
+pub fn Interp.indexed_inline(mut it: Interp, node: sangre_js.binding.NodeId, kind: str) -> Option<u64> {
+    it.sync_listener_index()
+    if it.rt.dom.listener_types.get_view(kind) is .Some(tv) {
+        let t = tv
+        if it.rt.dom.listener_index[t].nodes.get_view(node) is .Some(gv) {
+            let g = gv
+            if it.rt.dom.listener_index[t].groups[g].inline is .Some(i) {
+                if !it.rt.dom.listeners[i].removed { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
