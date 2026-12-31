@@ -446,8 +446,16 @@ priv fn Parser.unary_inner(mut p: Parser) -> u32 fails { SyntaxError } {
             let column = p.cur().column
             let _ = p.next()
             let arg = p.unary()?
-            if t == "delete" && p.nodes[arg.to_u64()].clone() is .PrivateMember { .. } {
-                fail SyntaxError { message: "private fields can not be deleted", line, column }
+            if t == "delete" {
+                let an = p.nodes[arg.to_u64()].clone()
+                if an is .PrivateMember { .. } {
+                    fail SyntaxError { message: "private fields can not be deleted", line, column }
+                }
+                if an is .OptionalChain { steps, .. } {
+                    if steps.len() > 0 && steps[steps.len() - 1].kind == 3 {
+                        fail SyntaxError { message: "private fields can not be deleted", line, column }
+                    }
+                }
             }
             let node = p.add(.Unary { op: t, arg })
             if p.is_punct("**") { fail SyntaxError { message: "unary operator before '**' needs parentheses", line, column } }
@@ -565,7 +573,68 @@ priv fn Parser.suffixes(mut p: Parser, base: u32, calls: bool) -> u32 fails { Sy
             p.expect_punct("]")?
             e = p.add(.Member { object: e, property, computed: true })
         } else if p.is_punct("?.") {
-            fail p.error("optional chaining is not supported yet")
+            if !calls {
+                fail p.error("optional chaining cannot be used with 'new'")
+            }
+            if p.nodes[e.to_u64()].clone() is .Super {
+                fail p.error("cannot use optional chaining on 'super'")
+            }
+            let steps: Vec<OptStep> = []
+            loop {
+                if p.eat_punct("?.") {
+                    if p.eat_punct("[") {
+                        let saved = p.no_in
+                        p.no_in = false
+                        let property = p.expression()?
+                        p.no_in = saved
+                        p.expect_punct("]")?
+                        steps.push(OptStep { kind: 1, optional: true, expr: property })
+                    } else if p.is_punct("(") {
+                        let args = p.arguments()?
+                        steps.push(OptStep { kind: 2, optional: true, args: move args })
+                    } else if p.kind() == .TemplateNoSub || p.kind() == .TemplateHead {
+                        fail p.error("tagged template literal cannot be used with optional chaining")
+                    } else {
+                        let t = p.cur()
+                        if t.kind == .PrivateIdent {
+                            let _ = p.next()
+                            steps.push(OptStep { kind: 3, optional: true, prop: t.text })
+                        } else if t.kind == .Ident || t.kind == .Keyword {
+                            let _ = p.next()
+                            steps.push(OptStep { kind: 0, optional: true, prop: t.text })
+                        } else {
+                            fail p.error_here("a property name, '[' or '('")
+                        }
+                    }
+                } else if p.eat_punct(".") {
+                    let t = p.cur()
+                    if t.kind == .PrivateIdent {
+                        let _ = p.next()
+                        steps.push(OptStep { kind: 3, optional: false, prop: t.text })
+                    } else if t.kind == .Ident || t.kind == .Keyword {
+                        let _ = p.next()
+                        steps.push(OptStep { kind: 0, optional: false, prop: t.text })
+                    } else {
+                        fail p.error_here("a property name")
+                    }
+                } else if p.eat_punct("[") {
+                    let saved = p.no_in
+                    p.no_in = false
+                    let property = p.expression()?
+                    p.no_in = saved
+                    p.expect_punct("]")?
+                    steps.push(OptStep { kind: 1, optional: false, expr: property })
+                } else if p.is_punct("(") {
+                    let args = p.arguments()?
+                    steps.push(OptStep { kind: 2, optional: false, args: move args })
+                } else if p.kind() == .TemplateNoSub || p.kind() == .TemplateHead {
+                    fail p.error("tagged template literal cannot be used with optional chaining")
+                } else {
+                    break
+                }
+            }
+            e = p.add(.OptionalChain { base: e, steps: move steps })
+            break
         } else if calls && p.is_punct("(") {
             let args = p.arguments()?
             e = p.add(.Call { callee: e, args: move args })
@@ -1937,6 +2006,16 @@ priv fn Parser.has_cover(p: Parser, id: u32) -> bool {
             false
         },
         .Binary { left, right, .. } | .Assign { target: left, value: right, .. } | .Member { object: left, property: right, .. } => p.has_cover(left) || p.has_cover(right),
+        .OptionalChain { base, steps } => {
+            if p.has_cover(base) { return true }
+            for st in steps {
+                if st.kind == 1 && p.has_cover(st.expr) { return true }
+                if st.kind == 2 {
+                    for a in st.args { if p.has_cover(a) { return true } }
+                }
+            }
+            false
+        },
         .Cond { cond, cons, alt } => p.has_cover(cond) || p.has_cover(cons) || p.has_cover(alt),
         .ClassDecl(c) | .ClassExpr(c) => {
             if c.super_class is .Some(sc) { if p.has_cover(sc) { return true } }

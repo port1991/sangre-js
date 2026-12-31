@@ -260,6 +260,9 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         return it.rt.intern(it.rt.type_of(v))
     }
     if op == "delete" {
+        if it.node(mut host, arg) is .OptionalChain { base, steps } {
+            return it.eval_delete_optional_chain(mut host, base, steps, env)?
+        }
         let rf = it.eval_ref(mut host, arg, env)?
         match rf {
             .Prop { base, key } => {
@@ -372,6 +375,11 @@ pub fn Interp.eval_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         return it.eval_super_call(mut host, args, env)?
     }
     // method call: this is the receiver
+    if it.node(mut host, callee) is .OptionalChain { base, steps } {
+        let (tv, fv) = it.eval_optional_chain_pair(mut host, base, steps, env)?
+        let av = it.eval_args(mut host, args, env)?
+        return it.call_value(mut host, fv, tv, av)?
+    }
     if it.node(mut host, callee) is .Member { .. } | .PrivateMember { .. } {
         let rf = it.eval_ref(mut host, callee, env)?
         let f = it.get_ref(mut host, rf)?

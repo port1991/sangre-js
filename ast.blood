@@ -14,6 +14,16 @@ pub struct Declarator {
 @derive(Copy, Eq, Show)
 pub enum PropKind { Init, Method, Get, Set, Field, StaticBlock }
 
+/// One step in an optional chaining expression (a?.b, a?.[k], a?.(), a?.#p).
+pub struct OptStep {
+    /// 0 = .prop, 1 = [expr], 2 = (args), 3 = .#priv
+    pub kind: u8 = 0,
+    pub optional: bool = false,
+    pub prop: str = "",
+    pub expr: u32 = 0,
+    pub args: Vec<u32> = [],
+}
+
 pub struct Prop {
     /// Key text: identifier name, decoded string, or number source text.
     pub key: str,
@@ -138,6 +148,7 @@ pub enum Node {
     Assign { op: str, target: u32, value: u32 },
     Cond { cond: u32, cons: u32, alt: u32 },
     Member { object: u32, property: u32, computed: bool },
+    OptionalChain { base: u32, steps: Vec<OptStep> },
     PrivateMember { object: u32, name: str },
     PrivateIn { name: str, right: u32 },
     Call { callee: u32, args: Vec<u32> },

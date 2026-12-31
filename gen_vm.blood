@@ -64,6 +64,8 @@ pub enum Op {
     JumpIfTrueKeep(u64),
     JumpIfNotNullishKeep(u64),
     JumpIfNotUndefKeep(u64),
+    JumpIfNullishKeep(u64),
+    GetPrivate(str),
     StrictEqCase(u64),
     UnwindJump { target: u64, handler_depth: u64, env_depth: u64 },
 
@@ -258,6 +260,14 @@ pub fn node_has_suspend(prog: Program, id: u32) -> bool {
         .Assign { target, value, .. } => node_has_suspend(prog, target) || node_has_suspend(prog, value),
         .Cond { cond, cons, alt } => node_has_suspend(prog, cond) || node_has_suspend(prog, cons) || node_has_suspend(prog, alt),
         .Member { object, property, computed } => node_has_suspend(prog, object) || (computed && node_has_suspend(prog, property)),
+        .OptionalChain { base, steps } => {
+            if node_has_suspend(prog, base) { return true }
+            for st in steps {
+                if st.kind == 1 && node_has_suspend(prog, st.expr) { return true }
+                if st.kind == 2 { for a in st.args { if node_has_suspend(prog, a) { return true } } }
+            }
+            false
+        },
         .Call { callee, args } | .New { callee, args } => {
             if node_has_suspend(prog, callee) { return true }
             for a in args { if node_has_suspend(prog, a) { return true } }
@@ -326,6 +336,7 @@ priv fn GenCompiler.patch_jump(mut c: GenCompiler, idx: u64, target: u64) {
         .JumpIfTrueKeep(_) => c.code[idx] = .JumpIfTrueKeep(target),
         .JumpIfNotNullishKeep(_) => c.code[idx] = .JumpIfNotNullishKeep(target),
         .JumpIfNotUndefKeep(_) => c.code[idx] = .JumpIfNotUndefKeep(target),
+        .JumpIfNullishKeep(_) => c.code[idx] = .JumpIfNullishKeep(target),
         .StrictEqCase(_) => c.code[idx] = .StrictEqCase(target),
         .ForOfNext(_) => c.code[idx] = .ForOfNext(target),
         .ForAwaitOfStep(_) => c.code[idx] = .ForAwaitOfStep(target),
@@ -989,6 +1000,10 @@ priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
         },
         .Unary { op, arg } => {
             if op == "delete" {
+                if c.prog.node(arg) is .OptionalChain { base, steps } {
+                    c.compile_optional_chain(base, steps, true)
+                    return
+                }
                 if c.prog.node(arg) is .Member { object, property, computed } {
                     c.compile_expr(object)
                     if computed {
@@ -1094,6 +1109,9 @@ priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
                 },
                 _ => { let _ = c.emit(.EvalExpr(id)) },
             }
+        },
+        .OptionalChain { base, steps } => {
+            c.compile_optional_chain(base, steps, false)
         },
         .Call { callee, args } => {
             let has_this = false
@@ -1849,6 +1867,18 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             let v = it.gen_peek(gid)
             if to_boolean(it.rt, v) { it.rt.gens[g].pc = target }
         },
+        .JumpIfNullishKeep(target) => {
+            let n = it.rt.gens[g].stack.len()
+            let v = if n > 0 { it.rt.gens[g].stack[n - 1] } else { Value.Undefined }
+            if v is .Undefined || v is .Null {
+                it.rt.gens[g].pc = target
+            }
+        },
+        .GetPrivate(name) => {
+            let obj = it.gen_pop(gid)
+            let v = it.get_priv_prop(mut host, obj, name, env)?
+            it.rt.gens[g].stack.push(v)
+        },
         .JumpIfNotUndefKeep(target) => {
             let n = it.rt.gens[g].stack.len()
             let v = if n > 0 { it.rt.gens[g].stack[n - 1] } else { Value.Undefined }
@@ -2133,4 +2163,109 @@ priv fn Interp.gen_apply_binary<H: sangre_js.binding.Host>(mut it: Interp, mut h
 priv fn Interp.gen_apply_compound<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, op: str, cur: Value, rhs: Value) -> Value fails { Thrown } {
     let bop = op[0..op.len() - 1].clone()
     it.gen_apply_binary(mut host, bop, cur, rhs)?
+}
+
+priv fn GenCompiler.compile_optional_chain(mut c: GenCompiler, base: u32, steps: Vec<OptStep>, is_delete: bool) {
+    if steps.len() > 0 && steps[0].kind == 2 && c.prog.node(base) is .Member { object, property, computed } {
+        c.compile_expr(object)
+        let _ = c.emit(.Dup)
+        if computed {
+            c.compile_expr(property)
+            let _ = c.emit(.GetProp { computed: true, name: "" })
+        } else {
+            let pname = if c.prog.node(property) is .Ident(s) { s } else { "" }
+            let _ = c.emit(.GetProp { computed: false, name: pname })
+        }
+    } else if steps.len() > 0 && steps[0].kind == 2 && c.prog.node(base) is .PrivateMember { object, name } {
+        c.compile_expr(object)
+        let _ = c.emit(.Dup)
+        let _ = c.emit(.GetPrivate(name))
+    } else {
+        let _ = c.emit(.PushUndef)
+        c.compile_expr(base)
+    }
+
+    let short_jumps: Vec<u64> = []
+    let last_idx = if steps.len() > 0 { steps.len() - 1 } else { 0 }
+    for i in 0..steps.len() {
+        let st = steps[i]
+        if st.optional {
+            short_jumps.push(c.emit(.JumpIfNullishKeep(0)))
+        }
+        if is_delete && i == last_idx {
+            if st.kind == 0 {
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.Pop)
+                let _ = c.emit(.DeleteProp { computed: false, name: st.prop.clone() })
+            } else if st.kind == 1 {
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.Pop)
+                c.compile_expr(st.expr)
+                let _ = c.emit(.DeleteProp { computed: true, name: "" })
+            } else {
+                c.emit_gen_opt_call(st.args)
+                let _ = c.emit(.Pop)
+                let _ = c.emit(.PushVal(.Bool(true)))
+            }
+            let j_end = c.emit(.Jump(0))
+            let short_pc = c.code.len()
+            for sj in short_jumps { c.patch_jump(sj, short_pc) }
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.PushVal(.Bool(true)))
+            c.patch_jump(j_end, c.code.len())
+            return
+        }
+        if st.kind == 0 {
+            let _ = c.emit(.Swap)
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Dup)
+            let _ = c.emit(.GetProp { computed: false, name: st.prop.clone() })
+        } else if st.kind == 1 {
+            let _ = c.emit(.Swap)
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Dup)
+            c.compile_expr(st.expr)
+            let _ = c.emit(.GetProp { computed: true, name: "" })
+        } else if st.kind == 3 {
+            let _ = c.emit(.Swap)
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Dup)
+            let _ = c.emit(.GetPrivate(st.prop.clone()))
+        } else {
+            c.emit_gen_opt_call(st.args)
+            let _ = c.emit(.PushUndef)
+            let _ = c.emit(.Swap)
+        }
+    }
+    let _ = c.emit(.Swap)
+    let _ = c.emit(.Pop)
+    let j_end = c.emit(.Jump(0))
+    let short_pc = c.code.len()
+    for sj in short_jumps { c.patch_jump(sj, short_pc) }
+    let _ = c.emit(.Pop)
+    let _ = c.emit(.Pop)
+    let _ = c.emit(.PushUndef)
+    c.patch_jump(j_end, c.code.len())
+}
+
+priv fn GenCompiler.emit_gen_opt_call(mut c: GenCompiler, args: Vec<u32>) {
+    let has_spread = false
+    for a in args { if c.prog.node(a) is .Spread(_) { has_spread = true } }
+    if has_spread {
+        let _ = c.emit(.NewEmptyArray)
+        for a in args {
+            if c.prog.node(a) is .Spread(se) {
+                c.compile_expr(se)
+                let _ = c.emit(.ArraySpread)
+            } else {
+                c.compile_expr(a)
+                let _ = c.emit(.ArrayPush)
+            }
+        }
+        let _ = c.emit(.CallSpread { has_this: true, direct_eval: false })
+    } else {
+        for a in args { c.compile_expr(a) }
+        let _ = c.emit(.Call { argc: args.len(), has_this: true, direct_eval: false })
+    }
 }

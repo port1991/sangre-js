@@ -1,0 +1,38 @@
+namespace sangre_js
+
+test "optional chaining: member, computed, call, short-circuit, delete, this, ternary and gen_vm" {
+    let src = ""
+    src.push("let side = 0;\n")
+    src.push("const a = { b: { c(x) { return this.v + x; }, v: 10 }, arr: [{ focus() { return 'ok'; } }] };\n")
+    src.push("const n = null;\n")
+    src.push("const u = undefined;\n")
+    src.push("const r1 = a?.b.c(5);\n")
+    src.push("const r2 = n?.b.c(side++);\n")
+    src.push("const r3 = u?.[side++].foo();\n")
+    src.push("const r4 = a.arr[0]?.focus();\n")
+    src.push("const r5 = a.arr[1]?.focus();\n")
+    src.push("const r6 = (a?.b.c)?.(7);\n")
+    src.push("const r7 = true?.5:2;\n")
+    src.push("const delObj = { x: 1, y: 2 };\n")
+    src.push("const d1 = delete n?.x;\n")
+    src.push("const d2 = delete delObj?.x;\n")
+    src.push("const d3 = delete delObj?.['y'];\n")
+    src.push("function* g() { return (yield)?.a?.[yield]?.(yield); }\n")
+    src.push("const it = g(); it.next(); it.next({ a: { fn(z) { return this.k + z; }, k: 20 } }); it.next('fn'); const g1 = it.next(3).value;\n")
+    src.push("const it2 = g(); it2.next(); const g2 = it2.next(null).value;\n")
+    src.push("console.log(r1, r2, r3, side, r4, r5, r6, r7, d1, d2, d3, 'x' in delObj, 'y' in delObj, g1, g2);\n")
+    let r_vm = run_source_with_mode(src, .Vm)
+    assert r_vm.ok
+    assert r_vm.output[0] == "15 undefined undefined 0 ok undefined 17 0.5 true true true false false 23 undefined"
+    let r_tree = run_source_with_mode(src, .Tree)
+    assert r_tree.ok
+    assert r_tree.output[0] == "15 undefined undefined 0 ok undefined 17 0.5 true true true false false 23 undefined"
+
+    // Syntax error cases: new a?.b, tagged template after ?., delete a?.#x
+    let e1 = run_source("new a?.b")
+    assert !e1.ok
+    let e2 = run_source("a?.b`hi`")
+    assert !e2.ok
+    let e3 = run_source("class C { #x = 1; m() { delete this?.#x; } }")
+    assert !e3.ok
+}

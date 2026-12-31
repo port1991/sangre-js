@@ -196,6 +196,30 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
             p.kid(mut out, property)
             out.push(")")
         },
+        .OptionalChain { base, steps } => {
+            out.push("(chain")
+            p.kid(mut out, base)
+            for st in steps {
+                out.push(" ")
+                if st.optional { out.push("?") }
+                if st.kind == 0 {
+                    out.push(".")
+                    out.push(st.prop)
+                } else if st.kind == 1 {
+                    out.push("[")
+                    p.write(mut out, st.expr)
+                    out.push("]")
+                } else if st.kind == 2 {
+                    out.push("(call")
+                    p.list(mut out, st.args)
+                    out.push(")")
+                } else {
+                    out.push(".")
+                    out.push(st.prop)
+                }
+            }
+            out.push(")")
+        },
         .Call { callee, args } => { out.push("(call"); p.kid(mut out, callee); p.list(mut out, args); out.push(")") },
         .New { callee, args } => { out.push("(new"); p.kid(mut out, callee); p.list(mut out, args); out.push(")") },
         .Seq(items) => { out.push("(seq"); p.list(mut out, items); out.push(")") },

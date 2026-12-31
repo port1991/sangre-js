@@ -435,6 +435,13 @@ priv fn EE.check_expr(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError }
                 ee.check_expr(object, strict)?
                 if computed { ee.check_expr(property, strict)? }
             },
+            .OptionalChain { base, steps } => {
+                ee.check_expr(base, strict)?
+                for st in steps {
+                    if st.kind == 1 { ee.check_expr(st.expr, strict)? }
+                    if st.kind == 2 { for a in st.args { ee.check_expr(a, strict)? } }
+                }
+            },
             .PrivateIn { right, .. } => ee.check_expr(right, strict)?,
             .Call { callee, args } => {
                 ee.check_expr(callee, strict)?

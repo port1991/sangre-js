@@ -33,6 +33,13 @@ priv fn scan_node(prog: Program, id: u32, in_arrow: bool, mut info: ScanInfo) {
         .PatIdent(name) => {
             if name == "arguments" { info.mentions_arguments = true }
         },
+        .OptionalChain { base, steps } => {
+            scan_node(prog, base, in_arrow, mut info)
+            for st in steps {
+                if st.kind == 1 { scan_node(prog, st.expr, in_arrow, mut info) }
+                if st.kind == 2 { for a in st.args { scan_node(prog, a, in_arrow, mut info) } }
+            }
+        },
         .Call { callee, args } => {
             if prog.node(callee) is .Ident(cname) {
                 if cname == "eval" { info.has_direct_eval = true }
@@ -263,6 +270,13 @@ priv fn collect_nested_refs(prog: Program, id: u32, inside_nested: bool, mut out
         },
         .PrivateMember { object, .. } => collect_nested_refs(prog, object, inside_nested, mut out),
         .PrivateIn { right, .. } => collect_nested_refs(prog, right, inside_nested, mut out),
+        .OptionalChain { base, steps } => {
+            collect_nested_refs(prog, base, inside_nested, mut out)
+            for st in steps {
+                if st.kind == 1 { collect_nested_refs(prog, st.expr, inside_nested, mut out) }
+                if st.kind == 2 { for a in st.args { collect_nested_refs(prog, a, inside_nested, mut out) } }
+            }
+        },
         .Call { callee, args } | .New { callee, args } => {
             collect_nested_refs(prog, callee, inside_nested, mut out)
             for a in args { collect_nested_refs(prog, a, inside_nested, mut out) }
@@ -1253,6 +1267,10 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
                 return
             }
             if op == "delete" {
+                if prog.node(arg) is .OptionalChain { base, steps } {
+                    c.compile_optional_chain(mut rt, base, steps, dst, true)
+                    return
+                }
                 match prog.node(arg) {
                     .Member { object, property, computed } => {
                         if prog.node(object) is .Super { c.abort("delete super"); return }
@@ -1415,6 +1433,9 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             let _ = c.emit(pack_abc(.PrivateIn, dst, rr, ni))
             c.temp_top = saved
         },
+        .OptionalChain { base, steps } => {
+            c.compile_optional_chain(mut rt, base, steps, dst, false)
+        },
         .Call { callee, args } => {
             if prog.node(callee) is .Super {
                 let saved = c.temp_top
@@ -1560,6 +1581,17 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
                     c.compile_expr(mut rt, object, base)
                     let ni = c.add_name(name)
                     let _ = c.emit(pack_abc(.GetPrivate, fn_reg, base, ni))
+                    for a in args {
+                        let ar = c.alloc_temp()
+                        c.compile_expr(mut rt, a, ar)
+                    }
+                    c.flush_charge()
+                    let _ = c.emit(pack_abc(.CallMethod, dst, base, args.len().to_u32()))
+                },
+                .OptionalChain { base: ob, steps: os } => {
+                    let base = c.alloc_temp()
+                    let fn_reg = c.alloc_temp()
+                    c.compile_optional_chain_pair(mut rt, ob, os, base, fn_reg)
                     for a in args {
                         let ar = c.alloc_temp()
                         c.compile_expr(mut rt, a, ar)
@@ -3014,6 +3046,18 @@ priv fn inside_sloppy_direct_eval(prog: Program, cur: u32, target: u32, ancestor
             if computed { return inside_sloppy_direct_eval(prog, property, target, ancestor_sloppy_eval) }
             false
         },
+        .OptionalChain { base, steps } => {
+            if inside_sloppy_direct_eval(prog, base, target, ancestor_sloppy_eval) { return true }
+            for st in steps {
+                if st.kind == 1 && inside_sloppy_direct_eval(prog, st.expr, target, ancestor_sloppy_eval) { return true }
+                if st.kind == 2 {
+                    for a in st.args {
+                        if inside_sloppy_direct_eval(prog, a, target, ancestor_sloppy_eval) { return true }
+                    }
+                }
+            }
+            false
+        },
         .Call { callee, args } | .New { callee, args } => {
             if inside_sloppy_direct_eval(prog, callee, target, ancestor_sloppy_eval) { return true }
             for a in args {
@@ -3115,4 +3159,243 @@ pub fn compile_script(mut rt: Rt, src: u32, stmts: Vec<u32>) -> Option<u32> {
     let cid = rt.new_chunk(move c.chunk)
     rt.vm_compiled_count = rt.vm_compiled_count + 1 + c.compiled_subfns
     .Some(cid)
+}
+
+priv fn Compiler.compile_optional_chain(mut c: Compiler, mut rt: Rt, base: u32, steps: Vec<OptStep>, dst: u32, is_delete: bool) {
+    let prog = rt.progs[c.src.to_u64()]
+    let saved = c.temp_top
+    let this_reg = c.alloc_temp()
+    let cur_reg = c.alloc_temp()
+    let _ = c.emit(pack_abc(.LoadUndef, this_reg, 0, 0))
+    if steps.len() > 0 && steps[0].kind == 2 {
+        match prog.node(base) {
+            .Member { object, property, computed } => {
+                if prog.node(object) is .Super {
+                    let _ = c.emit(pack_abc(.LoadThis, this_reg, 0, 0))
+                    let kr = c.alloc_temp()
+                    if computed {
+                        c.compile_expr(mut rt, property, kr)
+                    } else if prog.node(property) is .Ident(pk) {
+                        let ci = c.add_const(rt.intern(pk))
+                        let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                    } else {
+                        c.abort("non-ident super optional call")
+                        return
+                    }
+                    let _ = c.emit(pack_abc(.GetSuperProp, cur_reg, kr, 0))
+                    c.temp_top = cur_reg + 1
+                } else {
+                    c.compile_expr(mut rt, object, this_reg)
+                    if computed {
+                        let kr = c.alloc_temp()
+                        c.compile_expr(mut rt, property, kr)
+                        let _ = c.emit(pack_abc(.GetElem, cur_reg, this_reg, kr))
+                        c.temp_top = cur_reg + 1
+                    } else if prog.node(property) is .Ident(pk) {
+                        let ic = c.add_ic(pk)
+                        let _ = c.emit(pack_abc(.GetProp, cur_reg, this_reg, ic))
+                    } else {
+                        c.abort("non-ident optional method call")
+                        return
+                    }
+                }
+            },
+            .PrivateMember { object, name } => {
+                c.compile_expr(mut rt, object, this_reg)
+                let ni = c.add_name(name)
+                let _ = c.emit(pack_abc(.GetPrivate, cur_reg, this_reg, ni))
+            },
+            .OptionalChain { base: b2, steps: s2 } => {
+                c.compile_optional_chain_pair(mut rt, b2, s2, this_reg, cur_reg)
+            },
+            _ => {
+                c.compile_expr(mut rt, base, cur_reg)
+            },
+        }
+    } else {
+        c.compile_expr(mut rt, base, cur_reg)
+    }
+
+    let short_jumps: Vec<u32> = []
+    let last_idx = if steps.len() > 0 { steps.len() - 1 } else { 0 }
+    for i in 0..steps.len() {
+        let st = steps[i]
+        if st.optional {
+            c.flush_charge()
+            short_jumps.push(c.emit(pack_abx(.JumpIfNullish, cur_reg, 0)))
+        }
+        if is_delete && i == last_idx {
+            if st.kind == 0 {
+                let ni = c.add_name(st.prop)
+                let _ = c.emit(pack_abc(.DeleteProp, dst, cur_reg, ni))
+            } else if st.kind == 1 {
+                let kr = c.alloc_temp()
+                c.compile_expr(mut rt, st.expr, kr)
+                let _ = c.emit(pack_abc(.DeleteElem, dst, cur_reg, kr))
+                c.temp_top = cur_reg + 1
+            } else {
+                c.emit_opt_call(mut rt, this_reg, cur_reg, st.args)
+                let _ = c.emit(pack_abc(.LoadBool, dst, 1, 0))
+            }
+            let j_end = c.emit(pack_abx(.Jump, 0, 0))
+            let short_pc = c.chunk.code.len().to_u32()
+            for sj in short_jumps { c.patch_bx(sj, short_pc) }
+            let _ = c.emit(pack_abc(.LoadBool, dst, 1, 0))
+            let end_pc = c.chunk.code.len().to_u32()
+            c.patch_bx(j_end, end_pc)
+            c.temp_top = saved
+            return
+        }
+        if st.kind == 0 {
+            let _ = c.emit(pack_abc(.Mov, this_reg, cur_reg, 0))
+            let ic = c.add_ic(st.prop)
+            let _ = c.emit(pack_abc(.GetProp, cur_reg, this_reg, ic))
+        } else if st.kind == 1 {
+            let _ = c.emit(pack_abc(.Mov, this_reg, cur_reg, 0))
+            let kr = c.alloc_temp()
+            c.compile_expr(mut rt, st.expr, kr)
+            let _ = c.emit(pack_abc(.GetElem, cur_reg, this_reg, kr))
+            c.temp_top = cur_reg + 1
+        } else if st.kind == 3 {
+            let _ = c.emit(pack_abc(.Mov, this_reg, cur_reg, 0))
+            let ni = c.add_name(st.prop)
+            let _ = c.emit(pack_abc(.GetPrivate, cur_reg, this_reg, ni))
+        } else {
+            c.emit_opt_call(mut rt, this_reg, cur_reg, st.args)
+            let _ = c.emit(pack_abc(.LoadUndef, this_reg, 0, 0))
+        }
+    }
+    let _ = c.emit(pack_abc(.Mov, dst, cur_reg, 0))
+    let j_end = c.emit(pack_abx(.Jump, 0, 0))
+    let short_pc = c.chunk.code.len().to_u32()
+    for sj in short_jumps { c.patch_bx(sj, short_pc) }
+    let _ = c.emit(pack_abc(.LoadUndef, dst, 0, 0))
+    let end_pc = c.chunk.code.len().to_u32()
+    c.patch_bx(j_end, end_pc)
+    c.temp_top = saved
+}
+
+priv fn Compiler.emit_opt_call(mut c: Compiler, mut rt: Rt, this_reg: u32, cur_reg: u32, args: Vec<u32>) {
+    let prog = rt.progs[c.src.to_u64()]
+    let has_spread = args.len() > 100
+    for a in args { if prog.node(a) is .Spread(_) { has_spread = true } }
+    if has_spread {
+        let arr_reg = c.alloc_temp()
+        let _ = c.emit(pack_abc(.NewArray, arr_reg, 0, 0))
+        for a in args {
+            let arg_saved = c.temp_top
+            match prog.node(a) {
+                .Spread(inner) => {
+                    let sr = c.alloc_temp()
+                    c.compile_expr(mut rt, inner, sr)
+                    let _ = c.emit(pack_abc(.ArraySpread, arr_reg, sr, 0))
+                },
+                _ => {
+                    let ar = c.alloc_temp()
+                    c.compile_expr(mut rt, a, ar)
+                    let _ = c.emit(pack_abc(.ArrayPush, arr_reg, ar, 0))
+                },
+            }
+            c.temp_top = arg_saved
+        }
+        c.flush_charge()
+        let _ = c.emit(pack_abc(.CallSpread, cur_reg, this_reg, arr_reg))
+        c.temp_top = cur_reg + 1
+    } else {
+        for a in args {
+            let ar = c.alloc_temp()
+            c.compile_expr(mut rt, a, ar)
+        }
+        c.flush_charge()
+        let _ = c.emit(pack_abc(.CallMethod, cur_reg, this_reg, args.len().to_u32()))
+        c.temp_top = cur_reg + 1
+    }
+}
+
+priv fn Compiler.compile_optional_chain_pair(mut c: Compiler, mut rt: Rt, base: u32, steps: Vec<OptStep>, this_reg: u32, cur_reg: u32) {
+    let prog = rt.progs[c.src.to_u64()]
+    let saved = c.temp_top
+    let _ = c.emit(pack_abc(.LoadUndef, this_reg, 0, 0))
+    if steps.len() > 0 && steps[0].kind == 2 {
+        match prog.node(base) {
+            .Member { object, property, computed } => {
+                if prog.node(object) is .Super {
+                    let _ = c.emit(pack_abc(.LoadThis, this_reg, 0, 0))
+                    let kr = c.alloc_temp()
+                    if computed {
+                        c.compile_expr(mut rt, property, kr)
+                    } else if prog.node(property) is .Ident(pk) {
+                        let ci = c.add_const(rt.intern(pk))
+                        let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                    } else {
+                        c.abort("non-ident super optional call")
+                        return
+                    }
+                    let _ = c.emit(pack_abc(.GetSuperProp, cur_reg, kr, 0))
+                    c.temp_top = saved
+                } else {
+                    c.compile_expr(mut rt, object, this_reg)
+                    if computed {
+                        let kr = c.alloc_temp()
+                        c.compile_expr(mut rt, property, kr)
+                        let _ = c.emit(pack_abc(.GetElem, cur_reg, this_reg, kr))
+                        c.temp_top = saved
+                    } else if prog.node(property) is .Ident(pk) {
+                        let ic = c.add_ic(pk)
+                        let _ = c.emit(pack_abc(.GetProp, cur_reg, this_reg, ic))
+                    } else {
+                        c.abort("non-ident optional method call")
+                        return
+                    }
+                }
+            },
+            .PrivateMember { object, name } => {
+                c.compile_expr(mut rt, object, this_reg)
+                let ni = c.add_name(name)
+                let _ = c.emit(pack_abc(.GetPrivate, cur_reg, this_reg, ni))
+            },
+            .OptionalChain { base: b2, steps: s2 } => {
+                c.compile_optional_chain_pair(mut rt, b2, s2, this_reg, cur_reg)
+            },
+            _ => {
+                c.compile_expr(mut rt, base, cur_reg)
+            },
+        }
+    } else {
+        c.compile_expr(mut rt, base, cur_reg)
+    }
+
+    let short_jumps: Vec<u32> = []
+    for st in steps {
+        if st.optional {
+            c.flush_charge()
+            short_jumps.push(c.emit(pack_abx(.JumpIfNullish, cur_reg, 0)))
+        }
+        if st.kind == 0 {
+            let _ = c.emit(pack_abc(.Mov, this_reg, cur_reg, 0))
+            let ic = c.add_ic(st.prop)
+            let _ = c.emit(pack_abc(.GetProp, cur_reg, this_reg, ic))
+        } else if st.kind == 1 {
+            let _ = c.emit(pack_abc(.Mov, this_reg, cur_reg, 0))
+            let kr = c.alloc_temp()
+            c.compile_expr(mut rt, st.expr, kr)
+            let _ = c.emit(pack_abc(.GetElem, cur_reg, this_reg, kr))
+            c.temp_top = saved
+        } else if st.kind == 3 {
+            let _ = c.emit(pack_abc(.Mov, this_reg, cur_reg, 0))
+            let ni = c.add_name(st.prop)
+            let _ = c.emit(pack_abc(.GetPrivate, cur_reg, this_reg, ni))
+        } else {
+            c.emit_opt_call(mut rt, this_reg, cur_reg, st.args)
+            let _ = c.emit(pack_abc(.LoadUndef, this_reg, 0, 0))
+        }
+    }
+    let j_end = c.emit(pack_abx(.Jump, 0, 0))
+    let short_pc = c.chunk.code.len().to_u32()
+    for sj in short_jumps { c.patch_bx(sj, short_pc) }
+    let _ = c.emit(pack_abc(.LoadUndef, this_reg, 0, 0))
+    let _ = c.emit(pack_abc(.LoadUndef, cur_reg, 0, 0))
+    let end_pc = c.chunk.code.len().to_u32()
+    c.patch_bx(j_end, end_pc)
+    c.temp_top = saved
 }

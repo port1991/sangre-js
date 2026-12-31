@@ -47,6 +47,7 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
             let obj = it.eval_expr(mut host, right, env)?
             .Bool(it.eval_private_in(mut host, name, obj, env)?)
         },
+        .OptionalChain { base, steps } => it.eval_optional_chain(mut host, base, steps, env)?,
         .Member { object, property, computed } => {
             if !computed && !(it.node_is_super(mut host, object)) {
                 let base = it.eval_expr(mut host, object, env)?
@@ -379,4 +380,163 @@ pub fn Interp.put_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
         .SuperProp { base, receiver, key } => it.set_super_prop(mut host, base, receiver, key, value)?,
         .PrivProp { base, name, env } => it.set_priv_prop(mut host, base, name, value, env)?,
     }
+}
+
+/// Evaluates an OptionalChain expression in the tree-walker.
+pub fn Interp.eval_optional_chain<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: u32, steps: Vec<OptStep>, env: u32) -> Value fails { Thrown } {
+    let (_, cur) = it.eval_optional_chain_pair(mut host, base, steps, env)?
+    cur
+}
+
+/// Evaluates an OptionalChain expression and returns (this_val, value) so parenthesized calls like (a?.b)() preserve this.
+pub fn Interp.eval_optional_chain_pair<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: u32, steps: Vec<OptStep>, env: u32) -> (Value, Value) fails { Thrown } {
+    let this_val = Value.Undefined
+    let cur = Value.Undefined
+    if steps.len() > 0 && steps[0].kind == 2 && it.node(mut host, base) is .OptionalChain { base: b2, steps: s2 } {
+        let (t2, c2) = it.eval_optional_chain_pair(mut host, b2, s2, env)?
+        this_val = t2
+        cur = c2
+    } else if steps.len() > 0 && steps[0].kind == 2 && (it.node(mut host, base) is .Member { .. } | .PrivateMember { .. }) {
+        let rf = it.eval_ref(mut host, base, env)?
+        match rf {
+            .StaticProp { base: bv, key } => {
+                this_val = bv
+                cur = it.get_property(mut host, bv, key)?
+            },
+            .Prop { base: bv, key } => {
+                this_val = bv
+                cur = it.get_prop_key(mut host, bv, key)?
+            },
+            .SuperProp { receiver, .. } => {
+                this_val = receiver
+                cur = it.get_ref(mut host, rf)?
+            },
+            .PrivProp { base: bv, name, .. } => {
+                this_val = bv
+                cur = it.get_priv_prop(mut host, bv, name, env)?
+            },
+            _ => {
+                cur = it.get_ref(mut host, rf)?
+            },
+        }
+    } else {
+        cur = it.eval_expr(mut host, base, env)?
+    }
+    for st in steps {
+        if st.optional && (cur is .Undefined || cur is .Null) {
+            return (.Undefined, .Undefined)
+        }
+        if st.kind == 0 {
+            this_val = cur
+            cur = it.get_property(mut host, this_val, st.prop)?
+        } else if st.kind == 1 {
+            this_val = cur
+            let kv = it.eval_expr(mut host, st.expr, env)?
+            let key = it.to_key(mut host, kv)?
+            cur = it.get_prop_key(mut host, this_val, key)?
+        } else if st.kind == 3 {
+            this_val = cur
+            cur = it.get_priv_prop(mut host, this_val, st.prop, env)?
+        } else {
+            let av = it.eval_args(mut host, st.args, env)?
+            cur = it.call_value(mut host, cur, this_val, av)?
+            this_val = .Undefined
+        }
+    }
+    (this_val, cur)
+}
+
+/// Evaluates delete on an OptionalChain expression in the tree-walker.
+pub fn Interp.eval_delete_optional_chain<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, base: u32, steps: Vec<OptStep>, env: u32) -> Value fails { Thrown } {
+    let this_val = Value.Undefined
+    let cur = Value.Undefined
+    if steps.len() > 0 && steps[0].kind == 2 && (it.node(mut host, base) is .Member { .. } | .PrivateMember { .. }) {
+        let rf = it.eval_ref(mut host, base, env)?
+        match rf {
+            .StaticProp { base: bv, key } => {
+                this_val = bv
+                cur = it.get_property(mut host, bv, key)?
+            },
+            .Prop { base: bv, key } => {
+                this_val = bv
+                cur = it.get_prop_key(mut host, bv, key)?
+            },
+            .SuperProp { receiver, .. } => {
+                this_val = receiver
+                cur = it.get_ref(mut host, rf)?
+            },
+            .PrivProp { base: bv, name, .. } => {
+                this_val = bv
+                cur = it.get_priv_prop(mut host, bv, name, env)?
+            },
+            _ => {
+                cur = it.get_ref(mut host, rf)?
+            },
+        }
+    } else {
+        cur = it.eval_expr(mut host, base, env)?
+    }
+    let last_idx = steps.len() - 1
+    for i in 0..steps.len() {
+        let st = steps[i]
+        if st.optional && (cur is .Undefined || cur is .Null) {
+            return .Bool(true)
+        }
+        if i == last_idx {
+            if st.kind == 0 {
+                if cur is .Obj(o) {
+                    let ok = it.rt.delete_own_key(o, .Str(st.prop.clone()))
+                    if !ok && it.in_strict(mut host, env) { fail it.type_error(mut host, "cannot delete non-configurable property") }
+                    if ok { it.args_after_delete(o, st.prop) }
+                    return .Bool(ok)
+                }
+                if cur is .Undefined || cur is .Null {
+                    let d = it.describe(mut host, cur)
+                    let msg = "cannot convert "
+                    msg.push(d)
+                    msg.push(" to object")
+                    fail it.type_error(mut host, msg)
+                }
+                return .Bool(true)
+            } else if st.kind == 1 {
+                let kv = it.eval_expr(mut host, st.expr, env)?
+                let key = it.to_key(mut host, kv)?
+                if cur is .Obj(o) {
+                    let ok = it.rt.delete_own_key(o, key)
+                    if !ok && it.in_strict(mut host, env) { fail it.type_error(mut host, "cannot delete non-configurable property") }
+                    if ok { if key is .Str(dk) { it.args_after_delete(o, dk) } }
+                    return .Bool(ok)
+                }
+                if cur is .Undefined || cur is .Null {
+                    let d = it.describe(mut host, cur)
+                    let msg = "cannot convert "
+                    msg.push(d)
+                    msg.push(" to object")
+                    fail it.type_error(mut host, msg)
+                }
+                return .Bool(true)
+            } else {
+                let av = it.eval_args(mut host, st.args, env)?
+                let _ = it.call_value(mut host, cur, this_val, av)?
+                return .Bool(true)
+            }
+        }
+        if st.kind == 0 {
+            this_val = cur
+            cur = it.get_property(mut host, this_val, st.prop)?
+        } else if st.kind == 1 {
+            this_val = cur
+            let kv = it.eval_expr(mut host, st.expr, env)?
+            let key = it.to_key(mut host, kv)?
+            cur = it.get_prop_key(mut host, this_val, key)?
+        } else if st.kind == 3 {
+            this_val = cur
+            cur = it.get_priv_prop(mut host, this_val, st.prop, env)?
+        } else {
+            let av = it.eval_args(mut host, st.args, env)?
+            cur = it.call_value(mut host, cur, this_val, av)?
+            this_val = .Undefined
+        }
+    }
+    .Bool(true)
 }

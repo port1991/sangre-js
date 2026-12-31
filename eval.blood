@@ -410,6 +410,14 @@ priv fn scan_direct_eval(prog: Program, id: u32) -> bool {
         .Binary { left, right, .. } | .Assign { target: left, value: right, .. } => scan_direct_eval(prog, left) || scan_direct_eval(prog, right),
         .Cond { cond, cons, alt } => scan_direct_eval(prog, cond) || scan_direct_eval(prog, cons) || scan_direct_eval(prog, alt),
         .Member { object, property, computed } => scan_direct_eval(prog, object) || (computed && scan_direct_eval(prog, property)),
+        .OptionalChain { base, steps } => {
+            if scan_direct_eval(prog, base) { return true }
+            for st in steps {
+                if st.kind == 1 && scan_direct_eval(prog, st.expr) { return true }
+                if st.kind == 2 { for a in st.args { if scan_direct_eval(prog, a) { return true } } }
+            }
+            false
+        },
         .PrivateIn { right, .. } => scan_direct_eval(prog, right),
         .New { callee, args } => {
             if scan_direct_eval(prog, callee) { return true }
@@ -642,6 +650,23 @@ priv fn scan_nested(prog: Program, id: u32, target: u32, inside: bool, strict: b
             let r = scan_nested(prog, object, target, inside, strict)
             if r >= 0 { return r }
             if computed { return scan_nested(prog, property, target, inside, strict) }
+            -1
+        },
+        .OptionalChain { base, steps } => {
+            let r = scan_nested(prog, base, target, inside, strict)
+            if r >= 0 { return r }
+            for st in steps {
+                if st.kind == 1 {
+                    let r2 = scan_nested(prog, st.expr, target, inside, strict)
+                    if r2 >= 0 { return r2 }
+                }
+                if st.kind == 2 {
+                    for a in st.args {
+                        let r2 = scan_nested(prog, a, target, inside, strict)
+                        if r2 >= 0 { return r2 }
+                    }
+                }
+            }
             -1
         },
         .PrivateIn { right, .. } => scan_nested(prog, right, target, inside, strict),
