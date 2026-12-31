@@ -58,6 +58,9 @@ pub enum Job {
 pub struct Dom {
     pub enabled: bool = false,
     pub wrappers: Vec<(sangre_js.binding.NodeId, u32)> = [],
+    /// Nodes released by automatic collections and not yet taken by the host.
+    pub pending_released: Vec<sangre_js.binding.NodeId> = [],
+    pub pending_released_set: Map<sangre_js.binding.NodeId, bool> = Map.new<sangre_js.binding.NodeId, bool>(),
     pub listeners: Vec<Listener> = [],
     pub callbacks: Vec<CallbackSlot> = [],
     pub timers: Vec<TimerRec> = [],

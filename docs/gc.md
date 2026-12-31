@@ -108,6 +108,7 @@ At a quiescent safepoint, the complete root set is:
    - If it is unmarked after the mark + ephemeron phase, sweep removes `(node_id, obj_id)` from `rt.dom.wrappers` and appends `node_id` to `Collected.released`, then sweeps `obj_id` onto `free_objects`.
    - `Collected.released` carries one `NodeId` per collected wrapper (per node, not per subtree). Sangre decides whether to destroy a subtree. A later `Realm.nodes_destroyed` for an already released node is a no-op, because the wrapper entry is already gone.
    - Note: `Realm.wrapper_nodes()` therefore immediately stops returning collected detached nodes, matching the host contract in `dom-binding-interface.md`.
+   - Automatic and stress-mode collections queue these ids for `Realm.take_released()`. Explicit `Realm.collect()` returns its own ids and does not queue them. See "Released nodes" in [DESIGN.md](DESIGN.md).
 
 ---
 

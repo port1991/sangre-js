@@ -142,8 +142,8 @@ Summary:
 3. **Engine API: one realm per page.** `create_realm`, `eval` (a classic
    script, no microtasks), `run_microtasks`, `queue_task`, `run_task` (one
    task, then microtasks), `dispatch_event(NodeId, event)`,
-   `nodes_destroyed`, `release_callback`, `set_limits`, `heap_stats` and
-   `collect`. Timers, frames and fetch only record work in Sangre; when they
+   `nodes_destroyed`, `release_callback`, `set_limits`, `heap_stats`,
+   `collect`, `take_released` and `wrapper_nodes`. Timers, frames and fetch only record work in Sangre; when they
    finish, Sangre calls `queue_task` with a `Task` (`Timer`, `Frame`,
    `FetchDone`, `Event`).
 4. **Limits.** `Limits { heap_bytes, steps_per_task, max_call_depth, max_queued_tasks }`.
@@ -177,9 +177,9 @@ Additions from our side, now agreed and included in [docs/dom-binding-interface.
   Sangre calls them as `realm.eval(mut host, source, origin)`.
 - The host is passed per call and never stored in the realm. Internally every
   interpreter method that can reach a DOM operation takes `mut host: H`.
-- `collect` is a stub that frees nothing and returns an empty `released` list.
-  There is no garbage collector yet. `heap_stats` reports object and wrapper
-  counts; `used_bytes` is 0.
+- `collect` runs a precise mark-sweep collection (see [gc.md](gc.md)).
+  `heap_stats` reports estimated heap bytes, object and wrapper counts, and the
+  number of collections.
 - `HostError` values become `Error` objects whose `name` is the matching
   DOMException name: `Stale` gives `InvalidStateError`, `NotFound` gives
   `NotFoundError`, `Hierarchy` gives `HierarchyRequestError`,
@@ -212,3 +212,28 @@ Additions from our side, now agreed and included in [docs/dom-binding-interface.
   `main`, so a dependent package can grant it no host capabilities.
 - `Realm.wrapper_nodes()` lists the nodes with wrappers, so Sangre does not read
   `realm.it.rt.dom.wrappers`.
+
+## Released nodes
+
+`Realm.take_released() -> Vec<NodeId>` returns and clears the queue of nodes
+whose wrappers were released by automatic collections, including stress-mode
+collections, since the previous `take_released`. Nodes come back in release
+order. If the same `NodeId` (index and generation) is released more than once
+before the host drains the queue, only its first occurrence is kept. A later
+release after draining is reported again.
+
+Each release is delivered once. `collect()` still returns only the nodes
+released by that explicit collection, and returning them counts as delivering
+them to the host. Those nodes are not queued for `take_released`. If an
+explicit collection releases a node that is already pending from an earlier
+automatic collection, that node is removed from the pending queue, because
+the explicit result now delivers it. Other pending nodes stay queued until
+`take_released`.
+
+`take_released()` does not run a collection and needs no host. It returns an
+empty list when nothing is pending. `nodes_destroyed()` does not change the
+queue. Before destroying a released node, Sangre must check that neither it nor
+its detached subtree has a current wrapper in `wrapper_nodes()`, because script
+may have wrapped the node again after it was released. Sangre can call
+`take_released()` after each engine entry and process those ids the same way as
+`Collected.released`.

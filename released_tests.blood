@@ -1,0 +1,143 @@
+namespace sangre_js
+
+fn released_churn(mut r: Realm, mut h: FakeHost) {
+    // Force the default automatic policy to collect at the next quiet point
+    // without allocating 4 MiB in every test.
+    r.it.rt.gc_threshold = 0
+    let _ = r.run_microtasks(mut h)
+}
+
+fn released_wrap(mut r: Realm, mut h: FakeHost, n: sangre_js.binding.NodeId) {
+    let _ = r.it.wrap_node(mut h, n)
+}
+
+test "take_released returns nodes from automatic threshold collections once" {
+    let (r, h) = gc_realm()
+    assert r.take_released().len() == 0
+    let _ = r.eval(mut h, "globalThis.kept = document.createElement('aside'); (function() { let a = document.createElement('p'); let b = document.createElement('i'); })();", "t")
+    let created: Vec<sangre_js.binding.NodeId> = []
+    for i in 0..h.nodes.len() {
+        if h.nodes[i].tag == "p" || h.nodes[i].tag == "i" || h.nodes[i].tag == "section" { created.push(h.id_of(i.to_u32())) }
+    }
+    assert created.len() == 2
+    assert r.heap_stats().collections == 0
+    assert r.take_released().len() == 0
+    let _ = r.eval(mut h, "(function() { let c = document.createElement('section'); for (let i = 0; i < 20000; i++) { let o = { i: i, s: 'x' + i }; } })();", "t")
+    assert r.heap_stats().collections >= 1
+    for i in 0..h.nodes.len() {
+        if h.nodes[i].tag == "section" { created.push(h.id_of(i.to_u32())) }
+    }
+    assert created.len() == 3
+    let before = r.heap_stats().collections
+    let first = r.take_released()
+    assert first.len() == 3
+    assert first == created
+    assert r.heap_stats().collections == before
+    assert r.take_released().len() == 0
+}
+
+test "take_released accumulates automatic collections across entries in release order" {
+    let (r, h) = gc_realm()
+    let a = h.id_of(h.alloc(FakeNode { tag: "a" }))
+    let b = h.id_of(h.alloc(FakeNode { tag: "b" }))
+    let c = h.id_of(h.alloc(FakeNode { tag: "c" }))
+    released_wrap(mut r, mut h, b)
+    released_churn(mut r, mut h)
+    released_wrap(mut r, mut h, a)
+    r.it.rt.gc_threshold = 0
+    let _ = r.run_microtasks(mut h)
+    released_wrap(mut r, mut h, c)
+    r.it.rt.gc_threshold = 0
+    let _ = r.dispatch_event(mut h, h.document(), sangre_js.binding.Event { kind: "load" })
+    // Re-wrapping a pending node and releasing it again keeps its first position.
+    released_wrap(mut r, mut h, b)
+    r.queue_task(sangre_js.binding.Task.Script { source: "1", origin: "t" })?
+    r.it.rt.gc_threshold = 0
+    let run = r.run_task(mut h)
+    assert run.ran
+    let got = r.take_released()
+    assert got == [b, a, c]
+    assert r.take_released().len() == 0
+    // After draining, a later release of the same node is reported again.
+    released_wrap(mut r, mut h, b)
+    released_churn(mut r, mut h)
+    assert r.take_released() == [b]
+}
+
+test "explicit collect keeps its own released nodes and take_released does not repeat them" {
+    let (r, h) = gc_realm()
+    let a = h.id_of(h.alloc(FakeNode { tag: "a" }))
+    let b = h.id_of(h.alloc(FakeNode { tag: "b" }))
+    let c = h.id_of(h.alloc(FakeNode { tag: "c" }))
+    released_wrap(mut r, mut h, b)
+    let col = r.collect(h)
+    assert col.released == [b]
+    assert r.take_released().len() == 0
+
+    released_wrap(mut r, mut h, a)
+    released_wrap(mut r, mut h, c)
+    released_churn(mut r, mut h)
+    // c is wrapped again and released by the explicit collection, which delivers it.
+    released_wrap(mut r, mut h, c)
+    released_wrap(mut r, mut h, b)
+    let col2 = r.collect(h)
+    assert col2.released.len() == 2
+    assert col2.released[0] == c || col2.released[0] == b
+    let saw_b = false
+    let saw_c = false
+    for n in col2.released {
+        if node_eq(n, b) { saw_b = true }
+        if node_eq(n, c) { saw_c = true }
+    }
+    assert saw_b && saw_c
+    // Earlier automatic releases stay available after an explicit collection.
+    assert r.take_released() == [a]
+    assert r.take_released().len() == 0
+}
+
+test "take_released distinguishes generations and collects stress-mode releases" {
+    let (r, h) = gc_realm()
+    r.set_gc_mode(2)
+    let bi = h.body_index()
+    let btn = h.add_element(bi, "button", "btn", "")
+    let c1 = r.eval(mut h, "
+        document.getElementById('btn').addEventListener('click', function() { let x = document.createElement('em'); });
+        Promise.resolve(1).then(function(v) { let y = document.createElement('u'); });
+        (function() { let a = document.createElement('p'); })();
+    ", "t")
+    assert c1 is .Value(_)
+    let _ = r.run_microtasks(mut h)
+    let d = r.dispatch_event(mut h, h.id_of(btn), sangre_js.binding.Event { kind: "click" })
+    assert d.errors.len() == 0
+    let expected: Vec<sangre_js.binding.NodeId> = []
+    for i in 0..h.nodes.len() {
+        let tag = h.nodes[i].tag
+        if tag == "p" || tag == "u" || tag == "em" { expected.push(h.id_of(i.to_u32())) }
+    }
+    assert expected.len() == 3
+
+    let idx = h.alloc(FakeNode { tag: "old" })
+    let old = h.id_of(idx)
+    released_wrap(mut r, mut h, old)
+    let _ = r.run_microtasks(mut h)
+    h.destroy(idx)
+    r.nodes_destroyed([old])
+    let fresh = h.id_of(idx)
+    assert old.generation != fresh.generation
+    // Mark the reused slot alive to model reuse of a host index.
+    h.nodes[idx.to_u64()].alive = true
+    released_wrap(mut r, mut h, fresh)
+    let _ = r.run_microtasks(mut h)
+    expected.push(old)
+    expected.push(fresh)
+
+    let e = h.id_of(h.alloc(FakeNode { tag: "explicit" }))
+    released_wrap(mut r, mut h, e)
+    let col = r.collect(h)
+    assert col.released == [e]
+    let got = r.take_released()
+    assert got == expected
+    assert r.take_released().len() == 0
+    let _ = r.run_microtasks(mut h)
+    assert r.take_released().len() == 0
+}

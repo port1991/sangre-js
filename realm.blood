@@ -241,8 +241,38 @@ pub fn Realm.heap_stats(r: Realm) -> sangre_js.binding.HeapStats {
 }
 
 /// Runs a full precise mark-sweep collection and returns reclaimed bytes and released detached wrappers.
+/// The returned nodes count as delivered to the host and are not returned again by `take_released`.
 pub fn Realm.collect<H: sangre_js.binding.Host>(mut r: Realm, host: H) -> sangre_js.binding.Collected {
-    r.it.rt.collect_gc(host)
+    let col = r.it.rt.collect_gc(host)
+    let overlap = false
+    for n in col.released {
+        if r.it.rt.dom.pending_released_set.get_view(n) is .Some(_) {
+            let _ = r.it.rt.dom.pending_released_set.remove(n)
+            overlap = true
+        }
+    }
+    if overlap {
+        let keep: Vec<sangre_js.binding.NodeId> = []
+        for n in r.it.rt.dom.pending_released {
+            if r.it.rt.dom.pending_released_set.get_view(n) is .Some(_) { keep.push(n) }
+        }
+        r.it.rt.dom.pending_released = move keep
+        if r.it.rt.dom.pending_released.len() == 0 {
+            r.it.rt.dom.pending_released = []
+            r.it.rt.dom.pending_released_set = Map.new<sangre_js.binding.NodeId, bool>()
+        }
+    }
+    col
+}
+
+/// Returns and clears the nodes released by automatic collections (including stress mode)
+/// since the last call, in release order, each NodeId once. Does not run a collection.
+pub fn Realm.take_released(mut r: Realm) -> Vec<sangre_js.binding.NodeId> {
+    let empty: Vec<sangre_js.binding.NodeId> = []
+    for n in r.it.rt.dom.pending_released { empty.push(n) }
+    r.it.rt.dom.pending_released = []
+    r.it.rt.dom.pending_released_set = Map.new<sangre_js.binding.NodeId, bool>()
+    empty
 }
 
 /// Configures prototype GC mode: 0 = off, 1 = auto at safepoints, 2 = stress (collect + verify at every safepoint).
@@ -253,7 +283,13 @@ pub fn Realm.set_gc_mode(mut r: Realm, mode: u8) {
 
 priv fn Realm.maybe_gc<H: sangre_js.binding.Host>(mut r: Realm, host: H) {
     if r.it.rt.gc_stress || (r.it.rt.gc_enabled && r.it.rt.heap_bytes >= r.it.rt.gc_threshold) {
-        let _ = r.it.rt.collect_gc(host)
+        let col = r.it.rt.collect_gc(host)
+        for n in col.released {
+            if r.it.rt.dom.pending_released_set.get_view(n) is .None {
+                r.it.rt.dom.pending_released_set.insert(n, true)
+                r.it.rt.dom.pending_released.push(n)
+            }
+        }
     }
 }
 

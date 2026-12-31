@@ -18,6 +18,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let _ = r.aborted()
         let _ = r.steps_used()
         let _ = r.wrapper_nodes()
+        let _ = r.take_released()
         let f = sangre_js.FakeHost.new_page()
         let b = f.body_index()
         let e = f.add_element(b, "div", "x", "")
