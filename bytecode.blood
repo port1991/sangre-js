@@ -125,6 +125,20 @@ pub enum VmOp {
     JumpIfNotUndef,
     // Reserved for direct eval (docs/vm.md section 14)
     Eval,
+    // Stage 2B: object literals, named fn exprs, for-in, per-iter cells, global lexicals
+    DefineMethod,
+    DefineGetter,
+    DefineSetter,
+    SetProto,
+    SetFnName,
+    ObjSpread,
+    LoadCallee,
+    CloneCell,
+    ForInInit,
+    ForInNext,
+    InitGlobalLet,
+    InitGlobalConst,
+    ThrowConst,
 }
 
 pub fn op_code(op: VmOp) -> u32 {
@@ -225,6 +239,19 @@ pub fn op_code(op: VmOp) -> u32 {
         .JumpIfUndef => 93,
         .JumpIfNotUndef => 94,
         .Eval => 95,
+        .DefineMethod => 96,
+        .DefineGetter => 97,
+        .DefineSetter => 98,
+        .SetProto => 99,
+        .SetFnName => 100,
+        .ObjSpread => 101,
+        .LoadCallee => 102,
+        .CloneCell => 103,
+        .ForInInit => 104,
+        .ForInNext => 105,
+        .InitGlobalLet => 106,
+        .InitGlobalConst => 107,
+        .ThrowConst => 108,
     }
 }
 
@@ -326,6 +353,19 @@ pub fn op_name(code: u32) -> str {
         93 => "JumpIfUndef",
         94 => "JumpIfNotUndef",
         95 => "Eval",
+        96 => "DefineMethod",
+        97 => "DefineGetter",
+        98 => "DefineSetter",
+        99 => "SetProto",
+        100 => "SetFnName",
+        101 => "ObjSpread",
+        102 => "LoadCallee",
+        103 => "CloneCell",
+        104 => "ForInInit",
+        105 => "ForInNext",
+        106 => "InitGlobalLet",
+        107 => "InitGlobalConst",
+        108 => "ThrowConst",
         _ => "Unknown",
     }
 }
@@ -369,6 +409,7 @@ pub struct GlobalIcSlot {
     pub slot: u64 = 0,
     pub valid: bool = false,
     pub gc_epoch: u64 = 0,
+    pub lex_len: u64 = 0,
 }
 
 /// Exception handler range in a compiled chunk.
@@ -403,6 +444,7 @@ pub struct SubFnDesc {
     pub source: u32 = 0,
     pub name: str = "",
     pub arrow: bool = false,
+    pub is_method: bool = false,
     pub strict: bool = false,
     pub is_generator: bool = false,
     pub is_async: bool = false,

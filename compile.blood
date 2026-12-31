@@ -254,6 +254,7 @@ priv struct LocalSlot {
     cell_slot: Option<u32> = .None,
     mutable: bool = true,
     is_tdz: bool = false,
+    is_fn_name: bool = false,
     depth: u32 = 0,
 }
 
@@ -263,6 +264,7 @@ priv struct EnclosingCap {
     index: u32 = 0,
     mutable: bool = true,
     is_tdz: bool = false,
+    is_fn_name: bool = false,
 }
 
 priv struct UpvalSlot {
@@ -270,6 +272,7 @@ priv struct UpvalSlot {
     upval_idx: u32 = 0,
     mutable: bool = true,
     is_tdz: bool = false,
+    is_fn_name: bool = false,
 }
 
 priv struct VmLoopCtx {
@@ -279,6 +282,7 @@ priv struct VmLoopCtx {
     break_patches: Vec<u32> = [],
     continue_patches: Vec<u32> = [],
     iter_depth: u32 = 0,
+    cont_iter_depth: u32 = 0,
     try_depth: u32 = 0,
 }
 
@@ -310,6 +314,8 @@ priv struct Compiler {
     trys: Vec<VmTryCtx> = [],
     is_script: bool = false,
     script_last_reg: u32 = 0,
+    init_global_const: bool = false,
+    compiled_subfns: u64 = 0,
 }
 
 priv fn Compiler.abort(mut c: Compiler, reason: str) {
@@ -446,7 +452,7 @@ priv fn Compiler.find_or_add_upval(mut c: Compiler, name: str) -> Option<UpvalSl
             let idx = c.upvals.len().to_u32()
             if idx >= 250 { c.abort("too many upvalues") }
             c.captures.push(UpvalCapture { is_local: ec.is_local, index: ec.index })
-            let us = UpvalSlot { name: name.clone(), upval_idx: idx, mutable: ec.mutable, is_tdz: ec.is_tdz }
+            let us = UpvalSlot { name: name.clone(), upval_idx: idx, mutable: ec.mutable, is_tdz: ec.is_tdz, is_fn_name: ec.is_fn_name }
             c.upvals.push(us.clone())
             c.chunk.n_upvals = c.upvals.len().to_u32()
             return .Some(us)
@@ -458,11 +464,11 @@ priv fn Compiler.find_or_add_upval(mut c: Compiler, name: str) -> Option<UpvalSl
 priv fn Compiler.build_child_caps(c: Compiler) -> Vec<EnclosingCap> {
     let out: Vec<EnclosingCap> = []
     for u in c.upvals {
-        out.push(EnclosingCap { name: u.name.clone(), is_local: false, index: u.upval_idx, mutable: u.mutable, is_tdz: u.is_tdz })
+        out.push(EnclosingCap { name: u.name.clone(), is_local: false, index: u.upval_idx, mutable: u.mutable, is_tdz: u.is_tdz, is_fn_name: u.is_fn_name })
     }
     for l in c.locals {
         if l.cell_slot is .Some(cs) {
-            out.push(EnclosingCap { name: l.name.clone(), is_local: true, index: cs, mutable: l.mutable, is_tdz: l.is_tdz })
+            out.push(EnclosingCap { name: l.name.clone(), is_local: true, index: cs, mutable: l.mutable, is_tdz: l.is_tdz, is_fn_name: l.is_fn_name })
         }
     }
     out
@@ -488,7 +494,19 @@ priv fn Compiler.emit_load_local(mut c: Compiler, ls: LocalSlot, dst: u32) {
 
 priv fn Compiler.emit_store_local(mut c: Compiler, ls: LocalSlot, src: u32, is_init: bool) {
     if !is_init && !ls.mutable {
-        c.abort("assignment to const local")
+        if ls.is_fn_name && !c.chunk.strict {
+            return
+        }
+        if ls.is_tdz {
+            if ls.cell_slot is .Some(cs) {
+                let ni = c.add_name(ls.name)
+                let _ = c.emit(pack_abx(.CheckLocalCellInit, cs, ni))
+            } else {
+                let ni = c.add_name(ls.name)
+                let _ = c.emit(pack_abx(.CheckInit, ls.reg, ni))
+            }
+        }
+        let _ = c.emit(pack_abc(.ThrowConst, 0, 0, 0))
         return
     }
     if ls.cell_slot is .Some(cs) {
@@ -539,7 +557,14 @@ priv fn Compiler.emit_store_ident(mut c: Compiler, name: str, src: u32) {
     }
     if c.find_or_add_upval(name) is .Some(us) {
         if !us.mutable {
-            c.abort("assignment to const upvalue")
+            if us.is_fn_name && !c.chunk.strict {
+                return
+            }
+            if us.is_tdz {
+                let ni = c.add_name(name)
+                let _ = c.emit(pack_abx(.CheckUpvalInit, us.upval_idx, ni))
+            }
+            let _ = c.emit(pack_abc(.ThrowConst, 0, 0, 0))
             return
         }
         if us.is_tdz {
@@ -559,6 +584,10 @@ priv fn Compiler.compile_subfn(mut c: Compiler, mut rt: Rt, node_id: u32, g: Fun
 }
 
 priv fn Compiler.compile_subfn_named(mut c: Compiler, mut rt: Rt, node_id: u32, g: Func, inferred_name: str, dst: u32) {
+    c.compile_subfn_ex(mut rt, node_id, g, inferred_name, g.is_method, dst)
+}
+
+priv fn Compiler.compile_subfn_ex(mut c: Compiler, mut rt: Rt, node_id: u32, g: Func, inferred_name: str, is_method: bool, dst: u32) {
     if g.is_generator || g.is_async {
         c.abort("nested generator/async")
         return
@@ -575,12 +604,14 @@ priv fn Compiler.compile_subfn_named(mut c: Compiler, mut rt: Rt, node_id: u32, 
                 source: c.src,
                 name: inferred_name.clone(),
                 arrow: g.arrow,
+                is_method,
                 strict: child_strict,
                 is_generator: false,
                 is_async: false,
                 captures: move captures,
                 chunk_id: child_chunk_id,
             })
+            c.compiled_subfns = c.compiled_subfns + 1
             let _ = c.emit(pack_abx(.Closure, dst, sf_idx))
         },
         .None => {
@@ -613,6 +644,13 @@ priv fn Compiler.compile_pattern(mut c: Compiler, mut rt: Rt, pat_id: u32, val_r
             if is_init {
                 if c.find_local(name) is .Some(ls) {
                     c.emit_store_local(ls, val_reg, true)
+                } else if c.is_script && c.scope_depth == 0 {
+                    let gi = c.add_global_ic(name)
+                    if c.init_global_const {
+                        let _ = c.emit(pack_abx(.InitGlobalConst, val_reg, gi))
+                    } else {
+                        let _ = c.emit(pack_abx(.InitGlobalLet, val_reg, gi))
+                    }
                 } else {
                     c.abort("missing pattern local")
                 }
@@ -928,46 +966,91 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             let _ = c.emit(pack_abc(.NewObject, dst, 0, 0))
             let saved = c.temp_top
             for p in props {
-                if p.kind != .Init { c.abort("object method/accessor"); return }
-                if !p.computed && !p.shorthand && p.key == "__proto__" {
-                    c.abort("object __proto__ literal")
-                    return
+                if !p.computed && p.key == "..." {
+                    if prog.node(p.value) is .Spread(inner) {
+                        let sr = c.alloc_temp()
+                        c.compile_expr(mut rt, inner, sr)
+                        let _ = c.emit(pack_abc(.ObjSpread, dst, sr, 0))
+                        c.temp_top = saved
+                        continue
+                    }
                 }
                 if p.computed {
-                    if prog.node(p.value) is .FunctionExpr(fg) {
-                        if fg.name.is_empty() {
-                            c.abort("computed key anonymous function name inference")
-                            return
-                        }
-                    }
                     let kr = c.alloc_temp()
                     c.compile_expr(mut rt, p.key_expr, kr)
+                    let _ = c.emit(pack_abc(.ToPropKey, kr, dst, kr))
                     let vr = c.alloc_temp()
-                    c.compile_expr(mut rt, p.value, vr)
-                    let _ = c.emit(pack_abc(.DefineOwnElem, dst, kr, vr))
-                } else {
-                    let vr = c.alloc_temp()
-                    match prog.node(p.value) {
-                        .FunctionExpr(fg) => {
+                    if p.kind == .Get || p.kind == .Set {
+                        match prog.node(p.value) {
+                            .FunctionExpr(fg) => c.compile_subfn_ex(mut rt, p.value, fg, "", true, vr),
+                            _ => c.compile_expr(mut rt, p.value, vr),
+                        }
+                        let pfx: u32 = if p.kind == .Get { 1 } else { 2 }
+                        let _ = c.emit(pack_abc(.SetFnName, vr, kr, pfx))
+                        if p.kind == .Get {
+                            let _ = c.emit(pack_abc(.DefineGetter, dst, kr, vr))
+                        } else {
+                            let _ = c.emit(pack_abc(.DefineSetter, dst, kr, vr))
+                        }
+                    } else if p.kind == .Method {
+                        match prog.node(p.value) {
+                            .FunctionExpr(fg) => c.compile_subfn_ex(mut rt, p.value, fg, "", true, vr),
+                            _ => c.compile_expr(mut rt, p.value, vr),
+                        }
+                        let _ = c.emit(pack_abc(.SetFnName, vr, kr, 0))
+                        let _ = c.emit(pack_abc(.DefineMethod, dst, kr, vr))
+                    } else {
+                        c.compile_expr(mut rt, p.value, vr)
+                        if prog.node(p.value) is .FunctionExpr(fg) {
                             if fg.name.is_empty() {
-                                c.compile_subfn_named(mut rt, p.value, fg, p.key, vr)
-                            } else {
-                                c.compile_expr(mut rt, p.value, vr)
+                                let _ = c.emit(pack_abc(.SetFnName, vr, kr, 0))
                             }
-                        },
-                        _ => c.compile_expr(mut rt, p.value, vr),
+                        }
+                        let _ = c.emit(pack_abc(.DefineOwnElem, dst, kr, vr))
                     }
-                    let ni = c.add_name(p.key)
-                    let _ = c.emit(pack_abc(.DefineOwnProp, dst, vr, ni))
+                } else {
+                    let is_proto = !p.shorthand && p.key == "__proto__" && p.kind == .Init
+                    if is_proto {
+                        let vr = c.alloc_temp()
+                        c.compile_expr(mut rt, p.value, vr)
+                        let _ = c.emit(pack_abc(.SetProto, dst, vr, 0))
+                    } else if p.kind == .Get || p.kind == .Set {
+                        let fname = if p.kind == .Get { "get " } else { "set " }
+                        fname.push(p.key)
+                        let vr = c.alloc_temp()
+                        match prog.node(p.value) {
+                            .FunctionExpr(fg) => c.compile_subfn_ex(mut rt, p.value, fg, fname, true, vr),
+                            _ => c.compile_expr(mut rt, p.value, vr),
+                        }
+                        let kr = c.alloc_temp()
+                        let ci = c.add_const(rt.intern(p.key))
+                        let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                        if p.kind == .Get {
+                            let _ = c.emit(pack_abc(.DefineGetter, dst, kr, vr))
+                        } else {
+                            let _ = c.emit(pack_abc(.DefineSetter, dst, kr, vr))
+                        }
+                    } else if p.kind == .Method {
+                        let vr = c.alloc_temp()
+                        match prog.node(p.value) {
+                            .FunctionExpr(fg) => c.compile_subfn_ex(mut rt, p.value, fg, p.key, true, vr),
+                            _ => c.compile_expr(mut rt, p.value, vr),
+                        }
+                        let kr = c.alloc_temp()
+                        let ci = c.add_const(rt.intern(p.key))
+                        let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                        let _ = c.emit(pack_abc(.DefineMethod, dst, kr, vr))
+                    } else {
+                        let vr = c.alloc_temp()
+                        c.compile_expr_named(mut rt, p.value, p.key, vr)
+                        let ni = c.add_name(p.key)
+                        let _ = c.emit(pack_abc(.DefineOwnProp, dst, vr, ni))
+                    }
                 }
                 c.temp_top = saved
             }
         },
         .FunctionExpr(g) => {
-            if !g.name.is_empty() {
-                c.abort("named function expression")
-                return
-            }
             c.compile_subfn(mut rt, id, g, dst)
         },
         .Unary { op, arg } => {
@@ -1485,9 +1568,12 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
             for d in decls {
                 if d.name.is_empty() {
                     if d.init is .Some(e) {
+                        let prev_igc = c.init_global_const
+                        c.init_global_const = kind == .Const
                         let r = c.alloc_temp()
                         c.compile_expr(mut rt, e, r)
                         c.compile_pattern(mut rt, d.target, r, kind != .Var)
+                        c.init_global_const = prev_igc
                         c.temp_top = saved_temp
                     }
                 } else if kind == .Var {
@@ -1498,7 +1584,7 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
                         c.temp_top = saved_temp
                     }
                 } else {
-                    // let / const already pre-declared in this block scope
+                    // let / const already pre-declared in this block scope (or global_env for top-level script)
                     let r = c.alloc_temp()
                     if d.init is .Some(e) {
                         c.compile_expr_named(mut rt, e, d.name, r)
@@ -1507,6 +1593,13 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
                     }
                     if c.find_local(d.name) is .Some(ls) {
                         c.emit_store_local(ls, r, true)
+                    } else if c.is_script && c.scope_depth == 0 {
+                        let gi = c.add_global_ic(d.name)
+                        if kind == .Const {
+                            let _ = c.emit(pack_abx(.InitGlobalConst, r, gi))
+                        } else {
+                            let _ = c.emit(pack_abx(.InitGlobalLet, r, gi))
+                        }
                     } else {
                         c.abort("missing lexical local")
                     }
@@ -1561,8 +1654,8 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
         .DoWhile { body, cond } => c.compile_do_while(mut rt, body, cond, ""),
         .For { init, cond, update, body } => c.compile_for(mut rt, init, cond, update, body, ""),
         .ForIn { left, right, body, of_loop, is_await } => {
-            if !of_loop || is_await { c.abort("for-in or for-await"); return }
-            c.compile_for_of(mut rt, left, right, body, "")
+            if is_await { c.abort("for-await"); return }
+            c.compile_for_in_of(mut rt, left, right, body, of_loop, "")
         },
         .Labeled { label, body } => {
             match prog.node(body) {
@@ -1570,8 +1663,8 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
                 .DoWhile { body: b, cond } => c.compile_do_while(mut rt, b, cond, label),
                 .For { init, cond, update, body: b } => c.compile_for(mut rt, init, cond, update, b, label),
                 .ForIn { left, right, body: b, of_loop, is_await } => {
-                    if !of_loop || is_await { c.abort("labeled for-in/await"); return }
-                    c.compile_for_of(mut rt, left, right, b, label)
+                    if is_await { c.abort("for-await"); return }
+                    c.compile_for_in_of(mut rt, left, right, b, of_loop, label)
                 },
                 _ => {
                     c.loops.push(VmLoopCtx { label: label.clone(), is_loop: false, is_switch: false, iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
@@ -1668,13 +1761,16 @@ priv fn Compiler.compile_jump(mut c: Compiler, is_break: bool, label: str) {
     }
     if idx is .None { c.abort("unresolved break/continue"); return }
     let li = idx ?? 0
+    let target_iter_depth = if is_break { c.loops[li].iter_depth } else { c.loops[li].cont_iter_depth }
     let target_try_depth = c.loops[li].try_depth
     if c.trys.len().to_u32() > target_try_depth {
-        // Jump crosses an active finally block: route via innermost finally!
         let ti = c.trys.len() - 1
+        if c.trys[ti].iter_depth > target_iter_depth {
+            c.abort("jump across try and iterator")
+            return
+        }
         c.emit_close_iters(c.trys[ti].iter_depth)
         let _ = c.emit(pack_abx(.LoadInt, c.trys[ti].fin_kind_reg, 3))
-        // Patch fin_target_reg's LoadInt with the real target pc when loop closes
         let patch_pc = c.emit(pack_abx(.LoadInt, c.trys[ti].fin_target_reg, 0))
         let j = c.emit(pack_abx(.Jump, 0, 0))
         c.trys[ti].finally_pc_patches.push(j)
@@ -1685,7 +1781,6 @@ priv fn Compiler.compile_jump(mut c: Compiler, is_break: bool, label: str) {
         }
         return
     }
-    let target_iter_depth = c.loops[li].iter_depth
     c.emit_close_iters(target_iter_depth)
     let j = c.emit(pack_abx(.Jump, 0, 0))
     if is_break {
@@ -1703,7 +1798,7 @@ priv fn Compiler.compile_while(mut c: Compiler, mut rt: Rt, cond: u32, body: u32
     c.compile_expr(mut rt, cond, cr)
     let j_exit = c.emit(pack_abx(.JumpIfFalse, cr, 0))
     c.temp_top = saved
-    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
+    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth, cont_iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
     c.compile_stmt(mut rt, body)
     c.emit_loop_back(cond_pc)
     let end_pc = c.chunk.code.len().to_u32()
@@ -1717,7 +1812,7 @@ priv fn Compiler.compile_while(mut c: Compiler, mut rt: Rt, cond: u32, body: u32
 priv fn Compiler.compile_do_while(mut c: Compiler, mut rt: Rt, body: u32, cond: u32, label: str) {
     c.flush_charge()
     let start_pc = c.chunk.code.len().to_u32()
-    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
+    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth, cont_iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
     c.compile_stmt(mut rt, body)
     let cond_pc = c.chunk.code.len().to_u32()
     let saved = c.temp_top
@@ -1738,6 +1833,7 @@ priv fn Compiler.compile_for(mut c: Compiler, mut rt: Rt, init: Option<u32>, con
     let saved_locals = c.locals.len()
     let saved_ltop = c.local_top
     let has_lex_scope = false
+    let for_lex_cells: Vec<u32> = []
     let prog = rt.progs[c.src.to_u64()]
     if init is .Some(i) {
         if prog.node(i) is .VarDecl { kind, decls } {
@@ -1745,17 +1841,29 @@ priv fn Compiler.compile_for(mut c: Compiler, mut rt: Rt, init: Option<u32>, con
                 has_lex_scope = true
                 c.scope_depth = c.scope_depth + 1
                 for d in decls {
-                    if d.name.is_empty() { c.abort("for-let destructuring"); return }
-                    if c.nested_refs.contains(d.name) {
-                        // Per-iteration closure capture falls back to tree-walker in Stage 1.
-                        c.abort("for-let captured by closure")
-                        return
+                    let bnames: Vec<str> = []
+                    if d.name.is_empty() {
+                        pattern_bound_names(prog, d.target, mut bnames)
+                    } else {
+                        bnames.push(d.name.clone())
                     }
-                    let _ = c.declare_local(d.name, kind == .Let, true)
+                    for bn in bnames {
+                        let ls = c.declare_local(bn, kind == .Let, true)
+                        if ls.cell_slot is .Some(cs) {
+                            let ur = c.alloc_temp()
+                            let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+                            let _ = c.emit(pack_abc(.NewCell, cs, ur, 1))
+                            c.temp_top = c.temp_top - 1
+                            for_lex_cells.push(cs)
+                        }
+                    }
                 }
             }
         }
         c.compile_stmt(mut rt, i)
+        for cs in for_lex_cells {
+            let _ = c.emit(pack_abc(.CloneCell, cs, 0, 0))
+        }
     }
     c.flush_charge()
     let cond_pc = c.chunk.code.len().to_u32()
@@ -1767,9 +1875,12 @@ priv fn Compiler.compile_for(mut c: Compiler, mut rt: Rt, init: Option<u32>, con
         j_exit = .Some(c.emit(pack_abx(.JumpIfFalse, cr, 0)))
         c.temp_top = saved
     }
-    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
+    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth, cont_iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
     c.compile_stmt(mut rt, body)
     let update_pc = c.chunk.code.len().to_u32()
+    for cs in for_lex_cells {
+        let _ = c.emit(pack_abc(.CloneCell, cs, 0, 0))
+    }
     if update is .Some(ue) {
         let saved = c.temp_top
         let ur = c.alloc_temp()
@@ -1791,62 +1902,83 @@ priv fn Compiler.compile_for(mut c: Compiler, mut rt: Rt, init: Option<u32>, con
     }
 }
 
-priv fn Compiler.compile_for_of(mut c: Compiler, mut rt: Rt, left: u32, right: u32, body: u32, label: str) {
+priv fn Compiler.compile_for_in_of(mut c: Compiler, mut rt: Rt, left: u32, right: u32, body: u32, of_loop: bool, label: str) {
     let prog = rt.progs[c.src.to_u64()]
-    // Determine loop target: var x, let/const x (uncaptured), or Ident(x)
-    let target_name = ""
     let is_lex = false
     let is_const = false
+    let target_node = left
+    let lex_names: Vec<str> = []
     match prog.node(left) {
         .VarDecl { kind, decls } => {
-            if decls.len() != 1 || decls[0].name.is_empty() {
-                c.abort("for-of pattern decl")
+            if decls.len() != 1 {
+                c.abort("for-in/of multi-decl")
                 return
             }
-            target_name = decls[0].name.clone()
+            target_node = decls[0].target
             if kind == .Let || kind == .Const {
-                if c.nested_refs.contains(target_name) {
-                    c.abort("for-of lexical captured")
-                    return
-                }
                 is_lex = true
                 is_const = kind == .Const
+                if decls[0].name.is_empty() {
+                    pattern_bound_names(prog, target_node, mut lex_names)
+                } else {
+                    lex_names.push(decls[0].name.clone())
+                }
             }
         },
-        .Ident(n) => { target_name = n.clone() },
-        _ => { c.abort("for-of complex target"); return },
+        _ => {},
     }
+    let saved_locals = c.locals.len()
+    let saved_ltop = c.local_top
+    let lex_cells: Vec<u32> = []
+    if is_lex {
+        c.scope_depth = c.scope_depth + 1
+        for bn in lex_names {
+            let ls = c.declare_local(bn, !is_const, true)
+            if ls.cell_slot is .Some(cs) {
+                let ur = c.alloc_temp()
+                let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+                let _ = c.emit(pack_abc(.NewCell, cs, ur, 1))
+                c.temp_top = c.temp_top - 1
+                lex_cells.push(cs)
+            }
+        }
+    }
+
     let saved = c.temp_top
     let rhs_reg = c.alloc_temp()
     c.compile_expr(mut rt, right, rhs_reg)
-    let _ = c.emit(pack_abc(.ForOfInit, 0, rhs_reg, 0))
-    c.temp_top = saved
-
-    let saved_locals = c.locals.len()
-    let saved_ltop = c.local_top
-    if is_lex {
-        c.scope_depth = c.scope_depth + 1
-        let _ = c.declare_local(target_name, !is_const, false)
+    if of_loop {
+        let _ = c.emit(pack_abc(.ForOfInit, 0, rhs_reg, 0))
+    } else {
+        let _ = c.emit(pack_abc(.ForInInit, 0, rhs_reg, 0))
     }
+    c.temp_top = saved
 
     c.iter_depth = c.iter_depth + 1
     c.flush_charge()
     let head_pc = c.chunk.code.len().to_u32()
     let val_reg = c.alloc_temp()
-    let j_done = c.emit(pack_abx(.ForOfNext, val_reg, 0))
-    if is_lex {
-        if c.find_local(target_name) is .Some(ls) {
-            c.emit_store_local(ls, val_reg, true)
-        }
+    let j_done = if of_loop {
+        c.emit(pack_abx(.ForOfNext, val_reg, 0))
     } else {
-        c.emit_store_ident(target_name, val_reg)
+        c.emit(pack_abx(.ForInNext, val_reg, 0))
     }
+    for cs in lex_cells {
+        let ur = c.alloc_temp()
+        let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+        let _ = c.emit(pack_abc(.NewCell, cs, ur, 1))
+        c.temp_top = c.temp_top - 1
+    }
+    c.compile_pattern(mut rt, target_node, val_reg, is_lex)
     c.temp_top = saved
-    // Note: break exits the loop (so must close this iterator: iter_depth - 1);
-    // continue stays in the loop (so keeps this iterator: iter_depth).
-    // For simplicity in Stage 1, if break crosses try or has nested iterators,
-    // record iter_depth - 1 on VmLoopCtx and handle continue separately.
-    c.loops.push(VmLoopCtx { label: label.clone(), is_loop: true, iter_depth: c.iter_depth - 1, try_depth: c.trys.len().to_u32() })
+
+    c.loops.push(VmLoopCtx {
+        label: label.clone(),
+        is_loop: true,
+        iter_depth: c.iter_depth - 1,
+        cont_iter_depth: c.iter_depth,
+        try_depth: c.trys.len().to_u32(),
+    })
     c.compile_stmt(mut rt, body)
     c.emit_loop_back(head_pc)
     let end_pc = c.chunk.code.len().to_u32()
@@ -1854,12 +1986,7 @@ priv fn Compiler.compile_for_of(mut c: Compiler, mut rt: Rt, left: u32, right: u
     c.iter_depth = c.iter_depth - 1
     let ctx = c.loops[c.loops.len() - 1].clone()
     c.loops.truncate(c.loops.len() - 1)
-    // If a continue inside this for-of ran, it must NOT close this loop's iterator!
-    // Check if there were any continue patches; if so, fall back to keep semantics exact.
-    if ctx.continue_patches.len() > 0 {
-        c.abort("continue inside for-of")
-        return
-    }
+    for p in ctx.continue_patches { c.patch_bx(p, head_pc) }
     for p in ctx.break_patches { c.patch_bx(p, end_pc) }
 
     if is_lex {
@@ -1902,7 +2029,7 @@ priv fn Compiler.compile_switch(mut c: Compiler, mut rt: Rt, cond: u32, cases: V
     let j_default = c.emit(pack_abx(.Jump, 0, 0))
     c.temp_top = saved
 
-    c.loops.push(VmLoopCtx { label: "", is_loop: false, is_switch: true, iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
+    c.loops.push(VmLoopCtx { label: "", is_loop: false, is_switch: true, iter_depth: c.iter_depth, cont_iter_depth: c.iter_depth, try_depth: c.trys.len().to_u32() })
     for i in 0..cases.len() {
         let body_pc = c.chunk.code.len().to_u32()
         if cases[i].cond is .Some(_) {
@@ -2092,6 +2219,40 @@ priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: 
     }
     collect_nested_refs(prog, g.body, false, mut c.nested_refs)
 
+    // Named function expression binding (const, immutable, sloppy-mode write ignored).
+    // Shadowed if a parameter, arguments, hoisted var/function, or top-level lexical has the same name.
+    let bind_fn_name = false
+    if prog.node(node_id) is .FunctionExpr(_) && !g.name.is_empty() {
+        let shadowed = for pn in all_param_names {
+            if pn == g.name { break true }
+        } else { false }
+        if needs_args && g.name == "arguments" { shadowed = true }
+        if !shadowed && !g.expression_body {
+            let bstmts: Vec<u32> = match prog.node(g.body) { .Block(s) => s, _ => [g.body] }
+            let bvars: Vec<str> = []
+            collect_vars(prog, bstmts, mut bvars)
+            for bv in bvars { if bv == g.name { shadowed = true; break } }
+            if !shadowed {
+                for s in bstmts {
+                    match prog.node(s) {
+                        .Function(fg) => { if fg.name == g.name { shadowed = true; break } },
+                        .VarDecl { kind, decls } => {
+                            if kind != .Var {
+                                for d in decls {
+                                    let bns: Vec<str> = []
+                                    if d.name.is_empty() { pattern_bound_names(prog, d.target, mut bns) } else { bns.push(d.name.clone()) }
+                                    for bn in bns { if bn == g.name { shadowed = true; break } }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        bind_fn_name = !shadowed
+    }
+
     if all_simple {
         c.chunk.n_params = g.params.len().to_u32()
         c.local_top = g.params.len().to_u32()
@@ -2169,6 +2330,22 @@ priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: 
             }
             c.compile_pattern(mut rt, p.pattern, src_reg, true)
             c.temp_top = c.local_top
+        }
+    }
+
+    if bind_fn_name {
+        let reg = c.alloc_local_reg()
+        let cs_opt: Option<u32> = if c.nested_refs.contains(g.name) {
+            let cs = c.chunk.n_local_cells
+            c.chunk.n_local_cells = cs + 1
+            .Some(cs)
+        } else {
+            .None
+        }
+        c.locals.push(LocalSlot { name: g.name.clone(), reg, cell_slot: cs_opt, mutable: false, is_tdz: false, is_fn_name: true, depth: 0 })
+        let _ = c.emit(pack_abc(.LoadCallee, reg, 0, 0))
+        if cs_opt is .Some(cs) {
+            let _ = c.emit(pack_abc(.NewCell, cs, reg, 0))
         }
     }
 
@@ -2414,12 +2591,6 @@ pub fn compile_script(mut rt: Rt, src: u32, stmts: Vec<u32>) -> Option<u32> {
     for s in stmts {
         scan_node(prog, s, mut info)
         match prog.node(s) {
-            .VarDecl { kind, .. } => {
-                if kind == .Let || kind == .Const {
-                    rt.vm_fallback_count = rt.vm_fallback_count + 1
-                    return .None
-                }
-            },
             .ClassDecl(_) => {
                 rt.vm_fallback_count = rt.vm_fallback_count + 1
                 return .None
@@ -2463,6 +2634,6 @@ pub fn compile_script(mut rt: Rt, src: u32, stmts: Vec<u32>) -> Option<u32> {
     }
     c.chunk.n_regs = c.max_regs
     let cid = rt.new_chunk(move c.chunk)
-    rt.vm_compiled_count = rt.vm_compiled_count + 1
+    rt.vm_compiled_count = rt.vm_compiled_count + 1 + c.compiled_subfns
     .Some(cid)
 }

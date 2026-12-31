@@ -586,7 +586,7 @@ pub fn Interp.call_user_ex<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     if f.is_generator || f.is_async {
         return it.call_suspendable(mut host, fo, f, this_val, args, new_target)?
     }
-    if it.rt.exec_mode == .Vm && !f.derived && f.home_obj is .None {
+    if it.rt.exec_mode == .Vm && !f.derived {
         let cid = match f.code {
             .Some(c) => c,
             .None => {

@@ -486,7 +486,7 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
         // Fast inline-cached GetGlobal!
         if op == 18 { // GetGlobal
-            if !it.rt.vm_frames[top].has_outer_env && it.rt.chunks[cid].global_ics[bx].valid && it.rt.chunks[cid].global_ics[bx].gc_epoch == it.rt.gc_collections {
+            if !it.rt.vm_frames[top].has_outer_env && it.rt.chunks[cid].global_ics[bx].valid && it.rt.chunks[cid].global_ics[bx].gc_epoch == it.rt.gc_collections && it.rt.chunks[cid].global_ics[bx].lex_len == it.rt.envs[it.rt.global_env.to_u64()].vars.len() {
                 let slot = it.rt.chunks[cid].global_ics[bx].slot
                 let g = it.rt.global.to_u64()
                 if slot < it.rt.objects[g].props.len() {
@@ -500,7 +500,7 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         }
         // Fast inline-cached SetGlobal!
         if op == 19 { // SetGlobal
-            if !it.rt.vm_frames[top].has_outer_env && it.rt.chunks[cid].global_ics[bx].valid && it.rt.chunks[cid].global_ics[bx].gc_epoch == it.rt.gc_collections {
+            if !it.rt.vm_frames[top].has_outer_env && it.rt.chunks[cid].global_ics[bx].valid && it.rt.chunks[cid].global_ics[bx].gc_epoch == it.rt.gc_collections && it.rt.chunks[cid].global_ics[bx].lex_len == it.rt.envs[it.rt.global_env.to_u64()].vars.len() {
                 let slot = it.rt.chunks[cid].global_ics[bx].slot
                 let g = it.rt.global.to_u64()
                 if slot < it.rt.objects[g].props.len() {
@@ -657,6 +657,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                         it.rt.chunks[cid].global_ics[bx].slot = slot
                         it.rt.chunks[cid].global_ics[bx].valid = true
                         it.rt.chunks[cid].global_ics[bx].gc_epoch = it.rt.gc_collections
+                        it.rt.chunks[cid].global_ics[bx].lex_len = it.rt.envs[it.rt.global_env.to_u64()].vars.len()
                         it.rt.vm_regs[base + a] = p.value
                         return .None
                     }
@@ -689,6 +690,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                         it.rt.chunks[cid].global_ics[bx].slot = slot
                         it.rt.chunks[cid].global_ics[bx].valid = true
                         it.rt.chunks[cid].global_ics[bx].gc_epoch = it.rt.gc_collections
+                        it.rt.chunks[cid].global_ics[bx].lex_len = it.rt.envs[it.rt.global_env.to_u64()].vars.len()
                     }
                 }
             }
@@ -822,7 +824,8 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
             let lex_this = if sf.arrow { it.rt.vm_frames[top].this_val } else { Value.Undefined }
             let fo = it.rt.new_object(.Some(it.rt.function_proto))
             it.rt.objects[fo.to_u64()].class = .Function
-            it.rt.objects[fo.to_u64()].is_constructor = !sf.arrow
+            let is_ctor = !sf.arrow && !sf.is_method
+            it.rt.objects[fo.to_u64()].is_constructor = is_ctor
             it.rt.objects[fo.to_u64()].callable = .Some(.User(UserFn {
                 node: sf.node,
                 env: it.rt.vm_frames[top].outer_env,
@@ -838,7 +841,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
             it.rt.define(fo, "length", Property { value: .Num(plen.to_f64()), writable: false, enumerable: false, configurable: true })
             let name_v = it.rt.intern(sf.name)
             it.rt.define(fo, "name", Property { value: name_v, writable: false, enumerable: false, configurable: true })
-            if !sf.arrow {
+            if is_ctor {
                 let p = it.rt.new_object(.Some(it.rt.object_proto))
                 it.rt.define(p, "constructor", Property { value: .Obj(fo), enumerable: false })
                 it.rt.define(fo, "prototype", Property { value: .Obj(p), writable: true, enumerable: false, configurable: false })
@@ -1266,6 +1269,121 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 it.rt.put_own_key(obj, .Sym(sid), v)
             }
             it.rt.vm_regs[base + a] = .Obj(obj)
+        },
+        96 => { // DefineMethod (a=obj, b=key, c=fn)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let pk = it.to_key(mut host, it.rt.vm_regs[base + b])?
+                let fv = it.rt.vm_regs[base + c]
+                it.set_home_obj(mut host, fv, o)
+                it.rt.define_key(o, pk, Property { value: fv, enumerable: true })
+            }
+        },
+        97 => { // DefineGetter (a=obj, b=key, c=fn)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let pk = it.to_key(mut host, it.rt.vm_regs[base + b])?
+                let fv = it.rt.vm_regs[base + c]
+                it.set_home_obj(mut host, fv, o)
+                let existing = it.rt.own_key(o, pk)
+                let setter = if existing is .Some(e) { e.setter } else { Value.Undefined }
+                it.rt.define_key(o, pk, Property { kind: .Accessor, getter: fv, setter })
+            }
+        },
+        98 => { // DefineSetter (a=obj, b=key, c=fn)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let pk = it.to_key(mut host, it.rt.vm_regs[base + b])?
+                let fv = it.rt.vm_regs[base + c]
+                it.set_home_obj(mut host, fv, o)
+                let existing = it.rt.own_key(o, pk)
+                let getter = if existing is .Some(e) { e.getter } else { Value.Undefined }
+                it.rt.define_key(o, pk, Property { kind: .Accessor, getter, setter: fv })
+            }
+        },
+        99 => { // SetProto (a=obj, b=proto)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let pv = it.rt.vm_regs[base + b]
+                if pv is .Obj(pp) {
+                    it.rt.objects[o.to_u64()].proto = .Some(pp)
+                } else if pv is .Null {
+                    it.rt.objects[o.to_u64()].proto = .None
+                }
+            }
+        },
+        100 => { // SetFnName (a=fn, b=key, c=prefix_kind)
+            if it.rt.vm_regs[base + a] is .Obj(fo) {
+                let pk = it.to_key(mut host, it.rt.vm_regs[base + b])?
+                let kname = it.rt.prop_key_name(pk)
+                let fname = if c == 1 { "get " } else if c == 2 { "set " } else { "" }
+                fname.push(kname)
+                let nv = it.rt.intern(fname.clone())
+                it.rt.define(fo, "name", Property { value: nv, writable: false, enumerable: false, configurable: true })
+                if it.rt.objects[fo.to_u64()].callable is .Some(.User(u)) {
+                    let nu = u.clone()
+                    nu.name = fname
+                    it.rt.objects[fo.to_u64()].callable = .Some(.User(nu))
+                }
+            }
+        },
+        101 => { // ObjSpread (a=obj, b=src)
+            if it.rt.vm_regs[base + a] is .Obj(o) {
+                let src_v = it.rt.vm_regs[base + b]
+                it.copy_props(mut host, o, src_v)?
+            }
+        },
+        102 => { // LoadCallee (a=dst)
+            it.rt.vm_regs[base + a] = it.rt.vm_frames[top].callee
+        },
+        103 => { // CloneCell (a=cell_slot)
+            let old_id = it.rt.vm_frames[top].local_cells[a].to_u64()
+            let old_cell = it.rt.vm_cells[old_id]
+            let new_id = it.rt.new_vm_cell(old_cell)
+            it.rt.vm_frames[top].local_cells[a] = new_id
+        },
+        104 => { // ForInInit (b=obj)
+            let rv = it.rt.vm_regs[base + b]
+            let arr = it.new_array(mut host)
+            let n: u64 = 0
+            if !(rv is .Undefined || rv is .Null) {
+                let keys = it.enum_keys(mut host, rv)
+                for k in keys {
+                    let sk = if n < it.rt.small_index_keys.len() { it.rt.small_index_keys[n].clone() } else { let s = ""; std.text.push_u64(mut s, n); s }
+                    it.rt.put_own(arr, sk, it.rt.intern(k))
+                    n = n + 1
+                }
+            }
+            it.set_array_length(mut host, arr, n)
+            it.rt.vm_iters.push(VmIter { kind: 2, obj: arr, next_method: .Undefined, pos: 0, active: true })
+        },
+        105 => { // ForInNext (a=dst, bx=done_pc)
+            let idx = it.rt.vm_iters.len() - 1
+            let o = it.rt.vm_iters[idx].obj
+            let pos = it.rt.vm_iters[idx].pos
+            let len = it.array_length(mut host, o)
+            if pos >= len {
+                it.rt.vm_iters.truncate(idx)
+                it.rt.vm_frames[top].pc = bx.to_u32()
+                return .None
+            }
+            it.rt.vm_iters[idx].pos = pos + 1
+            let sk = if pos < it.rt.small_index_keys.len() { it.rt.small_index_keys[pos].clone() } else { let s = ""; std.text.push_u64(mut s, pos); s }
+            let kv = if it.rt.objects[o.to_u64()].prop_slot(sk) is .Some(slot) {
+                it.rt.objects[o.to_u64()].props[slot].1.value
+            } else {
+                Value.Undefined
+            }
+            it.rt.vm_regs[base + a] = kv
+        },
+        106 => { // InitGlobalLet (a=val, bx=global_ic_idx)
+            let name = it.rt.chunks[cid].global_ics[bx].name.clone()
+            let val = it.rt.vm_regs[base + a]
+            let _ = it.rt.envs[it.rt.global_env.to_u64()].vars.insert(name, Binding { value: val, mutable: true, initialized: true })
+        },
+        107 => { // InitGlobalConst (a=val, bx=global_ic_idx)
+            let name = it.rt.chunks[cid].global_ics[bx].name.clone()
+            let val = it.rt.vm_regs[base + a]
+            let _ = it.rt.envs[it.rt.global_env.to_u64()].vars.insert(name, Binding { value: val, mutable: false, initialized: true })
+        },
+        108 => { // ThrowConst
+            fail it.type_error(mut host, "assignment to constant variable")
         },
         80 => { // ForOfClose
             if it.rt.vm_iters.len() > 0 {

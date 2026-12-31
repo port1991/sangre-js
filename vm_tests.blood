@@ -396,3 +396,69 @@ test "vm: stage 2A destructuring, default/rest params, templates, regexp, logica
         console.log(g(), g({ a: 10, b: [20, 30] }), o.v, Math.max(...[3, 9, 2]));
     ")
 }
+
+
+test "vm: stage 2B objects, named fn exprs, for-in, for-let capture, for-of continue, top-level let/const" {
+    let src = "
+        const base = { inherited: 99 };
+        let k = 'dyn';
+        const sym = Symbol('s');
+        const obj = {
+            __proto__: base,
+            _v: 10,
+            get v() { return this._v; },
+            set v(x) { this._v = x; },
+            m(a) { return this._v + a; },
+            [k]() { return 7; },
+            [sym]: function() { return 8; },
+            ...{ spread: 5 }
+        };
+        obj.v = 20;
+        let isCtor = true;
+        try { new obj.m(); } catch (e) { isCtor = false; }
+        const fns = [];
+        for (let i = 0; i < 4; i++) {
+            if (i === 1) continue;
+            fns.push(() => i);
+        }
+        const forOfOut = [];
+        for (const x of [1, 2, 3, 4]) {
+            if (x % 2 === 0) continue;
+            forOfOut.push(x);
+        }
+        const keys = [];
+        for (let p in obj) keys.push(p);
+        console.log(
+            obj.inherited, obj.v, obj.m(3), obj.dyn(), obj.dyn.name,
+            obj[sym].name, obj.spread, isCtor,
+            fns.map(fn => fn()).join(','),
+            forOfOut.join(','),
+            keys.includes('inherited') && keys.includes('spread')
+        );
+    "
+    let t = run_source_with_mode(src, .Tree)
+    let v = run_source_with_mode(src, .Vm)
+    assert t.ok
+    assert v.ok
+    assert t.output.len() == v.output.len()
+    for i in 0..t.output.len() {
+        assert t.output[i] == v.output[i]
+    }
+    let it = Interp.new()
+    it.rt.exec_mode = .Vm
+    let host = NoHost {}
+    let _ = try { it.eval_script(mut host, src)? }
+    assert it.rt.vm_compiled_count > 0
+    assert it.rt.vm_fallback_count == 0
+    // Named function expressions: recursion, sloppy-mode ignored write, strict-mode TypeError
+    let nfe = run_source_with_mode("
+        const fact = function f(n) { f = 999; return n <= 1 ? 1 : n * f(n - 1); };
+        const strictFn = (function() {
+            'use strict';
+            return function g() { try { g = 1; return 'no'; } catch (e) { return e.name; } };
+        })();
+        console.log(fact(5), strictFn());
+    ", .Vm)
+    assert nfe.ok
+    assert nfe.output.len() == 1 && nfe.output[0] == "120 TypeError"
+}
