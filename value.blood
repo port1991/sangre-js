@@ -105,7 +105,7 @@ pub struct Obj {
     /// 1-based index into Rt.class_inits for class constructors with instance fields/brands.
     pub class_init_id: u32 = 0,
     /// Event state.
-    pub ev: Option<EventState> = .None,
+    pub ev: Option<std.Box<EventState>> = .None,
     /// Built-in iterator state: 0 none, 1 array values, 2 array keys, 3 array entries, 4 string.
     pub iter_kind: u8 = 0,
     pub iter_target: Value = .Undefined,

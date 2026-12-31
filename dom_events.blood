@@ -1,7 +1,8 @@
 namespace sangre_js
 
 pub fn Interp.event_state(mut it: Interp, o: u32) -> EventState {
-    if it.rt.objects[o.to_u64()].ev is .Some(e) {
+    if it.rt.objects[o.to_u64()].ev is .Some(boxed) {
+        let e = boxed.view()
         return EventState {
             kind: e.kind.clone(), bubbles: e.bubbles, cancelable: e.cancelable, trusted: e.trusted,
             target: e.target, current: e.current, phase: e.phase, stopped: e.stopped, stopped_now: e.stopped_now,
@@ -15,11 +16,11 @@ pub fn Interp.event_state(mut it: Interp, o: u32) -> EventState {
 pub fn Interp.new_event<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, e: sangre_js.binding.Event) -> u32 {
     let o = it.rt.new_object(.Some(it.rt.dom.event_proto))
     it.rt.objects[o.to_u64()].class = .EventObj
-    it.rt.objects[o.to_u64()].ev = .Some(EventState {
+    it.rt.objects[o.to_u64()].ev = .Some(Box.new(EventState {
         kind: e.kind.clone(), bubbles: e.bubbles, cancelable: e.cancelable, trusted: e.trusted,
         x: e.x, y: e.y, button: e.button, key: e.key.clone(), code: e.code.clone(),
         ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta, data: e.data.clone(),
-    })
+    }))
     let _ = host
     o
 }
@@ -34,7 +35,7 @@ pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             let st = it.event_state(o)
             if it.rt.has_own(io, "bubbles") { st.bubbles = to_boolean(it.rt, it.get_property(mut host, init, "bubbles")?) }
             if it.rt.has_own(io, "cancelable") { st.cancelable = to_boolean(it.rt, it.get_property(mut host, init, "cancelable")?) }
-            it.rt.objects[o.to_u64()].ev = .Some(st)
+            it.rt.objects[o.to_u64()].ev = .Some(Box.new(st))
         }
         return .Obj(o)
     }
@@ -50,7 +51,7 @@ pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             st.stopped = true
             if id == D_EV_STOP_NOW { st.stopped_now = true }
         }
-        it.rt.objects[o.to_u64()].ev = .Some(st)
+        it.rt.objects[o.to_u64()].ev = .Some(Box.new(st))
         return .Undefined
     }
     let target = it.listener_target(mut host, this_val)?
@@ -113,7 +114,7 @@ pub fn Interp.event_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         let st = it.event_state(eo)
         if st.in_dispatch { fail it.dom_exception(mut host, "InvalidStateError", "the event is already being dispatched") }
         st.trusted = false
-        it.rt.objects[eo.to_u64()].ev = .Some(st)
+        it.rt.objects[eo.to_u64()].ev = .Some(Box.new(st))
         let errs = it.dispatch_dom_event(mut host, target, eo)?
         let _ = errs
         let after = it.event_state(eo)
@@ -190,7 +191,7 @@ pub fn Interp.dispatch_dom_event<H: sangre_js.binding.Host>(mut it: Interp, mut 
     let st = it.event_state(eo)
     st.target = .Some(target)
     st.in_dispatch = true
-    it.rt.objects[eo.to_u64()].ev = .Some(st)
+    it.rt.objects[eo.to_u64()].ev = .Some(Box.new(st))
     let i = path.len()
     while i > 1 {
         i = i - 1
@@ -213,7 +214,7 @@ pub fn Interp.dispatch_dom_event<H: sangre_js.binding.Host>(mut it: Interp, mut 
     end.in_dispatch = false
     end.current = .None
     end.phase = 0
-    it.rt.objects[eo.to_u64()].ev = .Some(end)
+    it.rt.objects[eo.to_u64()].ev = .Some(Box.new(end))
     errors
 }
 
@@ -257,7 +258,7 @@ pub fn Interp.set_event_current(mut it: Interp, eo: u32, node: sangre_js.binding
     let st = it.event_state(eo)
     st.current = .Some(node)
     st.phase = phase
-    it.rt.objects[eo.to_u64()].ev = .Some(st)
+    it.rt.objects[eo.to_u64()].ev = .Some(Box.new(st))
 }
 
 /// Compiles and runs an on* attribute handler with event bound.
