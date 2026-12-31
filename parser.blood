@@ -1102,6 +1102,8 @@ priv fn Parser.method_function_ext(mut p: Parser, super_prop: bool, super_call: 
 
 priv fn Parser.params(mut p: Parser) -> Vec<Param> fails { SyntaxError } {
     p.expect_punct("(")?
+    let saved_no_in = p.no_in
+    p.no_in = false
     let params: Vec<Param> = []
     while !p.is_punct(")") {
         let rest = p.eat_punct("...")
@@ -1117,6 +1119,7 @@ priv fn Parser.params(mut p: Parser) -> Vec<Param> fails { SyntaxError } {
         }
         if !p.eat_punct(",") { break }
     }
+    p.no_in = saved_no_in
     p.expect_punct(")")?
     p.check_params(params)?
     params
@@ -1214,11 +1217,17 @@ priv fn Parser.labels_loop(p: Parser) -> bool {
 
 priv fn Parser.block(mut p: Parser) -> u32 fails { SyntaxError } {
     p.expect_punct("{")?
+    let saved_no_in = p.no_in
+    p.no_in = false
     let body: Vec<u32> = []
     while !p.is_punct("}") {
-        if p.is_eof() { fail p.error_here("'}'") }
+        if p.is_eof() {
+            p.no_in = saved_no_in
+            fail p.error_here("'}'")
+        }
         body.push(p.statement()?)
     }
+    p.no_in = saved_no_in
     p.expect_punct("}")?
     p.add(.Block(body))
 }
@@ -2161,6 +2170,8 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
     let derived = super_class is .Some(_)
     p.expect_punct("{")?
     let class_start = p.pos
+    let saved_no_in = p.no_in
+    p.no_in = false
     p.in_class = p.in_class + 1
     let body: Vec<ClassElem> = []
     let has_ctor = false
@@ -2345,6 +2356,7 @@ priv fn Parser.class_def(mut p: Parser, is_expr: bool) -> u32 fails { SyntaxErro
     p.check_legacy(class_start)?
     p.in_class = p.in_class - 1
     p.expect_punct("}")?
+    p.no_in = saved_no_in
     let def = ClassDef { name, super_class: move super_class, body: move body }
     if is_expr { return p.add(.ClassExpr(def)) }
     p.add(.ClassDecl(def))

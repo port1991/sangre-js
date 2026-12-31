@@ -122,3 +122,13 @@ test "tagged templates and invalid escapes in untagged templates" {
     assert perr(r#"tag`\unicode`"#) == "no error"
     assert perr(r#"tag`a${1}b`"#) == "no error"
 }
+
+test "parser: 'in' operator without space after string and inside nested bodies in for-init" {
+    let r1 = run_source("var js = {dotAll:1}; console.log(\"dotAll\"in js, 'dotAll'in js, `dotAll`in js);")
+    assert r1.ok
+    assert r1.output[0] == "true true true"
+
+    let r2 = run_source("var js = {dotAll:1}; var out = []; for (var a = function(x = \"dotAll\"in js) { return x && \"dotAll\"in js; }; false; ) {} out.push(a()); for (var b = () => { return \"dotAll\"in js; }; false; ) {} out.push(b()); for (var C = class { v = \"dotAll\"in js; m() { return \"dotAll\"in js; } }; false; ) {} var c = new C(); out.push(c.v, c.m()); console.log(out.join(','));")
+    assert r2.ok
+    assert r2.output[0] == "true,true,true,true"
+}
