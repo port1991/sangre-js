@@ -175,9 +175,8 @@ priv fn Interp.prepare_suspendable<H: sangre_js.binding.Host>(mut it: Interp, mu
             }
             it.hoist(mut host, stmts, benv, benv)
         }
-        let prog = it.rt.progs[f.source.to_u64()].clone()
         let cflags: u8 = (if func.expression_body { 1 } else { 0 }) | (if f.is_async && f.is_generator { 2 } else { 0 })
-        let code = compile_gen_body(prog, func.body, cflags)
+        let code = compile_gen_body(it.rt.progs[f.source.to_u64()], func.body, cflags)
         GenState {
             state: 0,
             is_async: f.is_async,
