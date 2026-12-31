@@ -28,6 +28,8 @@ pub enum Op {
     DestrIterStep,
     DestrIterDrain,
     DestrIterClose,
+    PrivateIn(str),
+    EvalClass { node_id: u32, n_keys: u64, has_super: bool },
     GetVar(str),
     SetVar { name: str, op: str },
 
@@ -606,9 +608,26 @@ priv fn GenCompiler.compile_stmt(mut c: GenCompiler, id: u32, label: str) {
             let target_lbl = if lbl is .Some(s) { s } else { "" }
             c.emit_jump(is_break, target_lbl)
         },
-        .ClassDecl(_) => {
-            let _ = c.emit(.EvalExpr(id))
-            let _ = c.emit(.Pop)
+        .ClassDecl(cd) => {
+            let has_super = false
+            if cd.super_class is .Some(sc) {
+                has_super = true
+                c.compile_expr(sc)
+            }
+            let n_keys: u64 = 0
+            for el in cd.body {
+                if el.computed {
+                    c.compile_expr(el.key_expr)
+                    let _ = c.emit(.ToPropKey)
+                    n_keys = n_keys + 1
+                }
+            }
+            let _ = c.emit(.EvalClass { node_id: id, n_keys, has_super })
+            if !cd.name.is_empty() {
+                let _ = c.emit(.BindName { name: cd.name.clone(), kind: .LexInit })
+            } else {
+                let _ = c.emit(.Pop)
+            }
         },
         _ => {
             c.compile_expr(id)
@@ -925,6 +944,26 @@ priv fn GenCompiler.compile_expr(mut c: GenCompiler, id: u32) {
         return
     }
     match c.prog.node(id) {
+        .PrivateIn { name, right } => {
+            c.compile_expr(right)
+            let _ = c.emit(.PrivateIn(name))
+        },
+        .ClassExpr(cd) => {
+            let has_super = false
+            if cd.super_class is .Some(sc) {
+                has_super = true
+                c.compile_expr(sc)
+            }
+            let n_keys: u64 = 0
+            for el in cd.body {
+                if el.computed {
+                    c.compile_expr(el.key_expr)
+                    let _ = c.emit(.ToPropKey)
+                    n_keys = n_keys + 1
+                }
+            }
+            let _ = c.emit(.EvalClass { node_id: id, n_keys, has_super })
+        },
         .Yield { arg, delegate } => {
             if arg is .Some(a) {
                 c.compile_expr(a)
@@ -1532,6 +1571,31 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             }
             it.set_array_length(mut host, rest, n)
             it.rt.gens[g].stack.push(.Obj(rest))
+        },
+        .PrivateIn(name) => {
+            let rv = it.gen_pop(gid)
+            let b = it.eval_private_in(mut host, name, rv, env)?
+            it.rt.gens[g].stack.push(.Bool(b))
+        },
+        .EvalClass { node_id, n_keys, has_super } => {
+            let rev_keys: Vec<PropKey> = []
+            for _ in 0..n_keys {
+                let kv = it.gen_pop(gid)
+                rev_keys.push(it.to_key(mut host, kv)?)
+            }
+            let pre_keys: Vec<PropKey> = []
+            let ki = rev_keys.len()
+            while ki > 0 {
+                ki = ki - 1
+                pre_keys.push(rev_keys[ki].clone())
+            }
+            let pre_super: Option<Value> = if has_super { .Some(it.gen_pop(gid)) } else { .None }
+            let cls_val = match it.node(mut host, node_id) {
+                .ClassDecl(cd) => it.eval_class_pre(mut host, cd, env, cd.name.clone(), pre_super, pre_keys)?,
+                .ClassExpr(cd) => it.eval_class_pre(mut host, cd, env, "", pre_super, pre_keys)?,
+                _ => Value.Undefined,
+            }
+            it.rt.gens[g].stack.push(cls_val)
         },
         .DestrIterClose => {
             let hn = it.rt.gens[g].handlers.len()

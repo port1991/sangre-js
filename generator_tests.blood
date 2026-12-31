@@ -252,3 +252,28 @@ test "gen_vm: yield in destructuring patterns and iterator close" {
     assert r.output.len() == 1
     assert r.output[0] == "42 99 1"
 }
+
+test "gen_vm: yield in class computed property names and private-in" {
+    let src = ""
+    src.push("let C;\n")
+    src.push("function* g() {\n")
+    src.push("  class Local {\n")
+    src.push("    #x = 1;\n")
+    src.push("    [yield]() { return this.#x; }\n")
+    src.push("    static *has(o) { return #x in (yield o); }\n")
+    src.push("  }\n")
+    src.push("  C = Local;\n")
+    src.push("}\n")
+    src.push("const it = g();\n")
+    src.push("it.next();\n")
+    src.push("it.next('getX');\n")
+    src.push("const inst = new C();\n")
+    src.push("const h = C.has(inst);\n")
+    src.push("h.next();\n")
+    src.push("const r1 = h.next(inst).value;\n")
+    src.push("console.log(inst.getX(), r1);\n")
+    let r = run_source(src)
+    assert r.ok
+    assert r.output.len() == 1
+    assert r.output[0] == "1 true"
+}

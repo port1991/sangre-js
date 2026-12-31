@@ -4,6 +4,13 @@ namespace sangre_js
 
 /// Evaluates a class declaration or expression, optionally inferring `name`.
 pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, c: ClassDef, env: u32, inferred: str) -> Value fails { Thrown } {
+    it.eval_class_pre(mut host, c, env, inferred, .None, [])?
+}
+
+/// Evaluates a class definition, optionally using pre-evaluated super_class and computed property keys
+/// (used by gen_vm when super_class or computed keys contain yield/await).
+pub fn Interp.eval_class_pre<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, c: ClassDef, env: u32, inferred: str, pre_super: Option<Value>, pre_keys: Vec<PropKey>) -> Value fails { Thrown } {
+    let pre_key_idx: u64 = 0
     let class_scope = it.rt.new_env(.Some(env), false)
     it.rt.envs[class_scope.to_u64()].strict = true
     if !c.name.is_empty() {
@@ -18,7 +25,10 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
     let derived = false
     if c.super_class is .Some(sc) {
         derived = true
-        let sv = it.eval_expr(mut host, sc, class_scope)?
+        let sv = match pre_super {
+            .Some(v) => v,
+            .None => it.eval_expr(mut host, sc, class_scope)?,
+        }
         if sv is .Null {
             proto_parent = .None
             ctor_parent = .Some(it.rt.function_proto)
@@ -127,8 +137,14 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 }
             } else {
                 let key = if el.computed {
-                    let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
-                    it.to_key(mut host, kv)?
+                    if pre_key_idx < pre_keys.len() {
+                        let pk = pre_keys[pre_key_idx].clone()
+                        pre_key_idx = pre_key_idx + 1
+                        pk
+                    } else {
+                        let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
+                        it.to_key(mut host, kv)?
+                    }
                 } else {
                     PropKey.Str(el.key.clone())
                 }
@@ -185,8 +201,14 @@ pub fn Interp.eval_class<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
             continue
         }
         let key = if el.computed {
-            let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
-            it.to_key(mut host, kv)?
+            if pre_key_idx < pre_keys.len() {
+                let pk = pre_keys[pre_key_idx].clone()
+                pre_key_idx = pre_key_idx + 1
+                pk
+            } else {
+                let kv = it.eval_expr(mut host, el.key_expr, class_scope)?
+                it.to_key(mut host, kv)?
+            }
         } else {
             PropKey.Str(el.key.clone())
         }
