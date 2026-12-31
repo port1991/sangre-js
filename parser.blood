@@ -39,6 +39,8 @@ pub struct Parser {
     in_field_init: bool = false,
     /// True inside a class static block (`arguments` and `await` forbidden, `new.target` allowed).
     in_static_block: bool = false,
+    /// Raw text of tagged templates.
+    template_data: Vec<TemplateData> = [],
     /// Template nodes with an invalid escape; only allowed as tagged templates.
     invalid_templates: Vec<u32> = [],
     /// Token indices of legacy octal/decimal literals and escapes.
@@ -568,7 +570,7 @@ priv fn Parser.suffixes(mut p: Parser, base: u32, calls: bool) -> u32 fails { Sy
             let args = p.arguments()?
             e = p.add(.Call { callee: e, args: move args })
         } else if calls && (p.kind() == .TemplateNoSub || p.kind() == .TemplateHead) {
-            let tpl = p.template()?
+            let tpl = p.template(true)?
             let keep: Vec<u32> = []
             for x in p.invalid_templates { if x != tpl { keep.push(x) } }
             p.invalid_templates = keep
@@ -663,7 +665,7 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             }
             if t.text == "import" { fail p.error("import is not supported yet") }
         },
-        .TemplateNoSub | .TemplateHead => return p.template()?,
+        .TemplateNoSub | .TemplateHead => return p.template(false)?,
         .Regex => {
             let t = p.next()
             let r = try { re_compile(t.text, t.value)? }
@@ -715,45 +717,41 @@ priv fn template_raw(text: str, kind: TokenKind) -> str {
     out
 }
 
-priv fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.template(mut p: Parser, tagged: bool) -> u32 fails { SyntaxError } {
     let quasis: Vec<str> = []
     let raws: Vec<str> = []
     let exprs: Vec<u32> = []
     let t = p.next()
     quasis.push((t.cooked ?? "").clone())
-    raws.push(template_raw(t.text, t.kind))
+    if tagged { raws.push(template_raw(t.text, t.kind)) }
     let invalid = t.cooked is .None
-    let bad: Vec<bool> = [invalid]
-    if t.kind == .TemplateNoSub {
-        let n = p.add(.Template { quasis: move quasis, exprs: move exprs, raw: move raws, invalid: move bad })
-        if invalid { p.invalid_templates.push(n) }
-        return n
-    }
-    loop {
-        let saved = p.no_in
-        p.no_in = false
-        exprs.push(p.expression()?)
-        p.no_in = saved
-        let part = p.cur()
-        if part.kind == .TemplateTail {
+    let bad: Vec<bool> = []
+    if tagged { bad.push(invalid) }
+    if t.kind != .TemplateNoSub {
+        loop {
+            let saved = p.no_in
+            p.no_in = false
+            exprs.push(p.expression()?)
+            p.no_in = saved
+            let part = p.cur()
+            let tail = part.kind == .TemplateTail
+            if !tail && part.kind != .TemplateMiddle {
+                fail p.error_here("'}' to continue the template literal")
+            }
             let _ = p.next()
             quasis.push((part.cooked ?? "").clone())
-            raws.push(template_raw(part.text, part.kind))
+            if tagged {
+                raws.push(template_raw(part.text, part.kind))
+                bad.push(part.cooked is .None)
+            }
             if part.cooked is .None { invalid = true }
-            bad.push(part.cooked is .None)
-            break
+            if tail { break }
         }
-        if part.kind == .TemplateMiddle {
-            let _ = p.next()
-            quasis.push((part.cooked ?? "").clone())
-            raws.push(template_raw(part.text, part.kind))
-            if part.cooked is .None { invalid = true }
-            bad.push(part.cooked is .None)
-            continue
-        }
-        fail p.error_here("'}' to continue the template literal")
     }
-    let n = p.add(.Template { quasis: move quasis, exprs: move exprs, raw: move raws, invalid: move bad })
+    let n = p.add(.Template { quasis: move quasis, exprs: move exprs })
+    if tagged {
+        p.template_data.push(TemplateData { site: n, raw: move raws, invalid: move bad })
+    }
     if invalid { p.invalid_templates.push(n) }
     n
 }
@@ -1504,7 +1502,7 @@ pub fn parse_with_privs(src: str, outer_privs: Vec<str>) -> Program fails { Synt
     p.validate_priv_names(root, outer_privs)?
     if !p.invalid_templates.is_empty() { fail p.error("invalid escape sequence in untagged template literal") }
     if p.list_tokens_use_strict() { p.check_legacy(0)? }
-    let prog = Program { nodes: move p.nodes, root }
+    let prog = Program { nodes: move p.nodes, root, template_data: move p.template_data }
     check_early_errors(prog, false)?
     prog
 }
@@ -1545,7 +1543,7 @@ pub fn parse_eval(src: str, ctx: EvalParseCtx) -> Program fails { SyntaxError } 
     if !p.invalid_templates.is_empty() { fail p.error("invalid escape sequence in untagged template literal") }
     let strict = ctx.strict || p.list_tokens_use_strict()
     if strict { p.check_legacy(0)? }
-    let prog = Program { nodes: move p.nodes, root }
+    let prog = Program { nodes: move p.nodes, root, template_data: move p.template_data }
     check_early_errors(prog, strict)?
     prog
 }

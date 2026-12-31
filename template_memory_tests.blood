@@ -1,0 +1,101 @@
+namespace sangre_js
+
+
+test "only tagged templates store raw template data" {
+    assert std.mem.size_of<Node>() <= 72
+    let plain = parse(r#"var a = `x\n`; var b = `x${1}y${2}z`;"#)?
+    assert plain.nodes.len() > 0
+    assert plain.template_data.len() == 0
+
+    let src = r#"var a = `plain`; tag`out\n${`in${2}`}${inner`\u0041`}end`; tag`\unicode`;"#
+    let prog = parse(src)?
+    assert prog.template_data.len() == 3
+    if prog.template_data.len() == 3 {
+        let inner = prog.template_data[0].clone()
+        let outer = prog.template_data[1].clone()
+        let last = prog.template_data[2].clone()
+        assert inner.site < outer.site && outer.site < last.site
+        assert inner.raw.len() == 1 && inner.raw[0] == r#"\u0041"#
+        assert outer.raw.len() == 3
+        assert outer.raw[0] == r#"out\n"# && outer.raw[1] == "" && outer.raw[2] == "end"
+        assert last.invalid.len() == 1 && last.invalid[0]
+        assert inner.invalid.len() == 1 && !inner.invalid[0]
+        for d in prog.template_data {
+            assert prog.template_site(d.site).raw[0] == d.raw[0]
+            match prog.node(d.site) {
+                .Template { .. } => {},
+                _ => { assert false },
+            }
+        }
+        assert prog.template_site(prog.root).raw.len() == 0
+    }
+    assert program_bytes(prog) > prog.nodes.cap() * std.mem.size_of<Node>()
+
+    let ev = parse_eval(r#"tag`a\tb${1}c`"#, EvalParseCtx {})?
+    assert ev.template_data.len() == 1
+    if ev.template_data.len() == 1 {
+        assert ev.template_data[0].raw.len() == 2
+        assert ev.template_data[0].raw[0] == r#"a\tb"# && ev.template_data[0].raw[1] == "c"
+    }
+}
+
+test "nested tagged templates preserve cooked and raw values in tree and vm modes" {
+    let src = r#"
+        function show(s) {
+            var a = [];
+            for (var i = 0; i < s.length; i++) {
+                a.push((s[i] === undefined ? "U" : s[i]) + "/" + s.raw[i]);
+            }
+            return a.join(",");
+        }
+        function showValue(s, x, y) { return show(s) + ":" + x + ":" + y; }
+        function run() {
+            return showValue`a\n${`x${show`in\t`}`}b${3}\unicode`;
+        }
+        console.log(run());
+        console.log(show`single\r`);
+        var indirect = eval;
+        var q = String.fromCharCode(96);
+        console.log(indirect("show" + q + "from" + String.fromCharCode(92, 116) + "eval" + q));
+        function* gen() { yield showValue`g\n${1}h${2}i`; }
+        console.log(gen().next().value);
+    "#
+    for mode in [ExecMode.Tree, ExecMode.Vm] {
+        let r = run_source_with_mode(src, mode)
+        assert r.ok
+        assert r.output.len() == 4
+        if r.output.len() == 4 {
+            assert r.output[0] == "a\n/a\\n,b/b,U/\\unicode:xin\t/in\\t:3"
+            assert r.output[1] == "single\r/single\\r"
+            assert r.output[2] == "from\teval/from\\teval"
+            assert r.output[3] == "g\n/g\\n,h/h,i/i:1:2"
+        }
+    }
+}
+
+test "tagged template data is released with unreachable programs" {
+    let h = FakeHost.new_page()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "t" })
+    let _ = r.eval(mut h, r#"
+        function keep(s) { return s; }
+        var kept = function () { return keep`one\n${1}two`; };
+        function firstSame() { return kept() === saved; }
+        var saved = kept();
+        function temporary(s) { return s.raw[0]; }
+    "#, "t")
+    let dead = r.it.rt.progs.len()
+    let _ = r.eval(mut h, r#"temporary`dead\n`;"#, "t")
+    assert dead < r.it.rt.progs.len()
+    if dead < r.it.rt.progs.len() {
+        assert r.it.rt.progs[dead].template_data.len() == 1
+    }
+    let _ = r.eval(mut h, "1 + 1;", "t")
+    let _ = r.collect(h)
+    if dead < r.it.rt.progs.len() {
+        assert r.it.rt.progs[dead].nodes.len() == 0
+        assert r.it.rt.progs[dead].template_data.len() == 0
+    }
+    let _ = r.eval(mut h, "console.log(firstSame(), kept().raw[0], kept().raw[1]);", "t")
+    assert r.output().len() == 1
+    if r.output().len() == 1 { assert r.output()[0] == r#"true one\n two"# }
+}

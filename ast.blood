@@ -125,7 +125,7 @@ pub enum Node {
     Bool(bool),
     Null,
     This,
-    Template { quasis: Vec<str>, exprs: Vec<u32>, raw: Vec<str> = [], invalid: Vec<bool> = [] },
+    Template { quasis: Vec<str>, exprs: Vec<u32> },
     /// Tagged template: `tag` called with the template object and the substitutions.
     TaggedTemplate { tag: u32, template: u32 },
     /// Elements; None is a hole.
@@ -172,6 +172,14 @@ pub struct SwitchCase {
     pub body: Vec<u32> = [],
 }
 
+/// Source text kept only for tagged template sites. Stored outside Node so that
+/// every other AST node does not pay for data that only these sites need.
+pub struct TemplateData {
+    pub site: u32,
+    pub raw: Vec<str>,
+    pub invalid: Vec<bool>,
+}
+
 /// A parsed program: nodes in an arena, referred to by index.
 pub struct Program {
     pub nodes: Vec<Node>,
@@ -179,6 +187,20 @@ pub struct Program {
     /// Loops eligible for tree-walker back-edge GC safepoints (indexed by AST NodeId).
     /// Computed statically for Script programs only; empty for eval programs.
     pub safepoint_loops: Vec<bool> = [],
+    /// Tagged template data, ordered by the node id of the template.
+    pub template_data: Vec<TemplateData> = [],
+}
+
+pub fn Program.template_site(p: Program, site: u32) -> TemplateData {
+    let lo: u64 = 0
+    let hi: u64 = p.template_data.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = p.template_data[mid].site
+        if at == site { return p.template_data[mid].clone() }
+        if at < site { lo = mid + 1 } else { hi = mid }
+    }
+    TemplateData { site, raw: [], invalid: [] }
 }
 
 pub fn Program.node(p: Program, id: u32) -> Node { p.nodes[id.to_u64()].clone() }

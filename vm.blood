@@ -1575,7 +1575,11 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
             let raws: Vec<str> = []
             let invalid: Vec<bool> = []
             match it.rt.progs[src.to_u64()].node(tid) {
-                .Template { quasis: q, raw: r, invalid: iv, .. } => { quasis = q; raws = r; invalid = iv },
+                .Template { quasis: q, .. } => {
+                    quasis = q
+                    let data = it.rt.progs[src.to_u64()].template_site(tid)
+                    raws = data.raw; invalid = data.invalid
+                },
                 _ => {},
             }
             let v = it.template_object_for(mut host, src, tid, quasis, raws, invalid)

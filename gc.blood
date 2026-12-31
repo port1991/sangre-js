@@ -590,7 +590,14 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
 
 /// Bytes held by one program's AST nodes, including spare capacity.
 pub fn program_bytes(p: Program) -> u64 {
-    p.nodes.cap() * std.mem.size_of<Node>()
+    let bytes = p.nodes.cap() * std.mem.size_of<Node>()
+    if p.template_data.cap() > 0 {
+        bytes += p.template_data.cap() * std.mem.size_of<TemplateData>()
+        for d in p.template_data {
+            bytes += d.raw.cap() * std.mem.size_of<str>() + d.invalid.cap() * std.mem.size_of<bool>()
+        }
+    }
+    bytes
 }
 
 /// Counts AST memory in heap_bytes and frees programs that no live function,

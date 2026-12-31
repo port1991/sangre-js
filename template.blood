@@ -96,7 +96,11 @@ priv fn Interp.eval_tagged_call<H: sangre_js.binding.Host>(mut it: Interp, mut h
     let exprs: Vec<u32> = []
     let invalid: Vec<bool> = []
     match it.node(mut host, template) {
-        .Template { quasis: q, raw: r, exprs: e, invalid: iv } => { quasis = q; raws = r; exprs = e; invalid = iv },
+        .Template { quasis: q, exprs: e } => {
+            quasis = q; exprs = e
+            let data = it.rt.progs[it.src.to_u64()].template_site(template)
+            raws = data.raw; invalid = data.invalid
+        },
         _ => {},
     }
     let strings = it.template_object_for(mut host, it.src, template, quasis, raws, invalid)
