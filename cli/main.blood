@@ -1,7 +1,7 @@
 namespace sangre_js_cli
 
 /// sangre-js: run a JavaScript file and print its console output.
-/// Usage: sangre-js <file.js>
+/// Usage: sangre-js [--vm|--tree] <file.js>
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "--api-check" {
@@ -27,20 +27,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let _ = sangre_js.drive(mut r, mut f, 1)
         return 0
     }
-    let mode = sangre_js.ExecMode.Tree
+    // Default execution mode; --vm and --tree override it.
+    let mode = sangre_js.Interp.new().rt.exec_mode
     let file_path = ""
     for a in args {
         if a == "--vm" {
             mode = sangre_js.ExecMode.Vm
+        } else if a == "--tree" {
+            mode = sangre_js.ExecMode.Tree
         } else if file_path.is_empty() {
             file_path = a.clone()
         } else {
-            std.sys.Stdio.eprintln("usage: sangre-js [--vm] <file.js>")
+            std.sys.Stdio.eprintln("usage: sangre-js [--vm|--tree] <file.js>")
             return 2
         }
     }
     if file_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: sangre-js [--vm] <file.js>")
+        std.sys.Stdio.eprintln("usage: sangre-js [--vm|--tree] <file.js>")
         return 2
     }
     let read: Option<str> = try { std.sys.Fs.read_text(file_path)? }

@@ -43,6 +43,7 @@ def listval(md, key):
 MANIFEST = None
 VERBOSE = False
 USE_VM = False
+USE_TREE = False
 args = []
 for a in sys.argv[1:]:
     if a.startswith('--manifest='):
@@ -51,6 +52,8 @@ for a in sys.argv[1:]:
         VERBOSE = True
     elif a == '--vm':
         USE_VM = True
+    elif a == '--tree':
+        USE_TREE = True
     else:
         args.append(a)
 ROOT = args[0] if len(args) > 0 else ROOT
@@ -103,7 +106,7 @@ def run_one(path):
             out.write(code)
         try:
             p = subprocess.run(
-                ([BIN, '--vm', tmp] if USE_VM else [BIN, tmp]),
+                ([BIN, '--vm', tmp] if USE_VM else [BIN, '--tree', tmp] if USE_TREE else [BIN, tmp]),
                 capture_output=True,
                 text=True,
                 timeout=20,

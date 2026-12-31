@@ -171,7 +171,8 @@ pub fn Interp.format_thrown<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     "uncaught exception"
 }
 
-/// Runs source in a fresh realm (default Tree execution mode).
+/// Runs source in a fresh realm with the default execution mode.
 pub fn run_source(src: str) -> RunResult {
-    run_source_with_mode(src, .Tree)
+    let it = Interp.new()
+    run_source_with_mode(src, it.rt.exec_mode)
 }

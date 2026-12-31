@@ -126,7 +126,7 @@ pub struct Rt {
     pub ag_cb_free: Vec<bool> = [],
     pub re_iter_free: Vec<bool> = [],
     // Bytecode VM state (docs/vm.md)
-    pub exec_mode: ExecMode = .Tree,
+    pub exec_mode: ExecMode = .Vm,
     pub chunks: Vec<Chunk> = [],
     pub free_chunks: Vec<u32> = [],
     pub chunk_free: Vec<bool> = [],

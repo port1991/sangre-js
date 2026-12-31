@@ -59,6 +59,8 @@ The parse corpus in `corpus/parse/` is run by `blood test` and can also be run w
 tools/corpus.sh
 ```
 
+JavaScript runs on the bytecode VM by default. To use the tree-walking interpreter instead, call `Realm.set_exec_mode(.Tree)` on a realm, or pass `--tree` to the `sangre-js` runner (`--vm` selects the VM explicitly). `python3 tools/test262.py --tree` runs the test262 subset on the tree-walker.
+
 Build the runner with `blood build cli`. Run the execution corpus through `blood test`, and the test262 subset with `python3 tools/test262.py` (add `-v` to list failures).
 
 Each parse corpus file starts with `# ok <expected S-expression>` or `# error <text that the error must contain>`.
