@@ -8,6 +8,9 @@ pub struct Rt {
     pub sym_registry: Map<str, u32> = Map.new<str, u32>(),
     pub sym_registry_rev: Map<u32, str> = Map.new<u32, str>(),
     pub objects: Vec<Obj> = [],
+    /// Lazily allocated Map/Set hash indexes; index 0 is unused.
+    pub coll_indexes: Vec<CollIndex> = [CollIndex {}],
+    pub free_coll_indexes: Vec<u32> = [],
     pub envs: Vec<Env> = [],
     pub global: u32 = 0,
     pub global_env: u32 = 0,
@@ -356,13 +359,22 @@ pub fn Rt.new_env(mut rt: Rt, parent: Option<u32>, var_scope: bool) -> u32 {
 
 // ------------------------------------------------------------ PropKey helpers
 
+/// Slot of a live symbol-keyed property. Symbol properties are few, so a scan
+/// replaces a per-object hash index.
+pub fn Obj.sym_slot(o: Obj, sid: u32) -> Option<u64> {
+    for i in 0..o.sym_props.len() {
+        if o.sym_props[i].0 == sid && !o.sym_props[i].1.dead { return .Some(i) }
+    }
+    .None
+}
+
 pub fn Rt.own_key(rt: Rt, id: u32, key: PropKey) -> Option<Property> {
     match key {
         .Str(s) => rt.own(id, s),
         .Sym(sid) => {
             let o = rt.objects[id.to_u64()]
             if o.sym_props.is_empty() { return .None }
-            if o.sym_index.get_view(sid) is .Some(i) { return .Some(o.sym_props[i].1) }
+            if o.sym_slot(sid) is .Some(i) { return .Some(o.sym_props[i].1) }
             .None
         },
     }
@@ -371,7 +383,7 @@ pub fn Rt.own_key(rt: Rt, id: u32, key: PropKey) -> Option<Property> {
 pub fn Rt.has_own_key(rt: Rt, id: u32, key: PropKey) -> bool {
     match key {
         .Str(s) => rt.has_own(id, s),
-        .Sym(sid) => rt.objects[id.to_u64()].sym_index.contains(sid),
+        .Sym(sid) => rt.objects[id.to_u64()].sym_slot(sid) is .Some(_),
     }
 }
 
@@ -380,14 +392,13 @@ pub fn Rt.put_own_key(mut rt: Rt, id: u32, key: PropKey, value: Value) {
         .Str(s) => rt.put_own(id, s, value),
         .Sym(sid) => {
             let o = id.to_u64()
-            if rt.objects[o].sym_index.get_view(sid) is .Some(i) {
+            if rt.objects[o].sym_slot(sid) is .Some(i) {
                 rt.objects[o].sym_props[i].1.value = value
                 rt.objects[o].sym_props[i].1.kind = .Data
                 return
             }
             if !rt.objects[o].extensible { return }
             rt.objects[o].sym_props.push((sid, Property { value }))
-            rt.objects[o].sym_index.insert(sid, rt.objects[o].sym_props.len() - 1)
         },
     }
 }
@@ -397,12 +408,11 @@ pub fn Rt.define_key(mut rt: Rt, id: u32, key: PropKey, move p: Property) {
         .Str(s) => rt.define(id, s, move p),
         .Sym(sid) => {
             let o = id.to_u64()
-            if rt.objects[o].sym_index.get_view(sid) is .Some(i) {
+            if rt.objects[o].sym_slot(sid) is .Some(i) {
                 rt.objects[o].sym_props[i].1 = p
                 return
             }
             rt.objects[o].sym_props.push((sid, p))
-            rt.objects[o].sym_index.insert(sid, rt.objects[o].sym_props.len() - 1)
         },
     }
 }
@@ -412,9 +422,8 @@ pub fn Rt.delete_own_key(mut rt: Rt, id: u32, key: PropKey) -> bool {
         .Str(s) => rt.delete_own(id, s),
         .Sym(sid) => {
             let o = id.to_u64()
-            if rt.objects[o].sym_index.get_view(sid) is .Some(i) {
+            if rt.objects[o].sym_slot(sid) is .Some(i) {
                 if !rt.objects[o].sym_props[i].1.configurable { return false }
-                let _ = rt.objects[o].sym_index.remove(sid)
                 rt.objects[o].sym_props[i].1.dead = true
             }
             true
@@ -478,7 +487,7 @@ pub fn Rt.find_symbol(rt: Rt, obj: u32, sid: u32) -> Option<(u32, Property)> {
     while cur is .Some(o) {
         let index = o.to_u64()
         if !rt.objects[index].sym_props.is_empty() {
-            if rt.objects[index].sym_index.get_view(sid) is .Some(i) {
+            if rt.objects[index].sym_slot(sid) is .Some(i) {
                 return .Some((o, rt.objects[index].sym_props[i].1))
             }
         }

@@ -364,10 +364,13 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
                     if rt.objects[widx].coll_size > 0 {
                         rt.objects[widx].coll_size = rt.objects[widx].coll_size - 1
                     }
-                    match k {
-                        .Obj(ko) => { let _ = rt.objects[widx].coll_objs.remove(ko) },
-                        .Sym(ks) => { let _ = rt.objects[widx].coll_syms.remove(ks) },
-                        _ => {},
+                    let ci = rt.objects[widx].coll_index.to_u64()
+                    if ci != 0 {
+                        match k {
+                            .Obj(ko) => { let _ = rt.coll_indexes[ci].objs.remove(ko) },
+                            .Sym(ks) => { let _ = rt.coll_indexes[ci].syms.remove(ks) },
+                            _ => {},
+                        }
                     }
                 }
             }
@@ -400,6 +403,11 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         if !st.mark_obj[i] && !rt.obj_free[i] {
             let prop_bytes = (rt.objects[i].props.len() + rt.objects[i].sym_props.len()) * 64
             freed_bytes = freed_bytes + 512 + prop_bytes
+            let ci = rt.objects[i].coll_index
+            if ci != 0 {
+                rt.coll_indexes[ci.to_u64()] = CollIndex {}
+                rt.free_coll_indexes.push(ci)
+            }
             rt.objects[i] = Obj {}
             rt.obj_free[i] = true
             rt.free_objects.push(i.to_u32())

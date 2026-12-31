@@ -68,6 +68,15 @@ pub struct UserFn {
     pub is_async: bool = false,
 }
 
+/// Hash indexes from canonical collection key to entry position.
+pub struct CollIndex {
+    pub nums: Map<u64, u64> = Map.new<u64, u64>(),
+    /// String keys are bucketed by content; each bucket holds entry positions.
+    pub strs: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
+    pub syms: Map<u32, u64> = Map.new<u32, u64>(),
+    pub objs: Map<u32, u64> = Map.new<u32, u64>(),
+}
+
 pub struct Obj {
     pub class: ObjClass = .Ordinary,
     pub proto: Option<u32> = .None,
@@ -77,7 +86,6 @@ pub struct Obj {
     pub index: Map<str, u64> = Map.new<str, u64>(),
     /// Symbol-keyed properties in creation order; deleted slots are marked dead.
     pub sym_props: Vec<(u32, Property)> = [],
-    pub sym_index: Map<u32, u64> = Map.new<u32, u64>(),
     pub extensible: bool = true,
     pub callable: Option<Callable> = .None,
     pub is_constructor: bool = false,
@@ -116,14 +124,11 @@ pub struct Obj {
     /// Entries in insertion order; deleted entries remain as tombstones.
     pub coll_entries: Vec<CollEntry> = [],
     pub coll_size: u64 = 0,
-    /// Hash indexes from canonical key to entry position.
-    /// WeakMap/WeakSet use the same strong storage for now; once the GC exists
-    /// these tables should become ephemerons keyed weakly by the key object.
-    pub coll_nums: Map<u64, u64> = Map.new<u64, u64>(),
-    /// String keys are bucketed by content; each bucket holds entry positions.
-    pub coll_strs: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
-    pub coll_syms: Map<u32, u64> = Map.new<u32, u64>(),
-    pub coll_objs: Map<u32, u64> = Map.new<u32, u64>(),
+    /// Hash indexes for Map/Set/WeakMap/WeakSet, allocated on first use.
+    /// 1-based id into Rt.coll_indexes; 0 means no index storage yet.
+    /// WeakMap/WeakSet keys are held strongly for lookup; the GC ephemeron
+    /// pass decides which values stay alive and purges dead keys.
+    pub coll_index: u32 = 0,
     pub coll_undefined: Option<u64> = .None,
     pub coll_null: Option<u64> = .None,
     pub coll_true: Option<u64> = .None,

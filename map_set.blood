@@ -74,6 +74,7 @@ pub fn Rt.same_value_zero(rt: Rt, a: Value, b: Value) -> bool {
 /// Finds the live entry for key in collection o, using per-type hash indexes.
 pub fn Rt.coll_find(rt: Rt, o: u32, key: Value) -> Option<u64> {
     let c = rt.objects[o.to_u64()]
+    let ci = c.coll_index.to_u64()
     match key {
         .Undefined => c.coll_undefined,
         .Null => c.coll_null,
@@ -82,12 +83,12 @@ pub fn Rt.coll_find(rt: Rt, o: u32, key: Value) -> Option<u64> {
             let bits = std.f64.to_bits(n)
             if n == 0.0 { bits = 0 }
             if n != n { bits = 0x7ff8000000000000 }
-            if c.coll_nums.get_view(bits) is .Some(i) { return .Some(i) }
+            if ci != 0 && rt.coll_indexes[ci].nums.get_view(bits) is .Some(i) { return .Some(i) }
             .None
         },
         .Str(sid) => {
             let s = rt.s(sid)
-            if c.coll_strs.get_view(s) is .Some(list) {
+            if ci != 0 && rt.coll_indexes[ci].strs.get_view(s) is .Some(list) {
                 for i in list {
                     if rt.same_value_zero(c.coll_entries[i].key, key) { return .Some(i) }
                 }
@@ -95,14 +96,32 @@ pub fn Rt.coll_find(rt: Rt, o: u32, key: Value) -> Option<u64> {
             .None
         },
         .Sym(sid) => {
-            if c.coll_syms.get_view(sid) is .Some(i) { return .Some(i) }
+            if ci != 0 && rt.coll_indexes[ci].syms.get_view(sid) is .Some(i) { return .Some(i) }
             .None
         },
         .Obj(id) => {
-            if c.coll_objs.get_view(id) is .Some(i) { return .Some(i) }
+            if ci != 0 && rt.coll_indexes[ci].objs.get_view(id) is .Some(i) { return .Some(i) }
             .None
         },
     }
+}
+
+/// Returns the hash index storage id for collection o, allocating it on first use.
+priv fn Rt.coll_index_ensure(mut rt: Rt, o: u32) -> u64 {
+    let c = o.to_u64()
+    if rt.objects[c].coll_index == 0 {
+        let n = rt.free_coll_indexes.len()
+        if n > 0 {
+            let id = rt.free_coll_indexes[n - 1]
+            rt.free_coll_indexes.truncate(n - 1)
+            rt.coll_indexes[id.to_u64()] = CollIndex {}
+            rt.objects[c].coll_index = id
+        } else {
+            rt.coll_indexes.push(CollIndex {})
+            rt.objects[c].coll_index = (rt.coll_indexes.len() - 1).to_u32()
+        }
+    }
+    rt.objects[c].coll_index.to_u64()
 }
 
 priv fn Rt.coll_index_insert(mut rt: Rt, o: u32, key: Value, i: u64) {
@@ -117,19 +136,28 @@ priv fn Rt.coll_index_insert(mut rt: Rt, o: u32, key: Value, i: u64) {
             let bits = std.f64.to_bits(n)
             if n == 0.0 { bits = 0 }
             if n != n { bits = 0x7ff8000000000000 }
-            rt.objects[c].coll_nums.insert(bits, i)
+            let ci = rt.coll_index_ensure(o)
+            rt.coll_indexes[ci].nums.insert(bits, i)
         },
         .Str(sid) => {
             let s = rt.s(sid)
-            rt.objects[c].coll_strs.push_entry(s, i)
+            let ci = rt.coll_index_ensure(o)
+            rt.coll_indexes[ci].strs.push_entry(s, i)
         },
-        .Sym(sid) => rt.objects[c].coll_syms.insert(sid, i),
-        .Obj(id) => rt.objects[c].coll_objs.insert(id, i),
+        .Sym(sid) => {
+            let ci = rt.coll_index_ensure(o)
+            rt.coll_indexes[ci].syms.insert(sid, i)
+        },
+        .Obj(id) => {
+            let ci = rt.coll_index_ensure(o)
+            rt.coll_indexes[ci].objs.insert(id, i)
+        },
     }
 }
 
 priv fn Rt.coll_index_remove(mut rt: Rt, o: u32, key: Value, i: u64) {
     let c = o.to_u64()
+    let ci = rt.objects[c].coll_index.to_u64()
     match key {
         .Undefined => rt.objects[c].coll_undefined = .None,
         .Null => rt.objects[c].coll_null = .None,
@@ -140,21 +168,21 @@ priv fn Rt.coll_index_remove(mut rt: Rt, o: u32, key: Value, i: u64) {
             let bits = std.f64.to_bits(n)
             if n == 0.0 { bits = 0 }
             if n != n { bits = 0x7ff8000000000000 }
-            let _ = rt.objects[c].coll_nums.remove(bits)
+            if ci != 0 { let _ = rt.coll_indexes[ci].nums.remove(bits) }
         },
         .Str(sid) => {
             let s = rt.s(sid)
-            if rt.objects[c].coll_strs.get_view(s) is .Some(list) {
+            if ci != 0 && rt.coll_indexes[ci].strs.get_view(s) is .Some(list) {
                 let keep: Vec<u64> = [x for x in list if x != i]
                 if keep.is_empty() {
-                    let _ = rt.objects[c].coll_strs.remove(s)
+                    let _ = rt.coll_indexes[ci].strs.remove(s)
                 } else {
-                    rt.objects[c].coll_strs.insert(s, keep)
+                    rt.coll_indexes[ci].strs.insert(s, keep)
                 }
             }
         },
-        .Sym(sid) => { let _ = rt.objects[c].coll_syms.remove(sid) },
-        .Obj(id) => { let _ = rt.objects[c].coll_objs.remove(id) },
+        .Sym(sid) => { if ci != 0 { let _ = rt.coll_indexes[ci].syms.remove(sid) } },
+        .Obj(id) => { if ci != 0 { let _ = rt.coll_indexes[ci].objs.remove(id) } },
     }
 }
 
@@ -202,10 +230,12 @@ pub fn Rt.coll_clear(mut rt: Rt, o: u32) {
     rt.objects[c].coll_null = .None
     rt.objects[c].coll_true = .None
     rt.objects[c].coll_false = .None
-    rt.objects[c].coll_nums.clear()
-    rt.objects[c].coll_strs.clear()
-    rt.objects[c].coll_syms.clear()
-    rt.objects[c].coll_objs.clear()
+    let ci = rt.objects[c].coll_index
+    if ci != 0 {
+        rt.coll_indexes[ci.to_u64()] = CollIndex {}
+        rt.free_coll_indexes.push(ci)
+        rt.objects[c].coll_index = 0
+    }
 }
 
 /// CanBeHeldWeakly: objects and symbols that are not registered with Symbol.for.
