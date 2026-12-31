@@ -139,6 +139,9 @@ pub enum VmOp {
     InitGlobalLet,
     InitGlobalConst,
     ThrowConst,
+    // Stage 2C: new.target and uncaptured class evaluation
+    NewTarget,
+    EvalClass,
 }
 
 pub fn op_code(op: VmOp) -> u32 {
@@ -252,6 +255,8 @@ pub fn op_code(op: VmOp) -> u32 {
         .InitGlobalLet => 106,
         .InitGlobalConst => 107,
         .ThrowConst => 108,
+        .NewTarget => 109,
+        .EvalClass => 110,
     }
 }
 
@@ -366,6 +371,8 @@ pub fn op_name(code: u32) -> str {
         106 => "InitGlobalLet",
         107 => "InitGlobalConst",
         108 => "ThrowConst",
+        109 => "NewTarget",
+        110 => "EvalClass",
         _ => "Unknown",
     }
 }

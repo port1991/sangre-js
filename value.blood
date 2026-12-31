@@ -168,6 +168,7 @@ pub struct Binding {
     pub value: Value = .Undefined,
     pub mutable: bool = true,
     pub initialized: bool = true,
+    pub strict_const: bool = true,
 }
 
 pub struct Env {
@@ -231,4 +232,4 @@ pub struct Thrown {
 
 /// How a new binding starts.
 @derive(Copy, Eq)
-pub enum BindMode { Mutable, Constant, LexicalUninit, ConstUninit }
+pub enum BindMode { Mutable, Constant, LexicalUninit, ConstUninit, FnName }

@@ -462,3 +462,82 @@ test "vm: stage 2B objects, named fn exprs, for-in, for-let capture, for-of cont
     assert nfe.ok
     assert nfe.output.len() == 1 && nfe.output[0] == "120 TypeError"
 }
+
+
+test "vm: stage 2C prototype-chain IC (1-hop, 2-hop, shadow, delete, setPrototypeOf, GC) and new.target" {
+    let src = "
+        const grand = { g: 100, shared: 'grand' };
+        const parent = Object.create(grand);
+        parent.p = 20;
+        parent.shared = 'parent';
+        function make(x) {
+            const o = Object.create(parent);
+            o.x = x;
+            return o;
+        }
+        function readAll(arr) {
+            let s = 0;
+            for (let i = 0; i < arr.length; i++) {
+                s += arr[i].x + arr[i].p + arr[i].g;
+            }
+            return s;
+        }
+        const items = [make(1), make(2), make(3)];
+        const r1 = readAll(items);
+        // Shadow on receiver invalidates proto IC hit for that receiver
+        items[1].p = 200;
+        const r2 = readAll(items);
+        // Shadow on intermediate prototype invalidates 2-hop hit
+        parent.g = 1000;
+        const r3 = readAll(items);
+        // Delete on intermediate prototype restores 2-hop hit
+        delete parent.g;
+        const r4 = readAll(items);
+        // Change prototype on receiver
+        const alt = { p: 5, g: 7 };
+        Object.setPrototypeOf(items[2], alt);
+        const r5 = readAll(items);
+        // new.target in VM function
+        function Ctor() { return new.target === Ctor; }
+        const nt1 = Ctor();
+        const nt2 = new Ctor();
+        console.log(r1, r2, r3, r4, r5, nt1, nt2 instanceof Ctor);
+    "
+    let t = run_source_with_mode(src, .Tree)
+    let v = run_source_with_mode(src, .Vm)
+    assert t.ok
+    assert v.ok
+    assert t.output.len() == v.output.len()
+    for i in 0..t.output.len() {
+        assert t.output[i] == v.output[i]
+    }
+    let it = Interp.new()
+    it.rt.exec_mode = .Vm
+    let host = NoHost {}
+    let _ = try { it.eval_script(mut host, src)? }
+    assert it.rt.vm_compiled_count > 0
+    assert it.rt.vm_fallback_count == 0
+}
+
+test "named async/generator function expression sloppy reassign in body and eval" {
+    let src = "
+        let res = [];
+        let g = function* G() {
+            G = 1;
+            eval('G = 2');
+            yield G === g;
+        };
+        res.push(g().next().value);
+        let a = async function A() {
+            A = 1;
+            eval('A = 2');
+            return A === a;
+        };
+        a().then(v => { res.push(v); console.log(res.join(',')); });
+    "
+    let t = run_source_with_mode(src, .Tree)
+    let v = run_source_with_mode(src, .Vm)
+    assert t.ok && v.ok
+    assert t.output.len() == 1 && t.output[0] == "true,true"
+    assert v.output.len() == 1 && v.output[0] == "true,true"
+}

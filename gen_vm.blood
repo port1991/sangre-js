@@ -1214,7 +1214,7 @@ priv fn Interp.gen_exec_op<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             let next_env = it.rt.new_env(parent, false)
             for nm in names {
                 if it.rt.envs[env.to_u64()].vars.get_view(nm) is .Some(b) {
-                    it.rt.envs[next_env.to_u64()].vars.insert(nm.clone(), Binding { value: b.value, mutable: b.mutable, initialized: b.initialized })
+                    it.rt.envs[next_env.to_u64()].vars.insert(nm.clone(), Binding { value: b.value, mutable: b.mutable, initialized: b.initialized, strict_const: b.strict_const })
                 }
             }
             let n = it.rt.gens[g].envs.len()

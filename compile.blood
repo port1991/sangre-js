@@ -630,6 +630,19 @@ priv fn Compiler.compile_expr_named(mut c: Compiler, mut rt: Rt, id: u32, inferr
                 return
             }
         }
+        if prog.node(id) is .ClassExpr(cd) {
+            if cd.name.is_empty() {
+                if id >= 65000 || c.class_captures_local(prog, id) {
+                    c.abort("class expr captures local")
+                    return
+                }
+                c.block_cost = c.block_cost + 1
+                let ci = c.add_const(rt.intern(inferred_name))
+                let _ = c.emit(pack_abx(.LoadConst, dst, ci))
+                let _ = c.emit(pack_abx(.EvalClass, dst, id))
+                return
+            }
+        }
     }
     c.compile_expr(mut rt, id, dst)
 }
@@ -855,6 +868,22 @@ priv fn Compiler.compile_pattern(mut c: Compiler, mut rt: Rt, pat_id: u32, val_r
     }
 }
 
+/// True if a ClassDecl/ClassExpr references any enclosing VM local or upvalue.
+priv fn Compiler.class_captures_local(c: Compiler, prog: Program, id: u32) -> bool {
+    let refs = Map.new<str, bool>()
+    collect_nested_refs(prog, id, true, mut refs)
+    for l in c.locals {
+        if refs.contains(l.name) { return true }
+    }
+    for u in c.upvals {
+        if refs.contains(u.name) { return true }
+    }
+    for ec in c.enclosing_caps {
+        if refs.contains(ec.name) { return true }
+    }
+    false
+}
+
 priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
     if c.failed { return }
     c.block_cost = c.block_cost + 1
@@ -1000,10 +1029,23 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
                         let _ = c.emit(pack_abc(.SetFnName, vr, kr, 0))
                         let _ = c.emit(pack_abc(.DefineMethod, dst, kr, vr))
                     } else {
-                        c.compile_expr(mut rt, p.value, vr)
-                        if prog.node(p.value) is .FunctionExpr(fg) {
-                            if fg.name.is_empty() {
-                                let _ = c.emit(pack_abc(.SetFnName, vr, kr, 0))
+                        if prog.node(p.value) is .ClassExpr(cd) {
+                            if cd.name.is_empty() {
+                                if p.value >= 65000 || c.class_captures_local(prog, p.value) {
+                                    c.abort("class expr captures local")
+                                    return
+                                }
+                                let _ = c.emit(pack_abc(.Mov, vr, kr, 0))
+                                let _ = c.emit(pack_abx(.EvalClass, vr, p.value))
+                            } else {
+                                c.compile_expr(mut rt, p.value, vr)
+                            }
+                        } else {
+                            c.compile_expr(mut rt, p.value, vr)
+                            if prog.node(p.value) is .FunctionExpr(fg) {
+                                if fg.name.is_empty() {
+                                    let _ = c.emit(pack_abc(.SetFnName, vr, kr, 0))
+                                }
                             }
                         }
                         let _ = c.emit(pack_abc(.DefineOwnElem, dst, kr, vr))
@@ -1052,6 +1094,21 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
         },
         .FunctionExpr(g) => {
             c.compile_subfn(mut rt, id, g, dst)
+        },
+        .NewTarget => {
+            if c.chunk.arrow || c.is_script {
+                c.abort("new.target in arrow/script")
+                return
+            }
+            let _ = c.emit(pack_abc(.NewTarget, dst, 0, 0))
+        },
+        .ClassExpr(_) => {
+            if id >= 65000 || c.class_captures_local(prog, id) {
+                c.abort("class expr captures local")
+                return
+            }
+            let _ = c.emit(pack_abc(.LoadUndef, dst, 0, 0))
+            let _ = c.emit(pack_abx(.EvalClass, dst, id))
         },
         .Unary { op, arg } => {
             if op == "typeof" {
@@ -1688,6 +1745,23 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
         .Try { block, catch_param, catch_body, finally_body } => {
             c.compile_try(mut rt, block, catch_param, catch_body, finally_body)
         },
+        .ClassDecl(cd) => {
+            if id >= 65000 || c.class_captures_local(prog, id) {
+                c.abort("class decl captures local")
+                return
+            }
+            let r = c.alloc_temp()
+            let _ = c.emit(pack_abc(.LoadUndef, r, 0, 0))
+            let _ = c.emit(pack_abx(.EvalClass, r, id))
+            if c.find_local(cd.name) is .Some(ls) {
+                c.emit_store_local(ls, r, true)
+            } else if c.is_script && c.scope_depth == 0 {
+                let gi = c.add_global_ic(cd.name)
+                let _ = c.emit(pack_abx(.InitGlobalLet, r, gi))
+            } else {
+                c.abort("missing class decl local")
+            }
+        },
         _ => c.abort("unsupported statement node"),
     }
     c.temp_top = saved_temp
@@ -1720,7 +1794,17 @@ priv fn Compiler.predeclare_block_lexicals(mut c: Compiler, prog: Program, stmts
             .Function(_) => {
                 if c.scope_depth > 0 { c.abort("block-scoped function"); return }
             },
-            .ClassDecl(_) => { c.abort("class decl"); return },
+            .ClassDecl(cd) => {
+                if !cd.name.is_empty() {
+                    let ls = c.declare_local(cd.name, true, true)
+                    if ls.cell_slot is .Some(cs) {
+                        let ur = c.alloc_temp()
+                        let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+                        let _ = c.emit(pack_abc(.NewCell, cs, ur, 1))
+                        c.temp_top = c.temp_top - 1
+                    }
+                }
+            },
             _ => {},
         }
     }
@@ -2590,13 +2674,7 @@ pub fn compile_script(mut rt: Rt, src: u32, stmts: Vec<u32>) -> Option<u32> {
     let info = ScanInfo {}
     for s in stmts {
         scan_node(prog, s, mut info)
-        match prog.node(s) {
-            .ClassDecl(_) => {
-                rt.vm_fallback_count = rt.vm_fallback_count + 1
-                return .None
-            },
-            _ => {},
-        }
+        let _ = s
     }
     if info.has_direct_eval {
         rt.vm_fallback_count = rt.vm_fallback_count + 1
