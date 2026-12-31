@@ -589,6 +589,234 @@ priv fn Compiler.compile_subfn_named(mut c: Compiler, mut rt: Rt, node_id: u32, 
     }
 }
 
+priv fn Compiler.compile_expr_named(mut c: Compiler, mut rt: Rt, id: u32, inferred_name: str, dst: u32) {
+    let prog = rt.progs[c.src.to_u64()]
+    if !inferred_name.is_empty() {
+        if prog.node(id) is .FunctionExpr(fg) {
+            if fg.name.is_empty() {
+                c.block_cost = c.block_cost + 1
+                c.compile_subfn_named(mut rt, id, fg, inferred_name, dst)
+                return
+            }
+        }
+    }
+    c.compile_expr(mut rt, id, dst)
+}
+
+/// Compiles a destructuring binding or assignment pattern against `val_reg`.
+/// `is_init` is true for let/const/param initialization, false for var/assignment.
+priv fn Compiler.compile_pattern(mut c: Compiler, mut rt: Rt, pat_id: u32, val_reg: u32, is_init: bool) {
+    if c.failed { return }
+    let prog = rt.progs[c.src.to_u64()]
+    match prog.node(pat_id) {
+        .PatIdent(name) | .Ident(name) => {
+            if is_init {
+                if c.find_local(name) is .Some(ls) {
+                    c.emit_store_local(ls, val_reg, true)
+                } else {
+                    c.abort("missing pattern local")
+                }
+            } else {
+                c.emit_store_ident(name, val_reg)
+            }
+        },
+        .Member { object, property, computed } => {
+            if is_init { c.abort("member in binding pattern"); return }
+            let saved = c.temp_top
+            let or = c.alloc_temp()
+            c.compile_expr(mut rt, object, or)
+            if computed {
+                let kr = c.alloc_temp()
+                c.compile_expr(mut rt, property, kr)
+                let _ = c.emit(pack_abc(.ToPropKey, kr, or, kr))
+                let _ = c.emit(pack_abc(.SetElem, or, kr, val_reg))
+            } else if prog.node(property) is .Ident(pk) {
+                let sic = c.add_ic(pk)
+                let _ = c.emit(pack_abc(.SetProp, or, val_reg, sic))
+            } else {
+                c.abort("non-ident member in pattern")
+            }
+            c.temp_top = saved
+        },
+        .PatArray(elems) => {
+            let saved = c.temp_top
+            let _ = c.emit(pack_abc(.ForOfInit, 0, val_reg, 0))
+            c.iter_depth = c.iter_depth + 1
+            let has_rest = false
+            for e in elems {
+                match e {
+                    .None => {
+                        let hole = c.alloc_temp()
+                        let _ = c.emit(pack_abc(.ForOfNextOpt, hole, 0, 0))
+                        c.temp_top = saved
+                    },
+                    .Some(ae) => {
+                        if ae.rest {
+                            has_rest = true
+                            if !is_init && prog.node(ae.target) is .Member { object, property, computed } {
+                                let or = c.alloc_temp()
+                                c.compile_expr(mut rt, object, or)
+                                let kr: u32 = 0
+                                if computed {
+                                    kr = c.alloc_temp()
+                                    c.compile_expr(mut rt, property, kr)
+                                    let _ = c.emit(pack_abc(.ToPropKey, kr, or, kr))
+                                }
+                                let rr = c.alloc_temp()
+                                let _ = c.emit(pack_abc(.IterDrain, rr, 0, 0))
+                                c.iter_depth = c.iter_depth - 1
+                                if computed {
+                                    let _ = c.emit(pack_abc(.SetElem, or, kr, rr))
+                                } else if prog.node(property) is .Ident(pk) {
+                                    let sic = c.add_ic(pk)
+                                    let _ = c.emit(pack_abc(.SetProp, or, rr, sic))
+                                } else {
+                                    c.abort("non-ident member in array rest")
+                                }
+                            } else {
+                                let rr = c.alloc_temp()
+                                let _ = c.emit(pack_abc(.IterDrain, rr, 0, 0))
+                                c.iter_depth = c.iter_depth - 1
+                                c.compile_pattern(mut rt, ae.target, rr, is_init)
+                            }
+                            c.temp_top = saved
+                        } else {
+                            // Spec: if target is a Member, evaluate LHS reference BEFORE iterator.next().
+                            let is_mem = !is_init && prog.node(ae.target) is .Member { .. }
+                            if is_mem {
+                                if prog.node(ae.target) is .Member { object, property, computed } {
+                                    let or = c.alloc_temp()
+                                    c.compile_expr(mut rt, object, or)
+                                    let kr: u32 = 0
+                                    if computed {
+                                        kr = c.alloc_temp()
+                                        c.compile_expr(mut rt, property, kr)
+                                        let _ = c.emit(pack_abc(.ToPropKey, kr, or, kr))
+                                    }
+                                    let ev = c.alloc_temp()
+                                    let _ = c.emit(pack_abc(.ForOfNextOpt, ev, 0, 0))
+                                    if ae.default is .Some(def_id) {
+                                        let j = c.emit(pack_abx(.JumpIfNotUndef, ev, 0))
+                                        c.compile_expr(mut rt, def_id, ev)
+                                        c.patch_bx(j, c.chunk.code.len().to_u32())
+                                    }
+                                    if computed {
+                                        let _ = c.emit(pack_abc(.SetElem, or, kr, ev))
+                                    } else if prog.node(property) is .Ident(pk) {
+                                        let sic = c.add_ic(pk)
+                                        let _ = c.emit(pack_abc(.SetProp, or, ev, sic))
+                                    } else {
+                                        c.abort("non-ident member in array pattern")
+                                    }
+                                }
+                                c.temp_top = saved
+                            } else {
+                                let ev = c.alloc_temp()
+                                let _ = c.emit(pack_abc(.ForOfNextOpt, ev, 0, 0))
+                                if ae.default is .Some(def_id) {
+                                    let j = c.emit(pack_abx(.JumpIfNotUndef, ev, 0))
+                                    let dname = match prog.node(ae.target) {
+                                        .PatIdent(n) | .Ident(n) => n,
+                                        _ => "",
+                                    }
+                                    c.compile_expr_named(mut rt, def_id, dname, ev)
+                                    c.patch_bx(j, c.chunk.code.len().to_u32())
+                                }
+                                c.compile_pattern(mut rt, ae.target, ev, is_init)
+                                c.temp_top = saved
+                            }
+                        }
+                    },
+                }
+            }
+            if !has_rest {
+                let _ = c.emit(pack_abc(.ForOfClose, 0, 0, 0))
+                c.iter_depth = c.iter_depth - 1
+            }
+            c.temp_top = saved
+        },
+        .PatObject(elems) => {
+            let saved = c.temp_top
+            let _ = c.emit(pack_abc(.RequireObj, val_reg, 0, 0))
+            let has_rest = false
+            for e in elems { if e.rest { has_rest = true } }
+            let excl_reg: u32 = 0
+            if has_rest {
+                excl_reg = c.alloc_temp()
+                let _ = c.emit(pack_abc(.NewArray, excl_reg, 0, 0))
+            }
+            let inner_saved = c.temp_top
+            for e in elems {
+                if e.rest {
+                    let rr = c.alloc_temp()
+                    let _ = c.emit(pack_abc(.CopyDataProps, rr, val_reg, excl_reg))
+                    c.compile_pattern(mut rt, e.target, rr, is_init)
+                    c.temp_top = inner_saved
+                } else {
+                    let ev = c.alloc_temp()
+                    if e.computed {
+                        let kr = c.alloc_temp()
+                        c.compile_expr(mut rt, e.key_expr, kr)
+                        let _ = c.emit(pack_abc(.ToPropKey, kr, val_reg, kr))
+                        if has_rest { let _ = c.emit(pack_abc(.ArrayPush, excl_reg, kr, 0)) }
+                        let _ = c.emit(pack_abc(.GetElem, ev, val_reg, kr))
+                    } else {
+                        if has_rest {
+                            let kv = rt.intern(e.key)
+                            let ci = c.add_const(kv)
+                            let kr = c.alloc_temp()
+                            let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                            let _ = c.emit(pack_abc(.ArrayPush, excl_reg, kr, 0))
+                        }
+                        let ic = c.add_ic(e.key)
+                        let _ = c.emit(pack_abc(.GetProp, ev, val_reg, ic))
+                    }
+                    let is_mem_def = e.default is .Some(_) && prog.node(e.target) is .Member { .. }
+                    if is_mem_def {
+                        if prog.node(e.target) is .Member { object, property, computed } {
+                            let or = c.alloc_temp()
+                            c.compile_expr(mut rt, object, or)
+                            let kr: u32 = 0
+                            if computed {
+                                kr = c.alloc_temp()
+                                c.compile_expr(mut rt, property, kr)
+                                let _ = c.emit(pack_abc(.ToPropKey, kr, or, kr))
+                            }
+                            if e.default is .Some(def_id) {
+                                let j = c.emit(pack_abx(.JumpIfNotUndef, ev, 0))
+                                c.compile_expr(mut rt, def_id, ev)
+                                c.patch_bx(j, c.chunk.code.len().to_u32())
+                            }
+                            if computed {
+                                let _ = c.emit(pack_abc(.SetElem, or, kr, ev))
+                            } else if prog.node(property) is .Ident(pk) {
+                                let sic = c.add_ic(pk)
+                                let _ = c.emit(pack_abc(.SetProp, or, ev, sic))
+                            } else {
+                                c.abort("non-ident member in obj pattern")
+                            }
+                        }
+                    } else {
+                        if e.default is .Some(def_id) {
+                            let j = c.emit(pack_abx(.JumpIfNotUndef, ev, 0))
+                            let dname = match prog.node(e.target) {
+                                .PatIdent(n) | .Ident(n) => n,
+                                _ => "",
+                            }
+                            c.compile_expr_named(mut rt, def_id, dname, ev)
+                            c.patch_bx(j, c.chunk.code.len().to_u32())
+                        }
+                        c.compile_pattern(mut rt, e.target, ev, is_init)
+                    }
+                    c.temp_top = inner_saved
+                }
+            }
+            c.temp_top = saved
+        },
+        _ => c.abort("unsupported pattern node"),
+    }
+}
+
 priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
     if c.failed { return }
     c.block_cost = c.block_cost + 1
@@ -621,33 +849,80 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
         .Ident(name) => {
             c.emit_load_ident(name, dst)
         },
+        .RegExp { pattern, flags } => {
+            let pi = c.add_name(pattern)
+            let fi = c.add_name(flags)
+            let _ = c.emit(pack_abc(.NewRegExp, dst, pi, fi))
+        },
         .Template { quasis, exprs } => {
-            if exprs.len() == 0 && quasis.len() == 1 {
-                let sv = rt.intern(quasis[0])
+            if quasis.len() == 0 {
+                let sv = rt.intern("")
                 let ci = c.add_const(sv)
                 let _ = c.emit(pack_abx(.LoadConst, dst, ci))
             } else {
-                c.abort("template literal with expressions")
+                let sv0 = rt.intern(quasis[0])
+                let ci0 = c.add_const(sv0)
+                let _ = c.emit(pack_abx(.LoadConst, dst, ci0))
+                let saved = c.temp_top
+                for i in 0..exprs.len() {
+                    let er = c.alloc_temp()
+                    c.compile_expr(mut rt, exprs[i], er)
+                    let _ = c.emit(pack_abc(.ToStr, er, er, 0))
+                    let _ = c.emit(pack_abc(.Add, dst, dst, er))
+                    if i + 1 < quasis.len() && !quasis[i + 1].is_empty() {
+                        let qv = rt.intern(quasis[i + 1])
+                        let qci = c.add_const(qv)
+                        let _ = c.emit(pack_abx(.LoadConst, er, qci))
+                        let _ = c.emit(pack_abc(.Add, dst, dst, er))
+                    }
+                    c.temp_top = saved
+                }
             }
         },
         .Array(elems) => {
+            let simple = elems.len() <= 200
             for e in elems {
-                if e is .None { c.abort("sparse array literal"); return }
+                if e is .None { simple = false; break }
                 if e is .Some(x) {
-                    if prog.node(x) is .Spread(_) { c.abort("array spread"); return }
+                    if prog.node(x) is .Spread(_) { simple = false; break }
                 }
             }
-            if elems.len() > 200 { c.abort("large array literal"); return }
-            let saved = c.temp_top
-            let start = c.temp_top
-            for e in elems {
-                if e is .Some(x) {
-                    let r = c.alloc_temp()
-                    c.compile_expr(mut rt, x, r)
+            if simple {
+                let saved = c.temp_top
+                let start = c.temp_top
+                for e in elems {
+                    if e is .Some(x) {
+                        let r = c.alloc_temp()
+                        c.compile_expr(mut rt, x, r)
+                    }
+                }
+                let _ = c.emit(pack_abc(.NewArray, dst, start, elems.len().to_u32()))
+                c.temp_top = saved
+            } else {
+                let _ = c.emit(pack_abc(.NewArray, dst, 0, 0))
+                let saved = c.temp_top
+                for e in elems {
+                    match e {
+                        .None => {
+                            let _ = c.emit(pack_abc(.ArrayPushHole, dst, 0, 0))
+                        },
+                        .Some(x) => {
+                            let r = c.alloc_temp()
+                            match prog.node(x) {
+                                .Spread(inner) => {
+                                    c.compile_expr(mut rt, inner, r)
+                                    let _ = c.emit(pack_abc(.ArraySpread, dst, r, 0))
+                                },
+                                _ => {
+                                    c.compile_expr(mut rt, x, r)
+                                    let _ = c.emit(pack_abc(.ArrayPush, dst, r, 0))
+                                },
+                            }
+                            c.temp_top = saved
+                        },
+                    }
                 }
             }
-            let _ = c.emit(pack_abc(.NewArray, dst, start, elems.len().to_u32()))
-            c.temp_top = saved
         },
         .Object(props) => {
             let _ = c.emit(pack_abc(.NewObject, dst, 0, 0))
@@ -840,10 +1115,57 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             c.temp_top = saved
         },
         .Call { callee, args } => {
+            let has_spread = args.len() > 100
             for a in args {
-                if prog.node(a) is .Spread(_) { c.abort("call spread"); return }
+                if prog.node(a) is .Spread(_) { has_spread = true; break }
             }
-            if args.len() > 100 { c.abort("too many call args"); return }
+            if has_spread {
+                let saved = c.temp_top
+                let base = c.alloc_temp()
+                let fn_reg = c.alloc_temp()
+                match prog.node(callee) {
+                    .Member { object, property, computed } => {
+                        c.compile_expr(mut rt, object, base)
+                        if computed {
+                            let kr = c.alloc_temp()
+                            c.compile_expr(mut rt, property, kr)
+                            let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                            c.temp_top = fn_reg + 1
+                        } else if prog.node(property) is .Ident(pk) {
+                            let ic = c.add_ic(pk)
+                            let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
+                        } else {
+                            c.abort("non-ident spread method call")
+                            return
+                        }
+                    },
+                    _ => {
+                        let _ = c.emit(pack_abc(.LoadUndef, base, 0, 0))
+                        c.compile_expr(mut rt, callee, fn_reg)
+                    },
+                }
+                let arr_reg = c.alloc_temp()
+                let _ = c.emit(pack_abc(.NewArray, arr_reg, 0, 0))
+                let arg_saved = c.temp_top
+                for a in args {
+                    let ar = c.alloc_temp()
+                    match prog.node(a) {
+                        .Spread(inner) => {
+                            c.compile_expr(mut rt, inner, ar)
+                            let _ = c.emit(pack_abc(.ArraySpread, arr_reg, ar, 0))
+                        },
+                        _ => {
+                            c.compile_expr(mut rt, a, ar)
+                            let _ = c.emit(pack_abc(.ArrayPush, arr_reg, ar, 0))
+                        },
+                    }
+                    c.temp_top = arg_saved
+                }
+                c.flush_charge()
+                let _ = c.emit(pack_abc(.CallSpread, dst, base, arr_reg))
+                c.temp_top = saved
+                return
+            }
             let saved = c.temp_top
             match prog.node(callee) {
                 .Member { object, property, computed } => {
@@ -884,10 +1206,36 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             c.temp_top = saved
         },
         .New { callee, args } => {
+            let has_spread = args.len() > 100
             for a in args {
-                if prog.node(a) is .Spread(_) { c.abort("new spread"); return }
+                if prog.node(a) is .Spread(_) { has_spread = true; break }
             }
-            if args.len() > 100 { c.abort("too many new args"); return }
+            if has_spread {
+                let saved = c.temp_top
+                let fn_reg = c.alloc_temp()
+                c.compile_expr(mut rt, callee, fn_reg)
+                let arr_reg = c.alloc_temp()
+                let _ = c.emit(pack_abc(.NewArray, arr_reg, 0, 0))
+                let arg_saved = c.temp_top
+                for a in args {
+                    let ar = c.alloc_temp()
+                    match prog.node(a) {
+                        .Spread(inner) => {
+                            c.compile_expr(mut rt, inner, ar)
+                            let _ = c.emit(pack_abc(.ArraySpread, arr_reg, ar, 0))
+                        },
+                        _ => {
+                            c.compile_expr(mut rt, a, ar)
+                            let _ = c.emit(pack_abc(.ArrayPush, arr_reg, ar, 0))
+                        },
+                    }
+                    c.temp_top = arg_saved
+                }
+                c.flush_charge()
+                let _ = c.emit(pack_abc(.ConstructSpread, dst, fn_reg, arr_reg))
+                c.temp_top = saved
+                return
+            }
             let saved = c.temp_top
             let base = c.alloc_temp()
             c.compile_expr(mut rt, callee, base)
@@ -995,13 +1343,54 @@ priv fn compound_op(op: str) -> Option<VmOp> {
 priv fn Compiler.compile_assign(mut c: Compiler, mut rt: Rt, op: str, target: u32, value: u32, dst: u32) {
     let prog = rt.progs[c.src.to_u64()]
     if op == "&&=" || op == "||=" || op == "??=" {
-        c.abort("logical assignment")
+        let jop = if op == "&&=" { VmOp.JumpIfFalse } else if op == "||=" { VmOp.JumpIfTrue } else { VmOp.JumpIfNotNullish }
+        match prog.node(target) {
+            .Ident(name) => {
+                c.emit_load_ident(name, dst)
+                let j = c.emit(pack_abx(jop, dst, 0))
+                c.compile_expr_named(mut rt, value, name, dst)
+                c.emit_store_ident(name, dst)
+                c.patch_bx(j, c.chunk.code.len().to_u32())
+            },
+            .Member { object, property, computed } => {
+                let saved = c.temp_top
+                let or = c.alloc_temp()
+                c.compile_expr(mut rt, object, or)
+                if computed {
+                    let kr = c.alloc_temp()
+                    c.compile_expr(mut rt, property, kr)
+                    let _ = c.emit(pack_abc(.ToPropKey, kr, or, kr))
+                    let _ = c.emit(pack_abc(.GetElem, dst, or, kr))
+                    let j = c.emit(pack_abx(jop, dst, 0))
+                    c.compile_expr(mut rt, value, dst)
+                    let _ = c.emit(pack_abc(.SetElem, or, kr, dst))
+                    c.patch_bx(j, c.chunk.code.len().to_u32())
+                } else if prog.node(property) is .Ident(pk) {
+                    let gic = c.add_ic(pk)
+                    let sic = c.add_ic(pk)
+                    let _ = c.emit(pack_abc(.GetProp, dst, or, gic))
+                    let j = c.emit(pack_abx(jop, dst, 0))
+                    c.compile_expr(mut rt, value, dst)
+                    let _ = c.emit(pack_abc(.SetProp, or, dst, sic))
+                    c.patch_bx(j, c.chunk.code.len().to_u32())
+                } else {
+                    c.abort("logical assign non-ident member")
+                }
+                c.temp_top = saved
+            },
+            _ => c.abort("logical assign unsupported target"),
+        }
         return
     }
     match prog.node(target) {
+        .PatArray(_) | .PatObject(_) => {
+            if op != "=" { c.abort("compound destructuring assign"); return }
+            c.compile_expr(mut rt, value, dst)
+            c.compile_pattern(mut rt, target, dst, false)
+        },
         .Ident(name) => {
             if op == "=" {
-                c.compile_expr(mut rt, value, dst)
+                c.compile_expr_named(mut rt, value, name, dst)
                 c.emit_store_ident(name, dst)
             } else if compound_op(op) is .Some(bo) {
                 let saved = c.temp_top
@@ -1095,13 +1484,16 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
         .VarDecl { kind, decls } => {
             for d in decls {
                 if d.name.is_empty() {
-                    c.abort("destructuring decl")
-                    return
-                }
-                if kind == .Var {
                     if d.init is .Some(e) {
                         let r = c.alloc_temp()
                         c.compile_expr(mut rt, e, r)
+                        c.compile_pattern(mut rt, d.target, r, kind != .Var)
+                        c.temp_top = saved_temp
+                    }
+                } else if kind == .Var {
+                    if d.init is .Some(e) {
+                        let r = c.alloc_temp()
+                        c.compile_expr_named(mut rt, e, d.name, r)
                         c.emit_store_ident(d.name, r)
                         c.temp_top = saved_temp
                     }
@@ -1109,7 +1501,7 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
                     // let / const already pre-declared in this block scope
                     let r = c.alloc_temp()
                     if d.init is .Some(e) {
-                        c.compile_expr(mut rt, e, r)
+                        c.compile_expr_named(mut rt, e, d.name, r)
                     } else {
                         let _ = c.emit(pack_abc(.LoadUndef, r, 0, 0))
                     }
@@ -1214,14 +1606,20 @@ priv fn Compiler.predeclare_block_lexicals(mut c: Compiler, prog: Program, stmts
             .VarDecl { kind, decls } => {
                 if kind == .Let || kind == .Const {
                     for d in decls {
-                        if d.name.is_empty() { c.abort("destructuring lexical"); return }
-                        let ls = c.declare_local(d.name, kind == .Let, true)
-                        if ls.cell_slot is .Some(cs) {
-                            let ur = c.alloc_temp()
-                            let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
-                            // NewCell with c=1 creates an uninitialized (TDZ) cell!
-                            let _ = c.emit(pack_abc(.NewCell, cs, ur, 1))
-                            c.temp_top = c.temp_top - 1
+                        let bnames: Vec<str> = []
+                        if d.name.is_empty() {
+                            pattern_bound_names(prog, d.target, mut bnames)
+                        } else {
+                            bnames.push(d.name.clone())
+                        }
+                        for bn in bnames {
+                            let ls = c.declare_local(bn, kind == .Let, true)
+                            if ls.cell_slot is .Some(cs) {
+                                let ur = c.alloc_temp()
+                                let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+                                let _ = c.emit(pack_abc(.NewCell, cs, ur, 1))
+                                c.temp_top = c.temp_top - 1
+                            }
                         }
                     }
                 }
@@ -1629,52 +2027,148 @@ priv fn Compiler.compile_try(mut c: Compiler, mut rt: Rt, block: u32, catch_para
 priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: bool, enclosing_caps: Vec<EnclosingCap>) -> Option<(u32, Vec<UpvalCapture>)> {
     if g.is_generator || g.is_async { return .None }
     let prog = rt.progs[src.to_u64()]
-    // Check params: Stage 1 supports simple PatIdent parameters without defaults/rest/duplicates.
-    let param_names: Vec<str> = []
+    // Inspect parameters: simple, default, rest, and destructuring patterns.
+    let all_simple = true
+    let has_default = false
+    let has_rest = false
+    let param_len: u32 = 0
+    let len_done = false
+    let all_param_names: Vec<str> = []
     for p in g.params {
-        if p.rest || p.default is .Some(_) { return .None }
-        match prog.node(p.pattern) {
-            .PatIdent(n) => {
-                for prev in param_names {
-                    if prev == n { return .None }
-                }
-                param_names.push(n.clone())
-            },
-            _ => return .None,
+        if p.rest || p.default is .Some(_) {
+            all_simple = false
+            len_done = true
+        }
+        if !len_done { param_len = param_len + 1 }
+        if p.default is .Some(_) { has_default = true }
+        if p.rest { has_rest = true }
+        let pnames: Vec<str> = []
+        pattern_bound_names(prog, p.pattern, mut pnames)
+        if !(prog.node(p.pattern) is .PatIdent(_)) { all_simple = false }
+        for pn in pnames {
+            for prev in all_param_names {
+                if prev == pn { return .None }
+            }
+            all_param_names.push(pn.clone())
         }
     }
     let scan = scan_func(prog, g.params, g.body)
     if scan.has_direct_eval { return .None }
     // JS Engine review decision #5:
-    // Skip arguments only if !arrow, no 'arguments' in body/params/nested arrows, no direct eval.
-    // If sloppy mode mentions 'arguments', fall back so arguments.blood handles mapped arguments.
     let needs_args = !g.arrow && scan.mentions_arguments
-    if needs_args && !strict { return .None }
+    if needs_args && (!strict || has_default) { return .None }
+
+    // If any parameter has a default, fall back only if a default references a
+    // body-declared var/function (separate param scope shadowing edge case).
+    if has_default && !g.expression_body {
+        let bstmts: Vec<u32> = match prog.node(g.body) { .Block(s) => s, _ => [g.body] }
+        let bvars: Vec<str> = []
+        collect_vars(prog, bstmts, mut bvars)
+        for s in bstmts {
+            if prog.node(s) is .Function(fg) {
+                if !fg.name.is_empty() { bvars.push(fg.name.clone()) }
+            }
+        }
+        let def_refs = Map.new<str, bool>()
+        for p in g.params {
+            if p.default is .Some(d) { collect_nested_refs(prog, d, true, mut def_refs) }
+        }
+        for bv in bvars {
+            if def_refs.contains(bv) { return .None }
+        }
+    }
 
     let c = Compiler { src, enclosing_caps: enclosing_caps.clone() }
     c.chunk.strict = strict
     c.chunk.arrow = g.arrow
     c.chunk.source = src
     c.chunk.name = g.name.clone()
-    c.chunk.n_params = param_names.len().to_u32()
+    c.chunk.param_len = param_len
     c.chunk.needs_arguments = needs_args
 
-    // Collect identifiers referenced by nested functions/arrows so we know what to box in cells.
+    // Collect identifiers referenced by nested functions/arrows (including inside param defaults).
+    for p in g.params {
+        if p.default is .Some(d) { collect_nested_refs(prog, d, false, mut c.nested_refs) }
+    }
     collect_nested_refs(prog, g.body, false, mut c.nested_refs)
 
-    // Reserve regs 0..n_params for parameters.
-    c.local_top = param_names.len().to_u32()
-    c.temp_top = c.local_top
-    c.max_regs = c.local_top
-    for i in 0..param_names.len() {
-        let pn = param_names[i]
-        if c.nested_refs.contains(pn) {
-            let cs = c.chunk.n_local_cells
-            c.chunk.n_local_cells = cs + 1
-            c.chunk.captured_params.push((i.to_u32(), cs))
-            c.locals.push(LocalSlot { name: pn.clone(), reg: i.to_u32(), cell_slot: .Some(cs), mutable: true, is_tdz: false, depth: 0 })
-        } else {
-            c.locals.push(LocalSlot { name: pn.clone(), reg: i.to_u32(), cell_slot: .None, mutable: true, is_tdz: false, depth: 0 })
+    if all_simple {
+        c.chunk.n_params = g.params.len().to_u32()
+        c.local_top = g.params.len().to_u32()
+        c.temp_top = c.local_top
+        c.max_regs = c.local_top
+        for i in 0..all_param_names.len() {
+            let pn = all_param_names[i]
+            if c.nested_refs.contains(pn) {
+                let cs = c.chunk.n_local_cells
+                c.chunk.n_local_cells = cs + 1
+                c.chunk.captured_params.push((i.to_u32(), cs))
+                c.locals.push(LocalSlot { name: pn.clone(), reg: i.to_u32(), cell_slot: .Some(cs), mutable: true, is_tdz: false, depth: 0 })
+            } else {
+                c.locals.push(LocalSlot { name: pn.clone(), reg: i.to_u32(), cell_slot: .None, mutable: true, is_tdz: false, depth: 0 })
+            }
+        }
+    } else {
+        // Complex params (defaults, rest, destructuring):
+        // Incoming positional args go into raw regs 0..n_raw; rest array goes into rest_reg.
+        let n_raw: u32 = 0
+        for p in g.params {
+            if !p.rest { n_raw = n_raw + 1 }
+        }
+        c.chunk.n_params = n_raw
+        c.local_top = n_raw
+        let rest_reg: u32 = 0
+        if has_rest {
+            rest_reg = c.local_top
+            c.local_top = c.local_top + 1
+            c.chunk.has_rest = true
+            c.chunk.rest_reg = rest_reg
+            c.chunk.rest_start = n_raw
+        }
+        c.temp_top = c.local_top
+        c.max_regs = c.local_top
+        // Pre-declare all parameter-bound names as TDZ if defaults exist (so f(a=b, b=1) throws ReferenceError!)
+        for pn in all_param_names {
+            let ls = c.declare_local(pn, true, has_default)
+            if ls.cell_slot is .Some(cs) {
+                let ur = c.alloc_temp()
+                let _ = c.emit(pack_abc(.LoadUndef, ur, 0, 0))
+                let _ = c.emit(pack_abc(.NewCell, cs, ur, if has_default { 1 } else { 0 }))
+                c.temp_top = c.temp_top - 1
+            }
+        }
+        // Eagerly capture enclosing upvalues needed by param defaults or nested fns
+        let ec_pre: Vec<str> = []
+        for ec in c.enclosing_caps { ec_pre.push(ec.name.clone()) }
+        for ename in ec_pre {
+            if c.nested_refs.contains(ename) && c.find_local(ename) is .None {
+                let _ = c.find_or_add_upval(ename)
+            }
+        }
+        // Declare strict-mode unmapped 'arguments' before param defaults/patterns can read it
+        if needs_args && c.find_local("arguments") is .None {
+            let ls = c.declare_local("arguments", true, false)
+            if ls.cell_slot is .Some(cs) {
+                c.chunk.arguments_cell = .Some(cs)
+            } else {
+                c.chunk.arguments_reg = ls.reg
+            }
+        }
+        // Bind each parameter in left-to-right order
+        let raw_idx: u32 = 0
+        for p in g.params {
+            let src_reg = if p.rest { rest_reg } else { let r = raw_idx; raw_idx = raw_idx + 1; r }
+            if p.default is .Some(def_id) {
+                let j = c.emit(pack_abx(.JumpIfNotUndef, src_reg, 0))
+                let dname = match prog.node(p.pattern) {
+                    .PatIdent(n) => n,
+                    _ => "",
+                }
+                c.compile_expr_named(mut rt, def_id, dname, src_reg)
+                c.patch_bx(j, c.chunk.code.len().to_u32())
+            }
+            c.compile_pattern(mut rt, p.pattern, src_reg, true)
+            c.temp_top = c.local_top
         }
     }
 

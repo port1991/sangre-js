@@ -81,6 +81,33 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
         },
     }
 
+    // Build rest parameter array if present
+    if it.rt.chunks[chunk_id.to_u64()].has_rest {
+        let rstart = it.rt.chunks[chunk_id.to_u64()].rest_start.to_u64()
+        let rreg = it.rt.chunks[chunk_id.to_u64()].rest_reg.to_u64()
+        let rarr = it.new_array(mut host)
+        let rlen: u64 = 0
+        if argc > rstart {
+            rlen = argc - rstart
+            match args_vec {
+                .Some(av) => {
+                    for i in 0..rlen {
+                        let k = if i < it.rt.small_index_keys.len() { it.rt.small_index_keys[i].clone() } else { let s = ""; std.text.push_u64(mut s, i); s }
+                        it.rt.put_own(rarr, k, av[rstart + i])
+                    }
+                },
+                .None => {
+                    for i in 0..rlen {
+                        let k = if i < it.rt.small_index_keys.len() { it.rt.small_index_keys[i].clone() } else { let s = ""; std.text.push_u64(mut s, i); s }
+                        it.rt.put_own(rarr, k, it.rt.vm_regs[args_start + rstart + i])
+                    }
+                },
+            }
+        }
+        it.set_array_length(mut host, rarr, rlen)
+        it.rt.vm_regs[base + rreg] = .Obj(rarr)
+    }
+
     // Allocate local closure cells
     let local_cells: Vec<u32> = []
     for _ in 0..n_cells.to_u64() { local_cells.push(0) }
@@ -359,6 +386,18 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         if op == 66 { // JumpIfNullish
             let v = it.rt.vm_regs[base + a]
             if v is .Undefined || v is .Null {
+                it.rt.vm_frames[top].pc = bx.to_u32()
+            }
+            continue
+        }
+        if op == 93 { // JumpIfUndef
+            if it.rt.vm_regs[base + a] is .Undefined {
+                it.rt.vm_frames[top].pc = bx.to_u32()
+            }
+            continue
+        }
+        if op == 94 { // JumpIfNotUndef
+            if !(it.rt.vm_regs[base + a] is .Undefined) {
                 it.rt.vm_frames[top].pc = bx.to_u32()
             }
             continue
@@ -795,8 +834,8 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 code: .Some(sf.chunk_id),
                 upval_id,
             }))
-            let n_params = it.rt.chunks[sf.chunk_id.to_u64()].n_params
-            it.rt.define(fo, "length", Property { value: .Num(n_params.to_f64()), writable: false, enumerable: false, configurable: true })
+            let plen = it.rt.chunks[sf.chunk_id.to_u64()].param_len
+            it.rt.define(fo, "length", Property { value: .Num(plen.to_f64()), writable: false, enumerable: false, configurable: true })
             let name_v = it.rt.intern(sf.name)
             it.rt.define(fo, "name", Property { value: name_v, writable: false, enumerable: false, configurable: true })
             if !sf.arrow {
@@ -1053,6 +1092,180 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 .Str(s) => it.rt.intern(s),
                 .Sym(sid) => .Sym(sid),
             }
+        },
+        82 => { // ToStr (a=dst, b=src)
+            let s = it.to_string(mut host, it.rt.vm_regs[base + b])?
+            it.rt.vm_regs[base + a] = it.rt.intern(s)
+        },
+        83 => { // NewRegExp (a=dst, b=pattern_name_idx, c=flags_name_idx)
+            let pat = it.rt.chunks[cid].names[b].clone()
+            let flg = it.rt.chunks[cid].names[c].clone()
+            let ro = it.re_create(mut host, pat, flg)?
+            it.rt.vm_regs[base + a] = .Obj(ro)
+        },
+        84 => { // ArrayPush (a=arr_reg, b=val_reg)
+            if it.rt.vm_regs[base + a] is .Obj(arr) {
+                let len = it.array_length(mut host, arr)
+                let k = if len < it.rt.small_index_keys.len() { it.rt.small_index_keys[len].clone() } else { let s = ""; std.text.push_u64(mut s, len); s }
+                it.rt.put_own(arr, k, it.rt.vm_regs[base + b])
+                it.set_array_length(mut host, arr, len + 1)
+            }
+        },
+        85 => { // ArrayPushHole (a=arr_reg)
+            if it.rt.vm_regs[base + a] is .Obj(arr) {
+                let len = it.array_length(mut host, arr)
+                it.set_array_length(mut host, arr, len + 1)
+            }
+        },
+        86 => { // ArraySpread (a=arr_reg, b=iterable_reg)
+            if it.rt.vm_regs[base + a] is .Obj(arr) {
+                let rec = it.get_iterator(mut host, it.rt.vm_regs[base + b])?
+                let len = it.array_length(mut host, arr)
+                loop {
+                    it.vm_charge(mut host, 1)?
+                    match it.iterator_step(mut host, mut rec)? {
+                        .None => break,
+                        .Some(ev) => {
+                            let k = if len < it.rt.small_index_keys.len() { it.rt.small_index_keys[len].clone() } else { let s = ""; std.text.push_u64(mut s, len); s }
+                            it.rt.put_own(arr, k, ev)
+                            len = len + 1
+                        },
+                    }
+                }
+                it.set_array_length(mut host, arr, len)
+            }
+        },
+        87 => { // CallSpread (a=dst, b=this_reg, b+1=callee_reg, c=args_arr_reg)
+            let this_v = it.rt.vm_regs[base + b]
+            let callee = it.rt.vm_regs[base + b + 1]
+            let args: Vec<Value> = []
+            if it.rt.vm_regs[base + c] is .Obj(arr) {
+                let len = it.array_length(mut host, arr)
+                for i in 0..len {
+                    let k = if i < it.rt.small_index_keys.len() { it.rt.small_index_keys[i].clone() } else { let s = ""; std.text.push_u64(mut s, i); s }
+                    args.push(it.get_property(mut host, .Obj(arr), k)?)
+                }
+            }
+            let rv = it.call_value(mut host, callee, this_v, args)?
+            it.rt.vm_regs[base + a] = rv
+        },
+        88 => { // ConstructSpread (a=dst, b=callee_reg, c=args_arr_reg)
+            let callee = it.rt.vm_regs[base + b]
+            let args: Vec<Value> = []
+            if it.rt.vm_regs[base + c] is .Obj(arr) {
+                let len = it.array_length(mut host, arr)
+                for i in 0..len {
+                    let k = if i < it.rt.small_index_keys.len() { it.rt.small_index_keys[i].clone() } else { let s = ""; std.text.push_u64(mut s, i); s }
+                    args.push(it.get_property(mut host, .Obj(arr), k)?)
+                }
+            }
+            let rv = it.construct(mut host, callee, args)?
+            it.rt.vm_regs[base + a] = rv
+        },
+        89 => { // RequireObj (a=val_reg)
+            let v = it.rt.vm_regs[base + a]
+            if v is .Undefined || v is .Null {
+                let d = it.describe(mut host, v)
+                let msg = "cannot destructure "
+                msg.push(d)
+                fail it.type_error(mut host, msg)
+            }
+        },
+        90 => { // ForOfNextOpt (a=dst_val_reg): advances top iterator without popping; sets active=false on done
+            let idx = it.rt.vm_iters.len() - 1
+            if !it.rt.vm_iters[idx].active {
+                it.rt.vm_regs[base + a] = .Undefined
+                return .None
+            }
+            if it.rt.vm_iters[idx].kind == 0 {
+                let o = it.rt.vm_iters[idx].obj
+                let pos = it.rt.vm_iters[idx].pos
+                let len = it.array_length(mut host, o)
+                if pos >= len {
+                    it.rt.vm_iters[idx].active = false
+                    it.rt.vm_regs[base + a] = .Undefined
+                    return .None
+                }
+                it.rt.vm_iters[idx].pos = pos + 1
+                let k = if pos < it.rt.small_index_keys.len() { it.rt.small_index_keys[pos].clone() } else { let s = ""; std.text.push_u64(mut s, pos); s }
+                it.rt.vm_regs[base + a] = it.get_property(mut host, .Obj(o), k)?
+            } else {
+                let rec = IteratorRecord { iter: it.rt.vm_iters[idx].obj, next_method: it.rt.vm_iters[idx].next_method }
+                it.rt.vm_iters[idx].active = false
+                match it.iterator_step(mut host, mut rec)? {
+                    .None => {
+                        it.rt.vm_regs[base + a] = .Undefined
+                    },
+                    .Some(val) => {
+                        it.rt.vm_iters[idx].active = true
+                        it.rt.vm_regs[base + a] = val
+                    },
+                }
+            }
+        },
+        91 => { // IterDrain (a=dst_arr_reg): drains remaining elements of top iterator into a new Array and pops it
+            let idx = it.rt.vm_iters.len() - 1
+            let vi = it.rt.vm_iters[idx]
+            let arr = it.new_array(mut host)
+            let alen: u64 = 0
+            if vi.active {
+                if vi.kind == 0 {
+                    let pos = vi.pos
+                    let len = it.array_length(mut host, vi.obj)
+                    while pos < len {
+                        it.vm_charge(mut host, 1)?
+                        let sk = if pos < it.rt.small_index_keys.len() { it.rt.small_index_keys[pos].clone() } else { let s = ""; std.text.push_u64(mut s, pos); s }
+                        let ev = it.get_property(mut host, .Obj(vi.obj), sk)?
+                        let dk = if alen < it.rt.small_index_keys.len() { it.rt.small_index_keys[alen].clone() } else { let s = ""; std.text.push_u64(mut s, alen); s }
+                        it.rt.put_own(arr, dk, ev)
+                        alen = alen + 1
+                        pos = pos + 1
+                    }
+                    it.rt.vm_iters[idx].active = false
+                } else {
+                    let rec = IteratorRecord { iter: vi.obj, next_method: vi.next_method }
+                    it.rt.vm_iters[idx].active = false
+                    loop {
+                        it.vm_charge(mut host, 1)?
+                        match it.iterator_step(mut host, mut rec)? {
+                            .None => break,
+                            .Some(ev) => {
+                                let dk = if alen < it.rt.small_index_keys.len() { it.rt.small_index_keys[alen].clone() } else { let s = ""; std.text.push_u64(mut s, alen); s }
+                                it.rt.put_own(arr, dk, ev)
+                                alen = alen + 1
+                            },
+                        }
+                    }
+                }
+            }
+            it.rt.vm_iters.truncate(idx)
+            it.set_array_length(mut host, arr, alen)
+            it.rt.vm_regs[base + a] = .Obj(arr)
+        },
+        92 => { // CopyDataProps (a=dst_obj_reg, b=src_reg, c=excl_arr_reg)
+            let src_v = it.rt.vm_regs[base + b]
+            let excl: Vec<PropKey> = []
+            if it.rt.vm_regs[base + c] is .Obj(earr) {
+                let elen = it.array_length(mut host, earr)
+                for i in 0..elen {
+                    let k = if i < it.rt.small_index_keys.len() { it.rt.small_index_keys[i].clone() } else { let s = ""; std.text.push_u64(mut s, i); s }
+                    let kv = it.get_property(mut host, .Obj(earr), k)?
+                    excl.push(it.to_key(mut host, kv)?)
+                }
+            }
+            let obj = it.rt.new_object(.Some(it.rt.object_proto))
+            let src = if src_v is .Obj(o) { o } else { it.box_primitive(mut host, src_v)? }
+            for k in it.rt.enumerable_keys(src) {
+                if excl.contains(.Str(k.clone())) { continue }
+                let v = it.get_property(mut host, src_v, k)?
+                it.rt.put_own(obj, k, v)
+            }
+            for sid in it.rt.enumerable_symbols(src) {
+                if excl.contains(.Sym(sid)) { continue }
+                let v = it.get_prop_key(mut host, src_v, .Sym(sid))?
+                it.rt.put_own_key(obj, .Sym(sid), v)
+            }
+            it.rt.vm_regs[base + a] = .Obj(obj)
         },
         80 => { // ForOfClose
             if it.rt.vm_iters.len() > 0 {

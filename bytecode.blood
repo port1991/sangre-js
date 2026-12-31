@@ -109,6 +109,20 @@ pub enum VmOp {
     ForOfInit,
     ForOfNext,
     ForOfClose,
+    // Stage 2: templates, regexp, spread, destructuring
+    ToStr,
+    NewRegExp,
+    ArrayPush,
+    ArrayPushHole,
+    ArraySpread,
+    CallSpread,
+    ConstructSpread,
+    RequireObj,
+    ForOfNextOpt,
+    IterDrain,
+    CopyDataProps,
+    JumpIfUndef,
+    JumpIfNotUndef,
     // Reserved for direct eval (docs/vm.md section 14)
     Eval,
 }
@@ -197,7 +211,20 @@ pub fn op_code(op: VmOp) -> u32 {
         .ForOfNext => 79,
         .ForOfClose => 80,
         .ToPropKey => 81,
-        .Eval => 82,
+        .ToStr => 82,
+        .NewRegExp => 83,
+        .ArrayPush => 84,
+        .ArrayPushHole => 85,
+        .ArraySpread => 86,
+        .CallSpread => 87,
+        .ConstructSpread => 88,
+        .RequireObj => 89,
+        .ForOfNextOpt => 90,
+        .IterDrain => 91,
+        .CopyDataProps => 92,
+        .JumpIfUndef => 93,
+        .JumpIfNotUndef => 94,
+        .Eval => 95,
     }
 }
 
@@ -285,7 +312,20 @@ pub fn op_name(code: u32) -> str {
         79 => "ForOfNext",
         80 => "ForOfClose",
         81 => "ToPropKey",
-        82 => "Eval",
+        82 => "ToStr",
+        83 => "NewRegExp",
+        84 => "ArrayPush",
+        85 => "ArrayPushHole",
+        86 => "ArraySpread",
+        87 => "CallSpread",
+        88 => "ConstructSpread",
+        89 => "RequireObj",
+        90 => "ForOfNextOpt",
+        91 => "IterDrain",
+        92 => "CopyDataProps",
+        93 => "JumpIfUndef",
+        94 => "JumpIfNotUndef",
+        95 => "Eval",
         _ => "Unknown",
     }
 }
@@ -401,8 +441,14 @@ pub struct Chunk {
     pub subfns: Vec<SubFnDesc> = [],
     /// Total register window size (params + locals + temps).
     pub n_regs: u32 = 0,
-    /// Number of formal parameters (placed in regs 0..n_params).
+    /// Number of formal parameters copied into regs 0..n_params.
     pub n_params: u32 = 0,
+    /// Function.length (params before first default or rest).
+    pub param_len: u32 = 0,
+    /// Rest parameter metadata (built into rest_reg by vm_push_frame).
+    pub has_rest: bool = false,
+    pub rest_reg: u32 = 0,
+    pub rest_start: u32 = 0,
     /// Number of local closure cells allocated in this frame.
     pub n_local_cells: u32 = 0,
     /// Number of captured upvalues expected by this function.

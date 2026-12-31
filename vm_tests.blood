@@ -373,3 +373,26 @@ test "vm + gc stress: corpus dom and click counter with mid-run safepoints" {
         assert failed == 0
     }
 }
+
+test "vm: stage 2A destructuring, default/rest params, templates, regexp, logical assign, spread" {
+    assert_tree_vm_same("
+        function f(a, b = 10, ...rest) {
+            return [a, b, rest.length, ...rest];
+        }
+        var [x, , y = 99, ...tail] = [1, 2, undefined, 4, 5];
+        var { p, q: r = 7, ...oRest } = { p: 3, s: 8, t: 9 };
+        var z = 0; z ||= 42; z &&= 12; z ??= 5;
+        var w = null; w ??= 77;
+        var tpl = `x=$${x},y=$${y},r=$${r},w=$${w}`;
+        var re = /foo(\\d+)/;
+        var m = re.exec('foo123');
+        var sparse = [1, , 3];
+        console.log(f(1, undefined, 2, 3).join(','), tail.join(','), p, r, oRest.s, oRest.t, z, tpl, m[1], sparse.length, 1 in sparse);
+    ")
+    assert_tree_vm_same("
+        function g({ a = 1, b: [c, d = 2] = [3] } = {}) { return a + c + d; }
+        var o = { v: 1 };
+        [o.v] = [55];
+        console.log(g(), g({ a: 10, b: [20, 30] }), o.v, Math.max(...[3, 9, 2]));
+    ")
+}
