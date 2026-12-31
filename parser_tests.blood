@@ -116,3 +116,9 @@ test "parser exponentiation and coalescing restrictions" {
     assert perr("a ?? b && c") == "SyntaxError: cannot mix '??' with '||' or '&&' without parentheses at 1:12"
     assert sx("a ?? b | c") == "(program (expr (?? (id a) (| (id b) (id c)))))"
 }
+
+test "tagged templates and invalid escapes in untagged templates" {
+    assert perr(r#"`\unicode`"#) != "no error"
+    assert perr(r#"tag`\unicode`"#) == "no error"
+    assert perr(r#"tag`a${1}b`"#) == "no error"
+}

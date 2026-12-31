@@ -1,0 +1,156 @@
+namespace sangre_js
+
+// Tagged template literals (ECMA-262 13.3.11 and 13.2.8 GetTemplateObject).
+//
+// Each tagged template site gets one template object, cached for the life of
+// the realm. The cache is an array kept in private slot 0 of the global
+// object: private slots are traced by the collector and are not visible to
+// scripts. Entries are keyed by program:node in a parallel key array.
+
+priv const TEMPLATE_CACHE_SLOT: u32 = 0
+
+priv fn Interp.freeze_array(mut it: Interp, o: u32) {
+    let props = it.rt.objects[o.to_u64()].props.clone()
+    for i in 0..props.len() {
+        if !props[i].1.dead {
+            let p = props[i].1
+            p.writable = false
+            p.configurable = false
+            it.rt.define(o, props[i].0, p)
+        }
+    }
+    it.rt.objects[o.to_u64()].extensible = false
+}
+
+priv fn Interp.make_template_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, quasis: Vec<str>, raws: Vec<str>, invalid: Vec<bool>) -> Value {
+    let cooked = it.new_array(mut host)
+    let raw = it.new_array(mut host)
+    for i in 0..quasis.len() {
+        let k = ""
+        std.text.push_u64(mut k, i)
+        if i < invalid.len() && invalid[i] {
+            it.rt.define(cooked, k, Property { value: .Undefined })
+        } else {
+            it.rt.define(cooked, k, Property { value: it.rt.intern(quasis[i].clone()) })
+        }
+        let r = if i < raws.len() { raws[i].clone() } else { "" }
+        it.rt.define(raw, k, Property { value: it.rt.intern(r) })
+    }
+    it.set_array_length(mut host, cooked, quasis.len())
+    it.set_array_length(mut host, raw, quasis.len())
+    it.freeze_array(raw)
+    it.rt.define(cooked, "raw", Property { value: .Obj(raw), writable: false, enumerable: false, configurable: false })
+    it.freeze_array(cooked)
+    .Obj(cooked)
+}
+
+/// Cached template object for the tagged template node at site.
+priv fn Interp.template_object<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, site: u32, quasis: Vec<str>, raws: Vec<str>, invalid: Vec<bool>) -> Value {
+    let key = ""
+    std.text.push_u64(mut key, it.src.to_u64())
+    key.push(":")
+    std.text.push_u64(mut key, site.to_u64())
+    let g = it.rt.global
+    let cache = 0
+    let keys = 0
+    let found = false
+    for slot in it.rt.objects[g.to_u64()].priv_slots {
+        if slot.0 == TEMPLATE_CACHE_SLOT {
+            if slot.1 is .Obj(c) { cache = c; found = true }
+        }
+    }
+    if !found {
+        cache = it.new_array(mut host)
+        keys = it.new_array(mut host)
+        it.rt.objects[cache.to_u64()].priv_slots.push((TEMPLATE_CACHE_SLOT, .Obj(keys)))
+        it.rt.objects[g.to_u64()].priv_slots.push((TEMPLATE_CACHE_SLOT, .Obj(cache)))
+    } else {
+        for slot in it.rt.objects[cache.to_u64()].priv_slots {
+            if slot.0 == TEMPLATE_CACHE_SLOT { if slot.1 is .Obj(k) { keys = k } }
+        }
+        let n = it.array_length(mut host, keys)
+        for i in 0..n {
+            let ik = ""
+            std.text.push_u64(mut ik, i)
+            if it.rt.own(keys, ik) is .Some(kp) {
+                if kp.value is .Str(sid) && it.rt.s(sid) == key {
+                    if it.rt.own(cache, ik) is .Some(vp) { return vp.value }
+                }
+            }
+        }
+    }
+    let obj = it.make_template_object(mut host, quasis, raws, invalid)
+    let n = it.array_length(mut host, keys)
+    let ik = ""
+    std.text.push_u64(mut ik, n)
+    it.rt.define(keys, ik, Property { value: it.rt.intern(key) })
+    it.set_array_length(mut host, keys, n + 1)
+    it.rt.define(cache, ik, Property { value: obj })
+    it.set_array_length(mut host, cache, n + 1)
+    obj
+}
+
+priv fn Interp.eval_tagged_call<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, template: u32, f: Value, base: Value, env: u32) -> Value fails { Thrown } {
+    let quasis: Vec<str> = []
+    let raws: Vec<str> = []
+    let exprs: Vec<u32> = []
+    let invalid: Vec<bool> = []
+    match it.node(mut host, template) {
+        .Template { quasis: q, raw: r, exprs: e, invalid: iv } => { quasis = q; raws = r; exprs = e; invalid = iv },
+        _ => {},
+    }
+    let strings = it.template_object(mut host, template, quasis, raws, invalid)
+    let args: Vec<Value> = [strings]
+    for e in exprs { args.push(it.eval_expr(mut host, e, env)?) }
+    it.call_value(mut host, f, base, args)?
+}
+
+pub fn Interp.eval_tagged_template<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, id: u32, tag: u32, template: u32, env: u32) -> Value fails { Thrown } {
+    // Evaluate the tag as a reference so method calls keep their receiver.
+    let tn = it.node(mut host, tag)
+    let is_ref = tn is .Ident(_) || tn is .Member { .. } || tn is .PrivateMember { .. }
+    if !is_ref {
+        // Not a reference: the tag value is called with undefined this.
+        let fv = it.eval_expr(mut host, tag, env)?
+        return it.eval_tagged_call(mut host, template, fv, .Undefined, env)?
+    }
+    let rf = it.eval_ref(mut host, tag, env)?
+    let f = it.get_ref(mut host, rf)?
+    let base = match rf {
+        .Prop { base: b, .. } | .StaticProp { base: b, .. } => b,
+        .SuperProp { receiver, .. } => receiver,
+        .PrivProp { base, .. } => base,
+        .Binding { .. } => Value.Undefined,
+    }
+    let _ = id
+    it.eval_tagged_call(mut host, template, f, base, env)?
+}
+
+/// String.raw(template, ...substitutions)
+pub fn Interp.string_raw<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, args: Vec<Value>) -> Value fails { Thrown } {
+    let t = Interp.arg(args, 0)
+    if t is .Undefined || t is .Null {
+        fail it.type_error(mut host, "cannot convert undefined or null to object")
+    }
+    let cooked = it.to_object(mut host, t)?
+    let rawv = it.get_property(mut host, .Obj(cooked), "raw")?
+    if rawv is .Undefined || rawv is .Null {
+        fail it.type_error(mut host, "cannot convert undefined or null to object")
+    }
+    let raw = it.to_object(mut host, rawv)?
+    let lenv = it.get_property(mut host, .Obj(raw), "length")?
+    let n = it.to_number(mut host, lenv)?
+    let len: u64 = 0
+    if !std.f64.is_nan(n) && n > 0.0 { len = if n > 9007199254740991.0 { 9007199254740991 } else { std.f64.trunc(n).to_u64() } }
+    let out = ""
+    for i in 0..len {
+        let k = ""
+        std.text.push_u64(mut k, i)
+        let seg = it.get_property(mut host, .Obj(raw), k)?
+        out.push(it.to_string(mut host, seg)?)
+        if i + 1 < len && i + 1 < args.len() {
+            out.push(it.to_string(mut host, args[i + 1])?)
+        }
+    }
+    it.rt.intern(out)
+}

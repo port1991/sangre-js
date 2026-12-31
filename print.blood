@@ -118,6 +118,12 @@ priv fn Program.write(p: Program, mut out: str, id: u32) {
         .Bool(b) => out.push(if b { "true" } else { "false" }),
         .Null => out.push("null"),
         .This => out.push("this"),
+        .TaggedTemplate { tag, template } => {
+            out.push("(tagged")
+            p.kid(mut out, tag)
+            p.kid(mut out, template)
+            out.push(")")
+        },
         .Template { quasis, exprs } => {
             out.push("(template")
             for i in 0..quasis.len() {

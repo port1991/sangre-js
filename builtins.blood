@@ -256,6 +256,7 @@ pub fn Interp.new() -> Interp {
     rt.define(rt.string_proto, "length", Property { value: .Num(0.0), writable: false, enumerable: false, configurable: false })
     let _ = rt.method(string, "fromCharCode", N_FROMCHARCODE, 1)
     let _ = rt.method(string, "fromCodePoint", N_FROMCODEPOINT, 1)
+    let _ = rt.method(string, "raw", 435, 1)
     let sp = rt.string_proto
     let _ = rt.method(sp, "charAt", N_CHARAT, 1)
     let _ = rt.method(sp, "charCodeAt", N_CHARCODEAT, 1)

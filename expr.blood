@@ -15,6 +15,7 @@ pub fn Interp.eval_expr<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
         .ClassExpr(c) => it.eval_class(mut host, c, env, "")?,
         .Ident(name) => it.get_ident(mut host, env, name)?,
         .Template { quasis, exprs } => it.eval_template(mut host, quasis, exprs, env)?,
+        .TaggedTemplate { tag, template } => it.eval_tagged_template(mut host, id, tag, template, env)?,
         .Array(items) => it.eval_array(mut host, items, env)?,
         .Object(props) => it.eval_object(mut host, props, env)?,
         .FunctionExpr(f) => {

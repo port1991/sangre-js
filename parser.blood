@@ -36,6 +36,8 @@ pub struct Parser {
     in_field_init: bool = false,
     /// True inside a class static block (`arguments` and `await` forbidden, `new.target` allowed).
     in_static_block: bool = false,
+    /// Template nodes with an invalid escape; only allowed as tagged templates.
+    invalid_templates: Vec<u32> = [],
 }
 
 priv const MAX_DEPTH: u64 = 400
@@ -552,8 +554,12 @@ priv fn Parser.suffixes(mut p: Parser, base: u32, calls: bool) -> u32 fails { Sy
         } else if calls && p.is_punct("(") {
             let args = p.arguments()?
             e = p.add(.Call { callee: e, args: move args })
-        } else if p.kind() == .TemplateNoSub || p.kind() == .TemplateHead {
-            fail p.error("tagged template literals are not supported yet")
+        } else if calls && (p.kind() == .TemplateNoSub || p.kind() == .TemplateHead) {
+            let tpl = p.template()?
+            let keep: Vec<u32> = []
+            for x in p.invalid_templates { if x != tpl { keep.push(x) } }
+            p.invalid_templates = keep
+            e = p.add(.TaggedTemplate { tag: e, template: tpl })
         } else {
             break
         }
@@ -669,12 +675,46 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
     fail p.error_here("an expression")
 }
 
+/// Raw text of a template part: source between the delimiters, with CR and
+/// CRLF normalized to LF.
+priv fn template_raw(text: str, kind: TokenKind) -> str {
+    let start = if kind == .TemplateMiddle || kind == .TemplateTail { 1 } else { 1 }
+    let end = text.len() - if kind == .TemplateHead || kind == .TemplateMiddle { 2 } else { 1 }
+    let body = if end > start { text[start..end] } else { "" }
+    let out = ""
+    let i = 0
+    while i < body.len() {
+        if body.byte(i) == 13 {
+            out.push("\n")
+            if i + 1 < body.len() && body.byte(i + 1) == 10 { i = i + 1 }
+        } else {
+            // Copy one whole UTF-8 sequence.
+            let n: u64 = 1
+            let b = body.byte(i)
+            if b >= 0xF0 { n = 4 } else if b >= 0xE0 { n = 3 } else if b >= 0xC0 { n = 2 }
+            if i + n > body.len() { n = body.len() - i }
+            out.push(body[i..i + n])
+            i = i + n - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
 priv fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
     let quasis: Vec<str> = []
+    let raws: Vec<str> = []
     let exprs: Vec<u32> = []
     let t = p.next()
-    quasis.push(t.cooked ?? "")
-    if t.kind == .TemplateNoSub { return p.add(.Template { quasis: move quasis, exprs: move exprs }) }
+    quasis.push((t.cooked ?? "").clone())
+    raws.push(template_raw(t.text, t.kind))
+    let invalid = t.cooked is .None
+    let bad: Vec<bool> = [invalid]
+    if t.kind == .TemplateNoSub {
+        let n = p.add(.Template { quasis: move quasis, exprs: move exprs, raw: move raws, invalid: move bad })
+        if invalid { p.invalid_templates.push(n) }
+        return n
+    }
     loop {
         let saved = p.no_in
         p.no_in = false
@@ -683,17 +723,25 @@ priv fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
         let part = p.cur()
         if part.kind == .TemplateTail {
             let _ = p.next()
-            quasis.push(part.cooked ?? "")
+            quasis.push((part.cooked ?? "").clone())
+            raws.push(template_raw(part.text, part.kind))
+            if part.cooked is .None { invalid = true }
+            bad.push(part.cooked is .None)
             break
         }
         if part.kind == .TemplateMiddle {
             let _ = p.next()
-            quasis.push(part.cooked ?? "")
+            quasis.push((part.cooked ?? "").clone())
+            raws.push(template_raw(part.text, part.kind))
+            if part.cooked is .None { invalid = true }
+            bad.push(part.cooked is .None)
             continue
         }
         fail p.error_here("'}' to continue the template literal")
     }
-    p.add(.Template { quasis: move quasis, exprs: move exprs })
+    let n = p.add(.Template { quasis: move quasis, exprs: move exprs, raw: move raws, invalid: move bad })
+    if invalid { p.invalid_templates.push(n) }
+    n
 }
 
 priv fn Parser.array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
@@ -1421,6 +1469,7 @@ pub fn parse_with_privs(src: str, outer_privs: Vec<str>) -> Program fails { Synt
     let root = p.add(.Program(body))
     if p.has_cover(root) { fail p.error("invalid shorthand property initializer") }
     p.validate_priv_names(root, outer_privs)?
+    if !p.invalid_templates.is_empty() { fail p.error("invalid escape sequence in untagged template literal") }
     let prog = Program { nodes: move p.nodes, root }
     check_early_errors(prog, false)?
     prog

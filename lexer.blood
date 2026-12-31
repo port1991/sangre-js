@@ -234,6 +234,14 @@ priv fn Lexer.skip_trivia(mut l: Lexer) -> () fails { SyntaxError } {
 /// Returns the code point (possibly a lone surrogate), or 0x110000 for a
 /// line continuation.
 priv fn Lexer.read_escape(mut l: Lexer) -> u32 fails { SyntaxError } {
+    l.read_escape_mode(false)?
+}
+
+/// Reads an escape sequence. In template parts (template true) an invalid
+/// escape or a legacy octal escape does not fail: the result is 0x110001 and
+/// the caller marks the cooked value as absent. Such templates are only
+/// allowed when tagged.
+priv fn Lexer.read_escape_mode(mut l: Lexer, template: bool) -> u32 fails { SyntaxError } {
     let _ = l.advance()
     if l.at_end() { fail l.error("unterminated escape sequence") }
     let c = l.peek()
@@ -252,21 +260,56 @@ priv fn Lexer.read_escape(mut l: Lexer) -> u32 fails { SyntaxError } {
         'v' => 11,
         'x' => {
             let v: u64 = 0
-            for _ in 0..2 {
-                if l.at_end() || !is_hex(l.peek()) { fail l.error("invalid hexadecimal escape") }
+            let bad = for _ in 0..2 {
+                if l.at_end() || !is_hex(l.peek()) { break true }
                 v = v * 16 + hex_value(l.advance())
+            } else { false }
+            if bad {
+                if template { return 0x110001 }
+                fail l.error("invalid hexadecimal escape")
             }
             v.to_u32()
         },
-        'u' => l.read_unicode_escape()?,
-        '0' => {
-            if !is_digit(l.peek()) { 0 } else { l.read_legacy_octal(0) }
+        'u' => {
+            if template {
+                let save = l.pos
+                let r = try { l.read_unicode_escape()? }
+                match r {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        // Skip the rest of the malformed escape.
+                        l.pos = save
+                        if l.peek() == '{' {
+                            while !l.at_end() && l.peek() != '}' && l.peek() != '`' && l.peek() != '$' && !is_line_terminator(l.peek()) { let _ = l.advance() }
+                            if l.peek() == '}' { let _ = l.advance() }
+                        } else {
+                            for _ in 0..4 {
+                                if !l.at_end() && is_hex(l.peek()) { let _ = l.advance() }
+                            }
+                        }
+                        0x110001
+                    },
+                }
+            } else {
+                l.read_unicode_escape()?
+            }
         },
+        '0' => {
+            if !is_digit(l.peek()) { 0 } else if template {
+                let _ = l.read_legacy_octal(0)
+                0x110001
+            } else { l.read_legacy_octal(0) }
+        },
+        '8' => { if template { 0x110001 } else { fail l.error("invalid escape sequence") } },
+        '9' => { if template { 0x110001 } else { fail l.error("invalid escape sequence") } },
         _ => {
             if c >= '1' && c <= '7' {
-                l.read_legacy_octal((c - '0').to_u64())
-            } else if c >= '8' && c <= '9' {
-                fail l.error("invalid escape sequence")
+                if template {
+                    let _ = l.read_legacy_octal((c - '0').to_u64())
+                    0x110001
+                } else {
+                    l.read_legacy_octal((c - '0').to_u64())
+                }
             } else {
                 c
             }
@@ -420,8 +463,9 @@ priv fn Lexer.scan_template(mut l: Lexer, after_brace: bool) -> Token fails { Sy
             return Token { kind, text: l.src[start..l.pos].clone(), cooked: move cv }
         }
         if c == '\\' {
-            let e = l.read_escape()?
+            let e = l.read_escape_mode(true)?
             if e == 0x110000 { continue }
+            if e == 0x110001 { valid = false; continue }
             if l.combine_surrogate(e) is .Some(cp) {
                 std.text.push_scalar(mut cooked, cp)
             } else {

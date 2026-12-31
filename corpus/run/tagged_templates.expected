@@ -1,0 +1,7 @@
+a
+b\/a\nb\\,cA/c\u0041 args:2
+true true true
+false
+true
+a\nb-	 p1q a-b
+SyntaxError ok SyntaxError ok

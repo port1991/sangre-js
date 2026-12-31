@@ -125,7 +125,9 @@ pub enum Node {
     Bool(bool),
     Null,
     This,
-    Template { quasis: Vec<str>, exprs: Vec<u32> },
+    Template { quasis: Vec<str>, exprs: Vec<u32>, raw: Vec<str> = [], invalid: Vec<bool> = [] },
+    /// Tagged template: `tag` called with the template object and the substitutions.
+    TaggedTemplate { tag: u32, template: u32 },
     /// Elements; None is a hole.
     Array(Vec<Option<u32>>),
     Object(Vec<Prop>),
