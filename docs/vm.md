@@ -1,7 +1,7 @@
 # Bytecode VM design (Phase 1: design and profiling)
 
 Status: proposal for review by JS Engine · Tek. No engine code changes yet.
-Measured on `origin/main` at `5e5e0826` (branch `feat/vm`).
+Measured on `origin/main` at `5e5e0826` (branch `feat/vm`). `feat/vm` was rebased onto `5e5e0826` and then merged with `5d10a8a5` (mapped arguments).
 
 Goal: run ordinary JavaScript functions from compiled bytecode instead of
 walking the AST, without changing what programs do, what Sangre sees through
@@ -213,6 +213,13 @@ Allocation per call today: one `Env` with a string map, and one
   compiler sees the name `arguments` anywhere in the function or nested
   arrows, or when the parameter list is non-simple in ways that alias it.
   If unsure, create it. Observable behavior must not change.
+- Main `5d10a8a5` added mapped `arguments` objects (`arguments.blood`): in
+  sloppy mode with simple parameters, writes to a parameter and to
+  `arguments[i]` update each other, and parameter writes call
+  `sync_param_to_args`. Elision is still safe only when nothing can observe
+  the object. A function that writes parameters but never names `arguments`
+  cannot observe the mapping, so it can skip the object. Direct eval, which
+  could name `arguments` later, already forces fallback (section 14).
 - keeps `new_target`, `home_obj`, derived-constructor `this` state and
   strictness in the frame, the same way `call_user_ex` stores them in the
   function environment.
