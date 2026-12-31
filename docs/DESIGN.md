@@ -208,6 +208,19 @@ Additions from our side, now agreed and included in [docs/dom-binding-interface.
   `steps_per_task + 1`; later attempts to continue do not add steps. It returns
   0 for a new realm and after an empty `run_task`. Other calls, such as
   `queue_task` and `nodes_destroyed`, leave it unchanged.
+  When a realm runs on the bytecode VM (`Realm.set_exec_mode(.Vm)`, or the VM
+  as the default), a step is no longer one tree-walker tick. The compiler adds
+  up the tree-walker cost of each basic block and charges that total at the end
+  of the block: before calls, `super()` calls and `new`, before returns, at loop
+  heads, and on loop back-edges (which add the loop check). Each charge checks
+  the step limit. `steps_used` stays deterministic and monotonic for a given
+  program and mode, but its value can differ from the tree-walker's for the same
+  script, and an aborted entry can report more than `steps_per_task + 1`,
+  because the charge that crosses the limit adds its whole block cost at once.
+  Aborting entries still report `Aborted`, and the stop is still uncatchable by
+  JS `catch` or `finally`. Hosts that budget steps, such as Sangre's page
+  budget, should treat the count as a deterministic work measure, not as an
+  exact tree-walker tick count.
 - The CLI moved to the `cli/` workspace member. The root library package has no
   `main`, so a dependent package can grant it no host capabilities.
 - `Realm.wrapper_nodes()` lists the nodes with wrappers, so Sangre does not read
