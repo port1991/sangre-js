@@ -1,0 +1,17 @@
+ReferenceError
+2 false
+ReferenceError
+false
+3
+true
+true
+true false
+true true
+true false false
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+accepted
+SyntaxError
+SyntaxError

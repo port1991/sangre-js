@@ -232,8 +232,35 @@ priv fn EE.check_body(ee: EE, id: u32, strict: bool, allow_fn: bool) -> () fails
         ee.check_stmt(id, strict)?
     }
 
-priv fn EE.check_function(ee: EE, f: Func) -> () fails { SyntaxError } {
-        let strict = f.strict
+priv fn EE.check_function(ee: EE, f: Func, outer_strict: bool) -> () fails { SyntaxError } {
+        // Strictness is inherited from the enclosing code.
+        let strict = f.strict || outer_strict
+        if strict {
+            let pn: Vec<str> = []
+            for p in f.params { ee.pattern_names(p.pattern, mut pn) }
+            for i in 0..pn.len() {
+                if pn[i] == "eval" || pn[i] == "arguments" {
+                    let m = "'"
+                    m.push(pn[i])
+                    m.push("' is not allowed as a parameter name in strict mode")
+                    fail ee_error(m)
+                }
+                for j in 0..i {
+                    if pn[i] == pn[j] {
+                        let m = "duplicate parameter name '"
+                        m.push(pn[i])
+                        m.push("' in strict mode")
+                        fail ee_error(m)
+                    }
+                }
+            }
+            if !f.is_method && (f.name == "eval" || f.name == "arguments") {
+                let m = "'"
+                m.push(f.name)
+                m.push("' is not allowed as a function name in strict mode")
+                fail ee_error(m)
+            }
+        }
         let n = Names {}
         for p in f.params { ee.pattern_names(p.pattern, mut n.vars) }
         if !f.name.is_empty() && f.arrow { }
@@ -271,7 +298,7 @@ priv fn EE.check_stmt(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError }
                     if d.init is .Some(i) { ee.check_expr(i, strict)? }
                 }
             },
-            .Function(f) => ee.check_function(f)?,
+            .Function(f) => ee.check_function(f, strict)?,
             .ClassDecl(c) => ee.check_class(c, strict)?,
             .If { cond, cons, alt } => {
                 ee.check_expr(cond, strict)?
@@ -375,16 +402,20 @@ priv fn EE.check_class(ee: EE, c: ClassDef, strict: bool) -> () fails { SyntaxEr
     /// Walks an expression, descending into nested functions and classes.
 priv fn EE.check_expr(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError } {
         match ee.node(id) {
-            .FunctionExpr(f) => ee.check_function(f)?,
+            .FunctionExpr(f) => ee.check_function(f, strict)?,
             .ClassExpr(c) => ee.check_class(c, strict)?,
             .Unary { arg, .. } => ee.check_expr(arg, strict)?,
-            .Update { arg, .. } => ee.check_expr(arg, strict)?,
+            .Update { arg, .. } => {
+                if strict { ee.check_strict_target(arg)? }
+                ee.check_expr(arg, strict)?
+            },
             .Spread(a) => ee.check_expr(a, strict)?,
             .Binary { left, right, .. } => {
                 ee.check_expr(left, strict)?
                 ee.check_expr(right, strict)?
             },
             .Assign { target, value, .. } => {
+                if strict { ee.check_strict_target(target)? }
                 ee.check_expr(target, strict)?
                 ee.check_expr(value, strict)?
             },
@@ -432,6 +463,21 @@ priv fn EE.check_expr(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError }
                     if p.computed { ee.check_expr(p.key_expr, strict)? }
                     ee.check_expr(p.target, strict)?
                     if p.default is .Some(d) { ee.check_expr(d, strict)? }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// In strict code, eval and arguments may not be assignment targets.
+priv fn EE.check_strict_target(ee: EE, id: u32) -> () fails { SyntaxError } {
+        match ee.node(id) {
+            .Ident(n) => {
+                if n == "eval" || n == "arguments" {
+                    let m = "assignment to '"
+                    m.push(n)
+                    m.push("' in strict mode")
+                    fail ee_error(m)
                 }
             },
             _ => {},

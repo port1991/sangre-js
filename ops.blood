@@ -64,11 +64,11 @@ pub fn Interp.less_than<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, 
     let px = Value.Undefined
     let py = Value.Undefined
     if left_first {
-        px = it.to_primitive(mut host, a, true)?
-        py = it.to_primitive(mut host, b, true)?
+        px = it.to_primitive(mut host, a, false)?
+        py = it.to_primitive(mut host, b, false)?
     } else {
-        py = it.to_primitive(mut host, b, true)?
-        px = it.to_primitive(mut host, a, true)?
+        py = it.to_primitive(mut host, b, false)?
+        px = it.to_primitive(mut host, a, false)?
     }
     if px is .Str(x) && py is .Str(y) {
         // UTF-16 code unit order

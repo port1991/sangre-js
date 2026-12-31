@@ -12,7 +12,8 @@ pub struct Completion {
 
 /// A resolved reference (environment binding or object property).
 pub enum Ref {
-    Binding { name: str, env: Option<u32> },
+    /// `strict` is the strictness of the code that made the reference.
+    Binding { name: str, env: Option<u32>, strict: bool },
     Prop { base: Value, key: PropKey },
     /// Static identifier member access; keeps a plain string key.
     StaticProp { base: Value, key: str },
@@ -518,7 +519,7 @@ pub fn Interp.make_function<H: sangre_js.binding.Host>(mut it: Interp, mut host:
     } else if is_ctor {
         let proto = it.rt.new_object(.Some(it.rt.object_proto))
         it.rt.define(proto, "constructor", Property { value: .Obj(o), enumerable: false })
-        it.rt.define(o, "prototype", Property { value: .Obj(proto), enumerable: false })
+        it.rt.define(o, "prototype", Property { value: .Obj(proto), writable: true, enumerable: false, configurable: false })
     }
     .Obj(o)
 }
