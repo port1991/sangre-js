@@ -105,6 +105,8 @@ pub struct Rt {
     // safepoints when heap_bytes >= gc_threshold (docs/gc.md section 7).
     pub gc_enabled: bool = true,
     pub gc_stress: bool = false,
+    /// Set when a collection ran mid-run (VM charge or tree-walker loop safepoint) during the current Realm entry.
+    pub gc_mid_run: bool = false,
     pub gc_threshold: u64 = 4194304,
     pub gc_collections: u64 = 0,
     pub free_objects: Vec<u32> = [],

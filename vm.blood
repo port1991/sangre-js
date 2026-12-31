@@ -19,6 +19,7 @@ priv fn Interp.vm_charge<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
     }
     // Mid-run GC safepoint (only when no tree-walker frame is active on the native stack).
     if it.rt.tree_depth == 0 && (it.rt.gc_stress || (it.rt.gc_enabled && it.rt.heap_bytes >= it.rt.gc_threshold)) {
+        it.rt.gc_mid_run = true
         let col = it.rt.collect_gc(host)
         for n in col.released {
             if it.rt.dom.pending_released_set.get_view(n) is .None {

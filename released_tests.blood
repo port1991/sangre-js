@@ -141,3 +141,33 @@ test "take_released distinguishes generations and collects stress-mode releases"
     let _ = r.run_microtasks(mut h)
     assert r.take_released().len() == 0
 }
+
+test "exit collection after mid-run collections releases nodes that died late in the entry" {
+    for vm in [false, true] {
+        let (r, h) = gc_realm()
+        if vm { r.set_exec_mode(.Vm) } else { r.set_exec_mode(.Tree) }
+        let _ = r.eval(mut h, "globalThis.kept = document.createElement('aside'); (function() { let a = document.createElement('p'); let b = document.createElement('i'); })();", "t")
+        assert r.heap_stats().collections == 0
+        let before = r.heap_stats().collections
+        let _ = r.eval(mut h, "(function() { let c = document.createElement('section'); for (let i = 0; i < 20000; i++) { let o = { i: i, s: 'x' + i }; } })();", "t")
+        let cols = r.heap_stats().collections - before
+        let tags: Vec<str> = []
+        for n in r.take_released() {
+            for i in 0..h.nodes.len() {
+                if node_eq(h.id_of(i.to_u32()), n) { tags.push(h.nodes[i].tag.clone()) }
+            }
+        }
+        let saw_section = false
+        for t in tags { if t == "section" { saw_section = true } }
+        dbg(vm)
+        dbg(cols)
+        dbg(tags.len())
+        assert saw_section
+        assert tags.len() == 3
+        // The flag is per entry: a later entry without mid-run collections does not force one.
+        let c1 = r.heap_stats().collections
+        let _ = r.eval(mut h, "1 + 1", "t")
+        assert r.heap_stats().collections == c1
+        assert !r.it.rt.gc_mid_run
+    }
+}

@@ -136,6 +136,7 @@ priv fn Interp.is_safepoint_loop(it: Interp, loop_id: u32) -> bool {
 priv fn Interp.tree_safepoint<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, loop_id: u32, env: u32) {
     if it.rt.tree_depth == 1 && env == it.rt.global_env && it.is_safepoint_loop(loop_id) {
         if it.rt.gc_stress || (it.rt.gc_enabled && it.rt.heap_bytes >= it.rt.gc_threshold) {
+            it.rt.gc_mid_run = true
             let col = it.rt.collect_gc(host)
             for n in col.released {
                 if it.rt.dom.pending_released_set.get_view(n) is .None {

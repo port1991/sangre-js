@@ -300,7 +300,12 @@ pub fn Realm.set_gc_mode(mut r: Realm, mode: u8) {
 }
 
 priv fn Realm.maybe_gc<H: sangre_js.binding.Host>(mut r: Realm, host: H) {
-    if r.it.rt.gc_stress || (r.it.rt.gc_enabled && r.it.rt.heap_bytes >= r.it.rt.gc_threshold) {
+    // Mid-run collections can leave objects that died later in the same entry
+    // (for example a detached node held by a local until its function returns).
+    // If any ran, collect once more here even when the heap is below the threshold.
+    let after_mid_run = r.it.rt.gc_mid_run && r.it.rt.gc_enabled
+    r.it.rt.gc_mid_run = false
+    if r.it.rt.gc_stress || after_mid_run || (r.it.rt.gc_enabled && r.it.rt.heap_bytes >= r.it.rt.gc_threshold) {
         let col = r.it.rt.collect_gc(host)
         for n in col.released {
             if r.it.rt.dom.pending_released_set.get_view(n) is .None {
@@ -323,6 +328,7 @@ pub fn Interp.stop_error<H: sangre_js.binding.Host>(mut it: Interp, mut host: H)
 
 /// Starts an engine entry: fresh step budget, no pending stop.
 priv fn Realm.begin(mut r: Realm) {
+    r.it.rt.gc_mid_run = false
     r.it.rt.steps = 0
     r.it.rt.aborted = false
     r.it.rt.abort_reason = ""
