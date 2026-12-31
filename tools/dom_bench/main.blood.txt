@@ -27,6 +27,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             }
         }
     }
+    if mode == "mixed" || mode == "listeners" {
+        for i in 0..n {
+            if i % 50 != 0 {
+                let name = "side"
+                std.text.push_u64(mut name, i)
+                let _ = h.add_element(body, "span", name, "")
+            }
+        }
+    }
     let target = h.id_of(cur)
     let r = sangre_js.Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://bench.example/" })
     r.set_limits(sangre_js.binding.Limits { heap_bytes: 536870912 })
@@ -100,17 +109,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 }
 
 priv fn add_listener(mut src: str, i: u64, depth: u64) {
-    src.push("document.getElementById('n")
-    std.text.push_u64(mut src, i % depth)
+    // Most listeners are on elements outside the clicked path. Every fiftieth
+    // listener is on the path. Each listener has its own callback function.
+    src.push("document.getElementById('")
+    if i % 50 == 0 {
+        src.push("n")
+        std.text.push_u64(mut src, i % depth)
+    } else {
+        src.push("side")
+        std.text.push_u64(mut src, i)
+    }
     src.push("').addEventListener(")
-    // One fifth of the listeners are for click; the rest are other event types.
     if i % 5 == 0 {
-        src.push("'click', simple")
-        if i % 20 == 0 { src.push(", true") }
+        src.push("'click', function(e) { other = other + e.eventPhase; }")
+        if i % 100 == 0 { src.push(", true") }
     } else {
         src.push("'other")
         std.text.push_u64(mut src, i % 5)
-        src.push("', simple")
+        src.push("', function(e) { other = other + e.eventPhase; }")
     }
     src.push("); ")
 }
