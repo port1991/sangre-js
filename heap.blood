@@ -146,6 +146,8 @@ pub struct Rt {
     pub vm_mapped_arg_envs: Map<u32, Vec<(str, u32)>> = Map.new(),
     /// Sloppy mapped-arguments reverse sync: vm_cell_id -> (backing env_id, param_name).
     pub vm_cell_arg_sync: Map<u32, (u32, str)> = Map.new(),
+    /// Live bridge between tree-walker Env (e.g. class scope) and enclosing VM cells: env_id -> [(name, cell_id)].
+    pub vm_bridge_cells: Map<u32, Vec<(str, u32)>> = Map.new(),
     pub vm_compiled_count: u64 = 0,
     pub vm_fallback_count: u64 = 0,
 }

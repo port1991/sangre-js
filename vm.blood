@@ -37,7 +37,7 @@ priv fn Interp.vm_prepare_this<H: sangre_js.binding.Host>(mut it: Interp, mut ho
     .Obj(it.box_primitive(mut host, this_val)?)
 }
 
-priv fn Interp.vm_sync_cell_to_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, cell_id: u32, val: Value) {
+pub fn Interp.vm_sync_cell_to_args<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, cell_id: u32, val: Value) {
     let eid: u32 = 0
     let pn = ""
     let found = false
@@ -75,7 +75,7 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
     new_target: Value,
     ret_reg: u32,
 ) -> () fails { Thrown } {
-    let prepared_this = it.vm_prepare_this(mut host, f, this_val)?
+    let prepared_this = if f.derived { Value.Undefined } else { it.vm_prepare_this(mut host, f, this_val)? }
     let n_regs = it.rt.chunks[chunk_id.to_u64()].n_regs
     let n_params = it.rt.chunks[chunk_id.to_u64()].n_params
     let n_cells = it.rt.chunks[chunk_id.to_u64()].n_local_cells
@@ -196,6 +196,9 @@ priv fn Interp.vm_push_frame<H: sangre_js.binding.Host>(
         n_regs,
         ret_reg,
         this_val: prepared_this,
+        this_initialized: !f.derived,
+        derived: f.derived,
+        home_obj: f.home_obj,
         callee: .Obj(fo),
         new_target: if f.arrow { f.lexical_new_target } else { new_target },
         outer_env: f.env,
@@ -370,8 +373,10 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
             continue
         }
         if op == 6 { // LoadThis
-            it.rt.vm_regs[base + a] = it.rt.vm_frames[top].this_val
-            continue
+            if it.rt.vm_frames[top].this_initialized {
+                it.rt.vm_regs[base + a] = it.rt.vm_frames[top].this_val
+                continue
+            }
         }
         if op == 7 { // LoadInt
             it.rt.vm_regs[base + a] = .Num(bx.to_f64())
@@ -648,6 +653,26 @@ priv fn Interp.vm_run_loop<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
         // Fast Return / ReturnUndef!
         if op == 73 || op == 74 { // Return / ReturnUndef
             let ret_val = if op == 73 { it.rt.vm_regs[base + a] } else { Value.Undefined }
+            if it.rt.vm_frames[top].derived {
+                let fin_res = try {
+                    if ret_val is .Obj(_) {
+                        ret_val
+                    } else if !(ret_val is .Undefined) {
+                        fail it.type_error(mut host, "derived constructors may only return object or undefined")
+                    } else if !it.rt.vm_frames[top].this_initialized {
+                        fail it.throw_error(mut host, 4, "must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                    } else {
+                        it.rt.vm_frames[top].this_val
+                    }
+                }
+                match fin_res {
+                    .Ok(v) => { ret_val = v },
+                    .Err(t) => {
+                        if it.vm_unwind(mut host, entry_depth, t.value) { continue }
+                        fail t
+                    },
+                }
+            }
             let ret_reg = it.rt.vm_frames[top].ret_reg
             let ib = it.rt.vm_frames[top].iter_base
             let ssrc = it.rt.vm_frames[top].saved_src
@@ -958,6 +983,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
             }
             let lex_this = if sf.arrow { it.rt.vm_frames[top].this_val } else { Value.Undefined }
             let lex_nt = if sf.arrow { it.rt.vm_frames[top].new_target } else { Value.Undefined }
+            let lex_home: Option<u32> = if sf.arrow { it.rt.vm_frames[top].home_obj } else { .None }
             let fo = it.rt.new_object(.Some(it.rt.function_proto))
             it.rt.objects[fo.to_u64()].class = .Function
             let is_ctor = !sf.arrow && !sf.is_method
@@ -968,6 +994,7 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 arrow: sf.arrow,
                 lexical_this: lex_this,
                 lexical_new_target: lex_nt,
+                home_obj: lex_home,
                 name: sf.name.clone(),
                 source: sf.source,
                 strict: sf.strict,
@@ -1525,6 +1552,9 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
         109 => { // NewTarget (a=dst)
             it.rt.vm_regs[base + a] = it.rt.vm_frames[top].new_target
         },
+        6 => { // LoadThis (uninitialized derived ctor TDZ)
+            fail it.throw_error(mut host, 4, "must call super constructor in derived class before accessing 'this'")
+        },
         111 => { // GetTemplateObj (a=dst, bx=template_node_id)
             let src = it.rt.chunks[cid].source
             let tid = bx.to_u32()
@@ -1538,9 +1568,28 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
             let v = it.template_object_for(mut host, src, tid, quasis, raws, invalid)
             it.rt.vm_regs[base + a] = v
         },
-        110 => { // EvalClass (a=dst (pre-loaded with inferred name key or Undef), bx=node_id)
-            let env = if it.rt.vm_frames[top].has_outer_env { it.rt.vm_frames[top].outer_env } else { it.rt.global_env }
-            let node_id = bx.to_u32()
+        110 => { // EvalClass (a=dst (pre-loaded with inferred name key or Undef), bx=class_eval_idx)
+            let parent_env = if it.rt.vm_frames[top].has_outer_env { it.rt.vm_frames[top].outer_env } else { it.rt.global_env }
+            let ce = it.rt.chunks[cid].class_evals[bx].clone()
+            let node_id = ce.0
+            let caps = ce.1
+            let env = parent_env
+            if !caps.is_empty() {
+                let be = it.rt.new_env(.Some(parent_env), false)
+                let pairs: Vec<(str, u32)> = []
+                for (cname, is_local, slot) in caps {
+                    let cell_id = if is_local {
+                        it.rt.vm_frames[top].local_cells[slot.to_u64()]
+                    } else {
+                        it.rt.vm_frames[top].upvals[slot.to_u64()]
+                    }
+                    let cell = it.rt.vm_cells[cell_id.to_u64()]
+                    let _ = it.rt.envs[be.to_u64()].vars.insert(cname.clone(), Binding { value: .Undefined, mutable: cell.mutable, initialized: true })
+                    pairs.push((cname.clone(), cell_id))
+                }
+                let _ = it.rt.vm_bridge_cells.insert(be, pairs)
+                env = be
+            }
             let inf_v = it.rt.vm_regs[base + a]
             let inferred = if inf_v is .Undefined {
                 ""
@@ -1554,6 +1603,79 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 _ => Value.Undefined,
             }
             it.rt.vm_regs[base + a] = v
+        },
+        112 => { // SuperCall (a=dst, b=args_arr_reg)
+            let fo = match it.rt.vm_frames[top].callee {
+                .Obj(o) => o,
+                _ => fail it.throw_error(mut host, 4, "'super()' is only valid in derived class constructors"),
+            }
+            let new_target = it.rt.vm_frames[top].new_target
+            let super_ctor = match it.rt.objects[fo.to_u64()].proto {
+                .Some(sc) => Value.Obj(sc),
+                .None => Value.Null,
+            }
+            let arg_vals: Vec<Value> = []
+            if it.rt.vm_regs[base + b] is .Obj(ao) {
+                let n = it.array_length(mut host, ao)
+                for i in 0..n {
+                    let k = if i < it.rt.small_index_keys.len() { it.rt.small_index_keys[i].clone() } else { let s = ""; std.text.push_u64(mut s, i); s }
+                    arg_vals.push(it.get_property(mut host, .Obj(ao), k)?)
+                }
+            }
+            let res = it.construct_with_target(mut host, super_ctor, arg_vals, new_target)?
+            if it.rt.vm_frames[top].this_initialized {
+                fail it.throw_error(mut host, 4, "super constructor may only be called once")
+            }
+            it.rt.vm_frames[top].this_val = res
+            it.rt.vm_frames[top].this_initialized = true
+            it.init_instance_elements(mut host, res, fo)?
+            it.rt.vm_regs[base + a] = res
+        },
+        113 => { // GetSuperProp (a=dst, b=key_reg)
+            if !it.rt.vm_frames[top].this_initialized {
+                fail it.throw_error(mut host, 4, "must call super constructor in derived class before accessing 'this'")
+            }
+            let receiver = it.rt.vm_frames[top].this_val
+            let sbase = if it.rt.vm_frames[top].home_obj is .Some(ho) {
+                if it.rt.objects[ho.to_u64()].proto is .Some(bp) { Value.Obj(bp) } else { Value.Null }
+            } else {
+                Value.Null
+            }
+            let key = it.to_key(mut host, it.rt.vm_regs[base + b])?
+            it.rt.vm_regs[base + a] = it.get_super_prop(mut host, sbase, receiver, key)?
+        },
+        114 => { // SetSuperProp (a=key_reg, b=val_reg)
+            if !it.rt.vm_frames[top].this_initialized {
+                fail it.throw_error(mut host, 4, "must call super constructor in derived class before accessing 'this'")
+            }
+            let receiver = it.rt.vm_frames[top].this_val
+            let sbase = if it.rt.vm_frames[top].home_obj is .Some(ho) {
+                if it.rt.objects[ho.to_u64()].proto is .Some(bp) { Value.Obj(bp) } else { Value.Null }
+            } else {
+                Value.Null
+            }
+            let key = it.to_key(mut host, it.rt.vm_regs[base + a])?
+            let val = it.rt.vm_regs[base + b]
+            it.set_super_prop(mut host, sbase, receiver, key, val)?
+        },
+        115 => { // GetPrivate (a=dst, b=obj_reg, c=name_idx)
+            let name = it.rt.chunks[cid].names[c].clone()
+            let env = it.rt.vm_frames[top].outer_env
+            let obj = it.rt.vm_regs[base + b]
+            it.rt.vm_regs[base + a] = it.get_priv_prop(mut host, obj, name, env)?
+        },
+        116 => { // SetPrivate (a=obj_reg, b=val_reg, c=name_idx)
+            let name = it.rt.chunks[cid].names[c].clone()
+            let env = it.rt.vm_frames[top].outer_env
+            let obj = it.rt.vm_regs[base + a]
+            let val = it.rt.vm_regs[base + b]
+            it.set_priv_prop(mut host, obj, name, val, env)?
+        },
+        117 => { // PrivateIn (a=dst, b=obj_reg, c=name_idx)
+            let name = it.rt.chunks[cid].names[c].clone()
+            let env = it.rt.vm_frames[top].outer_env
+            let obj = it.rt.vm_regs[base + b]
+            it.rt.vm_regs[base + a] = .Bool(it.eval_private_in(mut host, name, obj, env)?)
         },
         80 => { // ForOfClose
             if it.rt.vm_iters.len() > 0 {
@@ -1590,7 +1712,7 @@ priv fn Interp.vm_do_call<H: sangre_js.binding.Host>(
             _ => .None,
         }
         if user_opt is .Some(uf) {
-            if !uf.is_class_ctor && !uf.implicit_ctor && !uf.is_generator && !uf.is_async && !uf.derived && uf.home_obj is .None {
+            if !uf.is_class_ctor && !uf.implicit_ctor && !uf.is_generator && !uf.is_async && !uf.derived {
                 let cid = match uf.code {
                     .Some(c) => c,
                     .None => {

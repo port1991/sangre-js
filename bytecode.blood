@@ -144,6 +144,13 @@ pub enum VmOp {
     EvalClass,
     // Stage 3A: tagged templates
     GetTemplateObj,
+    // Stage 3C: classes (super call/prop, private members, brand check)
+    SuperCall,
+    GetSuperProp,
+    SetSuperProp,
+    GetPrivate,
+    SetPrivate,
+    PrivateIn,
 }
 
 pub fn op_code(op: VmOp) -> u32 {
@@ -260,6 +267,12 @@ pub fn op_code(op: VmOp) -> u32 {
         .NewTarget => 109,
         .EvalClass => 110,
         .GetTemplateObj => 111,
+        .SuperCall => 112,
+        .GetSuperProp => 113,
+        .SetSuperProp => 114,
+        .GetPrivate => 115,
+        .SetPrivate => 116,
+        .PrivateIn => 117,
     }
 }
 
@@ -377,6 +390,12 @@ pub fn op_name(code: u32) -> str {
         109 => "NewTarget",
         110 => "EvalClass",
         111 => "GetTemplateObj",
+        112 => "SuperCall",
+        113 => "GetSuperProp",
+        114 => "SetSuperProp",
+        115 => "GetPrivate",
+        116 => "SetPrivate",
+        117 => "PrivateIn",
         _ => "Unknown",
     }
 }
@@ -492,6 +511,8 @@ pub struct Chunk {
     pub global_ics: Vec<GlobalIcSlot> = [],
     pub handlers: Vec<VmHandler> = [],
     pub subfns: Vec<SubFnDesc> = [],
+    /// Class evaluation descriptors: (class_node_id, [(name, is_local_cell, slot)]).
+    pub class_evals: Vec<(u32, Vec<(str, bool, u32)>)> = [],
     /// Total register window size (params + locals + temps).
     pub n_regs: u32 = 0,
     /// Number of formal parameters copied into regs 0..n_params.
@@ -535,6 +556,9 @@ pub struct VmFrame {
     /// Destination register in caller frame (ignored for bottom frame).
     pub ret_reg: u32 = 0,
     pub this_val: Value = .Undefined,
+    pub this_initialized: bool = true,
+    pub derived: bool = false,
+    pub home_obj: Option<u32> = .None,
     pub callee: Value = .Undefined,
     pub new_target: Value = .Undefined,
     /// Enclosing tree-walker Env for closures created inside tree-walker frames

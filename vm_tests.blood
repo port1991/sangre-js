@@ -701,3 +701,72 @@ test "vm stage3b: sloppy mapped arguments and default-param unmapped arguments" 
         assert it_t.rt.output[i] == it_v.rt.output[i]
     }
 }
+
+
+test "vm stage3c: classes, derived ctors, super, private members, static blocks, captured locals" {
+    let src = "
+        class Base {
+            #secret = 10;
+            static count = 0;
+            static { Base.count = 100; }
+            constructor(v) {
+                this.v = v;
+                this.#secret += v;
+                Base.count++;
+            }
+            #double() { return this.#secret * 2; }
+            get #val() { return this.#secret; }
+            set #val(x) { this.#secret = x; }
+            readSecret() { return this.#val + ':' + this.#double(); }
+            bumpSecret(n) { this.#val = this.#val + n; this.#secret++; }
+            static hasSecret(o) { return #secret in o; }
+            greet(who) { return 'hi ' + who + ' #' + this.v; }
+        }
+        class Sub extends Base {
+            #tag;
+            constructor(v, tag) {
+                var tdz = false;
+                try { void this.v; } catch (e) { tdz = e instanceof ReferenceError; }
+                super(v);
+                this.tdz = tdz;
+                this.#tag = tag;
+            }
+            greet(who) { return super.greet(who) + ' [' + this.#tag + ']'; }
+            static hasTag(o) { return #tag in o; }
+        }
+        var s = new Sub(5, 'ok');
+        s.bumpSecret(3);
+        console.log(s.tdz, s.readSecret(), s.greet('world'), Base.count, Base.hasSecret(s), Sub.hasTag(s), Sub.hasTag({}));
+
+        function makeCounterClass(start) {
+            let step = 2;
+            class Counter {
+                constructor() { this.n = start; }
+                inc() { start += step; this.n = start; return this.n; }
+            }
+            return { Counter, peek: () => start, setStep: (k) => { step = k; } };
+        }
+        var cc = makeCounterClass(10);
+        var c = new cc.Counter();
+        var a = c.inc();
+        cc.setStep(5);
+        var b = c.inc();
+        console.log(a, b, cc.peek());
+    "
+    let it_t = Interp.new()
+    let ht = NoHost {}
+    let rt = try { it_t.eval_script(mut ht, src)? }
+    assert rt is .Ok(_)
+
+    let it_v = Interp.new()
+    it_v.rt.exec_mode = .Vm
+    it_v.rt.gc_stress = true
+    let hv = NoHost {}
+    let rv = try { it_v.eval_script(mut hv, src)? }
+    assert rv is .Ok(_)
+    assert it_v.rt.vm_fallback_count == 0
+    assert it_t.rt.output.len() == it_v.rt.output.len()
+    for i in 0..it_t.rt.output.len() {
+        assert it_t.rt.output[i] == it_v.rt.output[i]
+    }
+}

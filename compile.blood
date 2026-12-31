@@ -8,23 +8,25 @@ namespace sangre_js
 priv struct ScanInfo {
     has_direct_eval: bool = false,
     mentions_arguments: bool = false,
+    arrow_uses_this_or_super: bool = false,
 }
 
-/// Scans a function's params and body for direct eval(...) and 'arguments',
-/// entering nested arrows but not nested non-arrow functions or class bodies
-/// (JS Engine review decision #4 and #5).
+/// Scans a function's params and body for direct eval(...), 'arguments', and arrow this/super.
 priv fn scan_func(prog: Program, params: Vec<Param>, body: u32) -> ScanInfo {
     let info = ScanInfo {}
     for p in params {
-        scan_node(prog, p.pattern, mut info)
-        if p.default is .Some(d) { scan_node(prog, d, mut info) }
+        scan_node(prog, p.pattern, false, mut info)
+        if p.default is .Some(d) { scan_node(prog, d, false, mut info) }
     }
-    scan_node(prog, body, mut info)
+    scan_node(prog, body, false, mut info)
     info
 }
 
-priv fn scan_node(prog: Program, id: u32, mut info: ScanInfo) {
+priv fn scan_node(prog: Program, id: u32, in_arrow: bool, mut info: ScanInfo) {
     match prog.node(id) {
+        .This | .Super => {
+            if in_arrow { info.arrow_uses_this_or_super = true }
+        },
         .Ident(name) => {
             if name == "arguments" { info.mentions_arguments = true }
         },
@@ -35,123 +37,128 @@ priv fn scan_node(prog: Program, id: u32, mut info: ScanInfo) {
             if prog.node(callee) is .Ident(cname) {
                 if cname == "eval" { info.has_direct_eval = true }
             }
-            scan_node(prog, callee, mut info)
-            for a in args { scan_node(prog, a, mut info) }
+            scan_node(prog, callee, in_arrow, mut info)
+            for a in args { scan_node(prog, a, in_arrow, mut info) }
         },
         .Function(g) | .FunctionExpr(g) => {
             if g.arrow {
                 for p in g.params {
-                    scan_node(prog, p.pattern, mut info)
-                    if p.default is .Some(d) { scan_node(prog, d, mut info) }
+                    scan_node(prog, p.pattern, true, mut info)
+                    if p.default is .Some(d) { scan_node(prog, d, true, mut info) }
                 }
-                scan_node(prog, g.body, mut info)
+                scan_node(prog, g.body, true, mut info)
             }
         },
-        .ClassDecl(_) | .ClassExpr(_) => {},
+        .ClassDecl(cd) | .ClassExpr(cd) => {
+            if cd.super_class is .Some(sc) { scan_node(prog, sc, in_arrow, mut info) }
+            for el in cd.body {
+                if el.computed && el.key_expr != 0 { scan_node(prog, el.key_expr, in_arrow, mut info) }
+            }
+        },
         .Program(stmts) | .Block(stmts) => {
-            for s in stmts { scan_node(prog, s, mut info) }
+            for s in stmts { scan_node(prog, s, in_arrow, mut info) }
         },
         .VarDecl { decls, .. } => {
             for d in decls {
-                if d.target != 0 { scan_node(prog, d.target, mut info) }
-                if d.init is .Some(e) { scan_node(prog, e, mut info) }
+                if d.target != 0 { scan_node(prog, d.target, in_arrow, mut info) }
+                if d.init is .Some(e) { scan_node(prog, e, in_arrow, mut info) }
             }
         },
-        .Return(e) => { if e is .Some(x) { scan_node(prog, x, mut info) } },
+        .Return(e) => { if e is .Some(x) { scan_node(prog, x, in_arrow, mut info) } },
         .If { cond, cons, alt } => {
-            scan_node(prog, cond, mut info)
-            scan_node(prog, cons, mut info)
-            if alt is .Some(a) { scan_node(prog, a, mut info) }
+            scan_node(prog, cond, in_arrow, mut info)
+            scan_node(prog, cons, in_arrow, mut info)
+            if alt is .Some(a) { scan_node(prog, a, in_arrow, mut info) }
         },
         .While { cond, body } => {
-            scan_node(prog, cond, mut info)
-            scan_node(prog, body, mut info)
+            scan_node(prog, cond, in_arrow, mut info)
+            scan_node(prog, body, in_arrow, mut info)
         },
         .DoWhile { body, cond } => {
-            scan_node(prog, body, mut info)
-            scan_node(prog, cond, mut info)
+            scan_node(prog, body, in_arrow, mut info)
+            scan_node(prog, cond, in_arrow, mut info)
         },
         .For { init, cond, update, body } => {
-            if init is .Some(i) { scan_node(prog, i, mut info) }
-            if cond is .Some(c) { scan_node(prog, c, mut info) }
-            if update is .Some(u) { scan_node(prog, u, mut info) }
-            scan_node(prog, body, mut info)
+            if init is .Some(i) { scan_node(prog, i, in_arrow, mut info) }
+            if cond is .Some(c) { scan_node(prog, c, in_arrow, mut info) }
+            if update is .Some(u) { scan_node(prog, u, in_arrow, mut info) }
+            scan_node(prog, body, in_arrow, mut info)
         },
         .ForIn { left, right, body, .. } => {
-            scan_node(prog, left, mut info)
-            scan_node(prog, right, mut info)
-            scan_node(prog, body, mut info)
+            scan_node(prog, left, in_arrow, mut info)
+            scan_node(prog, right, in_arrow, mut info)
+            scan_node(prog, body, in_arrow, mut info)
         },
-        .Throw(e) | .ExprStmt(e) | .Spread(e) | .Await(e) => scan_node(prog, e, mut info),
+        .Throw(e) | .ExprStmt(e) | .Spread(e) | .Await(e) => scan_node(prog, e, in_arrow, mut info),
         .Try { block, catch_param, catch_body, finally_body } => {
-            scan_node(prog, block, mut info)
-            if catch_param is .Some(cp) { scan_node(prog, cp, mut info) }
-            if catch_body is .Some(cb) { scan_node(prog, cb, mut info) }
-            if finally_body is .Some(fb) { scan_node(prog, fb, mut info) }
+            scan_node(prog, block, in_arrow, mut info)
+            if catch_param is .Some(cp) { scan_node(prog, cp, in_arrow, mut info) }
+            if catch_body is .Some(cb) { scan_node(prog, cb, in_arrow, mut info) }
+            if finally_body is .Some(fb) { scan_node(prog, fb, in_arrow, mut info) }
         },
         .Switch { cond, cases } => {
-            scan_node(prog, cond, mut info)
+            scan_node(prog, cond, in_arrow, mut info)
             for c in cases {
-                if c.cond is .Some(cc) { scan_node(prog, cc, mut info) }
-                for s in c.body { scan_node(prog, s, mut info) }
+                if c.cond is .Some(cc) { scan_node(prog, cc, in_arrow, mut info) }
+                for s in c.body { scan_node(prog, s, in_arrow, mut info) }
             }
         },
-        .Labeled { body, .. } => scan_node(prog, body, mut info),
-        .Template { exprs, .. } => { for e in exprs { scan_node(prog, e, mut info) } },
+        .Labeled { body, .. } => scan_node(prog, body, in_arrow, mut info),
+        .Template { exprs, .. } => { for e in exprs { scan_node(prog, e, in_arrow, mut info) } },
         .TaggedTemplate { tag, template } => {
-            scan_node(prog, tag, mut info)
-            scan_node(prog, template, mut info)
+            scan_node(prog, tag, in_arrow, mut info)
+            scan_node(prog, template, in_arrow, mut info)
         },
         .Array(elems) => {
-            for e in elems { if e is .Some(x) { scan_node(prog, x, mut info) } }
+            for e in elems { if e is .Some(x) { scan_node(prog, x, in_arrow, mut info) } }
         },
         .Object(props) => {
             for p in props {
-                if p.computed && p.key_expr != 0 { scan_node(prog, p.key_expr, mut info) }
-                scan_node(prog, p.value, mut info)
+                if p.computed && p.key_expr != 0 { scan_node(prog, p.key_expr, in_arrow, mut info) }
+                scan_node(prog, p.value, in_arrow, mut info)
             }
         },
-        .Unary { arg, .. } | .Update { arg, .. } => scan_node(prog, arg, mut info),
+        .Unary { arg, .. } | .Update { arg, .. } => scan_node(prog, arg, in_arrow, mut info),
         .Binary { left, right, .. } => {
-            scan_node(prog, left, mut info)
-            scan_node(prog, right, mut info)
+            scan_node(prog, left, in_arrow, mut info)
+            scan_node(prog, right, in_arrow, mut info)
         },
         .Assign { target, value, .. } => {
-            scan_node(prog, target, mut info)
-            scan_node(prog, value, mut info)
+            scan_node(prog, target, in_arrow, mut info)
+            scan_node(prog, value, in_arrow, mut info)
         },
         .Cond { cond, cons, alt } => {
-            scan_node(prog, cond, mut info)
-            scan_node(prog, cons, mut info)
-            scan_node(prog, alt, mut info)
+            scan_node(prog, cond, in_arrow, mut info)
+            scan_node(prog, cons, in_arrow, mut info)
+            scan_node(prog, alt, in_arrow, mut info)
         },
         .Member { object, property, computed } => {
-            scan_node(prog, object, mut info)
-            if computed { scan_node(prog, property, mut info) }
+            scan_node(prog, object, in_arrow, mut info)
+            if computed { scan_node(prog, property, in_arrow, mut info) }
         },
-        .PrivateMember { object, .. } => scan_node(prog, object, mut info),
-        .PrivateIn { right, .. } => scan_node(prog, right, mut info),
+        .PrivateMember { object, .. } => scan_node(prog, object, in_arrow, mut info),
+        .PrivateIn { right, .. } => scan_node(prog, right, in_arrow, mut info),
         .New { callee, args } => {
-            scan_node(prog, callee, mut info)
-            for a in args { scan_node(prog, a, mut info) }
+            scan_node(prog, callee, in_arrow, mut info)
+            for a in args { scan_node(prog, a, in_arrow, mut info) }
         },
-        .Seq(es) => { for e in es { scan_node(prog, e, mut info) } },
+        .Seq(es) => { for e in es { scan_node(prog, e, in_arrow, mut info) } },
         .PatArray(elems) => {
             for e in elems {
                 if e is .Some(ae) {
-                    scan_node(prog, ae.target, mut info)
-                    if ae.default is .Some(d) { scan_node(prog, d, mut info) }
+                    scan_node(prog, ae.target, in_arrow, mut info)
+                    if ae.default is .Some(d) { scan_node(prog, d, in_arrow, mut info) }
                 }
             }
         },
         .PatObject(elems) => {
             for oe in elems {
-                if oe.computed && oe.key_expr != 0 { scan_node(prog, oe.key_expr, mut info) }
-                scan_node(prog, oe.target, mut info)
-                if oe.default is .Some(d) { scan_node(prog, d, mut info) }
+                if oe.computed && oe.key_expr != 0 { scan_node(prog, oe.key_expr, in_arrow, mut info) }
+                scan_node(prog, oe.target, in_arrow, mut info)
+                if oe.default is .Some(d) { scan_node(prog, d, in_arrow, mut info) }
             }
         },
-        .Yield { arg, .. } => { if arg is .Some(a) { scan_node(prog, a, mut info) } },
+        .Yield { arg, .. } => { if arg is .Some(a) { scan_node(prog, a, in_arrow, mut info) } },
         _ => {},
     }
 }
@@ -167,6 +174,13 @@ priv fn collect_nested_refs(prog: Program, id: u32, inside_nested: bool, mut out
                 if p.default is .Some(d) { collect_nested_refs(prog, d, true, mut out) }
             }
             collect_nested_refs(prog, g.body, true, mut out)
+        },
+        .ClassDecl(cd) | .ClassExpr(cd) => {
+            if cd.super_class is .Some(sc) { collect_nested_refs(prog, sc, true, mut out) }
+            for el in cd.body {
+                if el.computed && el.key_expr != 0 { collect_nested_refs(prog, el.key_expr, true, mut out) }
+                if el.value != 0 { collect_nested_refs(prog, el.value, true, mut out) }
+            }
         },
         .Program(stmts) | .Block(stmts) => {
             for s in stmts { collect_nested_refs(prog, s, inside_nested, mut out) }
@@ -247,6 +261,8 @@ priv fn collect_nested_refs(prog: Program, id: u32, inside_nested: bool, mut out
             collect_nested_refs(prog, object, inside_nested, mut out)
             if computed { collect_nested_refs(prog, property, inside_nested, mut out) }
         },
+        .PrivateMember { object, .. } => collect_nested_refs(prog, object, inside_nested, mut out),
+        .PrivateIn { right, .. } => collect_nested_refs(prog, right, inside_nested, mut out),
         .Call { callee, args } | .New { callee, args } => {
             collect_nested_refs(prog, callee, inside_nested, mut out)
             for a in args { collect_nested_refs(prog, a, inside_nested, mut out) }
@@ -602,7 +618,7 @@ priv fn Compiler.compile_subfn_ex(mut c: Compiler, mut rt: Rt, node_id: u32, g: 
     }
     let child_caps = c.build_child_caps()
     let child_strict = c.chunk.strict || g.strict
-    let res = compile_func_inner(mut rt, c.src, node_id, g, child_strict, child_caps)
+    let res = compile_func_inner(mut rt, c.src, node_id, g, child_strict, false, child_caps)
     match res {
         .Some((child_chunk_id, captures)) => {
             let sf_idx = c.chunk.subfns.len().to_u32()
@@ -640,14 +656,10 @@ priv fn Compiler.compile_expr_named(mut c: Compiler, mut rt: Rt, id: u32, inferr
         }
         if prog.node(id) is .ClassExpr(cd) {
             if cd.name.is_empty() {
-                if id >= 65000 || c.class_captures_local(prog, id) {
-                    c.abort("class expr captures local")
-                    return
-                }
                 c.block_cost = c.block_cost + 1
                 let ci = c.add_const(rt.intern(inferred_name))
                 let _ = c.emit(pack_abx(.LoadConst, dst, ci))
-                let _ = c.emit(pack_abx(.EvalClass, dst, id))
+                c.emit_eval_class(prog, id, dst)
                 return
             }
         }
@@ -877,19 +889,39 @@ priv fn Compiler.compile_pattern(mut c: Compiler, mut rt: Rt, pat_id: u32, val_r
 }
 
 /// True if a ClassDecl/ClassExpr references any enclosing VM local or upvalue.
-priv fn Compiler.class_captures_local(c: Compiler, prog: Program, id: u32) -> bool {
+priv fn Compiler.emit_eval_class(mut c: Compiler, prog: Program, id: u32, dst: u32) {
     let refs = Map.new<str, bool>()
     collect_nested_refs(prog, id, true, mut refs)
-    for l in c.locals {
-        if refs.contains(l.name) { return true }
+    let caps: Vec<(str, bool, u32)> = []
+    let seen = Map.new<str, bool>()
+    let i = c.locals.len()
+    while i > 0 {
+        i = i - 1
+        let l = c.locals[i]
+        if refs.contains(l.name) && !seen.contains(l.name) {
+            let _ = seen.insert(l.name.clone(), true)
+            if l.cell_slot is .Some(cs) {
+                caps.push((l.name.clone(), true, cs))
+            } else {
+                c.abort("uncaptured local in class")
+                return
+            }
+        }
     }
-    for u in c.upvals {
-        if refs.contains(u.name) { return true }
+    let ec_names: Vec<str> = []
+    for ec in c.enclosing_caps { ec_names.push(ec.name.clone()) }
+    for ename in ec_names {
+        if refs.contains(ename) && !seen.contains(ename) {
+            if c.find_or_add_upval(ename) is .Some(us) {
+                let _ = seen.insert(ename.clone(), true)
+                caps.push((ename.clone(), false, us.upval_idx))
+            }
+        }
     }
-    for ec in c.enclosing_caps {
-        if refs.contains(ec.name) { return true }
-    }
-    false
+    let idx = c.chunk.class_evals.len().to_u32()
+    if idx >= 65000 { c.abort("too many class evals"); return }
+    c.chunk.class_evals.push((id, move caps))
+    let _ = c.emit(pack_abx(.EvalClass, dst, idx))
 }
 
 priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
@@ -1039,12 +1071,8 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
                     } else {
                         if prog.node(p.value) is .ClassExpr(cd) {
                             if cd.name.is_empty() {
-                                if p.value >= 65000 || c.class_captures_local(prog, p.value) {
-                                    c.abort("class expr captures local")
-                                    return
-                                }
                                 let _ = c.emit(pack_abc(.Mov, vr, kr, 0))
-                                let _ = c.emit(pack_abx(.EvalClass, vr, p.value))
+                                c.emit_eval_class(prog, p.value, vr)
                             } else {
                                 c.compile_expr(mut rt, p.value, vr)
                             }
@@ -1208,12 +1236,8 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             c.temp_top = saved
         },
         .ClassExpr(_) => {
-            if id >= 65000 || c.class_captures_local(prog, id) {
-                c.abort("class expr captures local")
-                return
-            }
             let _ = c.emit(pack_abc(.LoadUndef, dst, 0, 0))
-            let _ = c.emit(pack_abx(.EvalClass, dst, id))
+            c.emit_eval_class(prog, id, dst)
         },
         .Unary { op, arg } => {
             if op == "typeof" {
@@ -1231,6 +1255,7 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             if op == "delete" {
                 match prog.node(arg) {
                     .Member { object, property, computed } => {
+                        if prog.node(object) is .Super { c.abort("delete super"); return }
                         let saved = c.temp_top
                         let or = c.alloc_temp()
                         c.compile_expr(mut rt, object, or)
@@ -1345,6 +1370,21 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
         },
         .Member { object, property, computed } => {
             let saved = c.temp_top
+            if prog.node(object) is .Super {
+                let kr = c.alloc_temp()
+                if computed {
+                    c.compile_expr(mut rt, property, kr)
+                } else if prog.node(property) is .Ident(pk) {
+                    let ci = c.add_const(rt.intern(pk))
+                    let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                } else {
+                    c.abort("non-ident static super member")
+                    return
+                }
+                let _ = c.emit(pack_abc(.GetSuperProp, dst, kr, 0))
+                c.temp_top = saved
+                return
+            }
             let or = c.alloc_temp()
             c.compile_expr(mut rt, object, or)
             if computed {
@@ -1359,7 +1399,47 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
             }
             c.temp_top = saved
         },
+        .PrivateMember { object, name } => {
+            let saved = c.temp_top
+            let or = c.alloc_temp()
+            c.compile_expr(mut rt, object, or)
+            let ni = c.add_name(name)
+            let _ = c.emit(pack_abc(.GetPrivate, dst, or, ni))
+            c.temp_top = saved
+        },
+        .PrivateIn { name, right } => {
+            let saved = c.temp_top
+            let rr = c.alloc_temp()
+            c.compile_expr(mut rt, right, rr)
+            let ni = c.add_name(name)
+            let _ = c.emit(pack_abc(.PrivateIn, dst, rr, ni))
+            c.temp_top = saved
+        },
         .Call { callee, args } => {
+            if prog.node(callee) is .Super {
+                let saved = c.temp_top
+                let arr_reg = c.alloc_temp()
+                let _ = c.emit(pack_abc(.NewArray, arr_reg, 0, 0))
+                let arg_saved = c.temp_top
+                for a in args {
+                    let ar = c.alloc_temp()
+                    match prog.node(a) {
+                        .Spread(inner) => {
+                            c.compile_expr(mut rt, inner, ar)
+                            let _ = c.emit(pack_abc(.ArraySpread, arr_reg, ar, 0))
+                        },
+                        _ => {
+                            c.compile_expr(mut rt, a, ar)
+                            let _ = c.emit(pack_abc(.ArrayPush, arr_reg, ar, 0))
+                        },
+                    }
+                    c.temp_top = arg_saved
+                }
+                c.flush_charge()
+                let _ = c.emit(pack_abc(.SuperCall, dst, arr_reg, 0))
+                c.temp_top = saved
+                return
+            }
             let has_spread = args.len() > 100
             for a in args {
                 if prog.node(a) is .Spread(_) { has_spread = true; break }
@@ -1370,19 +1450,40 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
                 let fn_reg = c.alloc_temp()
                 match prog.node(callee) {
                     .Member { object, property, computed } => {
-                        c.compile_expr(mut rt, object, base)
-                        if computed {
+                        if prog.node(object) is .Super {
+                            let _ = c.emit(pack_abc(.LoadThis, base, 0, 0))
                             let kr = c.alloc_temp()
-                            c.compile_expr(mut rt, property, kr)
-                            let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                            if computed {
+                                c.compile_expr(mut rt, property, kr)
+                            } else if prog.node(property) is .Ident(pk) {
+                                let ci = c.add_const(rt.intern(pk))
+                                let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                            } else {
+                                c.abort("non-ident super spread call")
+                                return
+                            }
+                            let _ = c.emit(pack_abc(.GetSuperProp, fn_reg, kr, 0))
                             c.temp_top = fn_reg + 1
-                        } else if prog.node(property) is .Ident(pk) {
-                            let ic = c.add_ic(pk)
-                            let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
                         } else {
-                            c.abort("non-ident spread method call")
-                            return
+                            c.compile_expr(mut rt, object, base)
+                            if computed {
+                                let kr = c.alloc_temp()
+                                c.compile_expr(mut rt, property, kr)
+                                let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                                c.temp_top = fn_reg + 1
+                            } else if prog.node(property) is .Ident(pk) {
+                                let ic = c.add_ic(pk)
+                                let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
+                            } else {
+                                c.abort("non-ident spread method call")
+                                return
+                            }
                         }
+                    },
+                    .PrivateMember { object, name } => {
+                        c.compile_expr(mut rt, object, base)
+                        let ni = c.add_name(name)
+                        let _ = c.emit(pack_abc(.GetPrivate, fn_reg, base, ni))
                     },
                     _ => {
                         let _ = c.emit(pack_abc(.LoadUndef, base, 0, 0))
@@ -1417,19 +1518,48 @@ priv fn Compiler.compile_expr(mut c: Compiler, mut rt: Rt, id: u32, dst: u32) {
                     // Method call: regs[base] = this (obj), regs[base+1] = fn, regs[base+2..] = args
                     let base = c.alloc_temp()
                     let fn_reg = c.alloc_temp()
-                    c.compile_expr(mut rt, object, base)
-                    if computed {
+                    if prog.node(object) is .Super {
+                        let _ = c.emit(pack_abc(.LoadThis, base, 0, 0))
                         let kr = c.alloc_temp()
-                        c.compile_expr(mut rt, property, kr)
-                        let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                        if computed {
+                            c.compile_expr(mut rt, property, kr)
+                        } else if prog.node(property) is .Ident(pk) {
+                            let ci = c.add_const(rt.intern(pk))
+                            let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                        } else {
+                            c.abort("non-ident super method call")
+                            return
+                        }
+                        let _ = c.emit(pack_abc(.GetSuperProp, fn_reg, kr, 0))
                         c.temp_top = fn_reg + 1
-                    } else if prog.node(property) is .Ident(pk) {
-                        let ic = c.add_ic(pk)
-                        let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
                     } else {
-                        c.abort("non-ident method call")
-                        return
+                        c.compile_expr(mut rt, object, base)
+                        if computed {
+                            let kr = c.alloc_temp()
+                            c.compile_expr(mut rt, property, kr)
+                            let _ = c.emit(pack_abc(.GetElem, fn_reg, base, kr))
+                            c.temp_top = fn_reg + 1
+                        } else if prog.node(property) is .Ident(pk) {
+                            let ic = c.add_ic(pk)
+                            let _ = c.emit(pack_abc(.GetProp, fn_reg, base, ic))
+                        } else {
+                            c.abort("non-ident method call")
+                            return
+                        }
                     }
+                    for a in args {
+                        let ar = c.alloc_temp()
+                        c.compile_expr(mut rt, a, ar)
+                    }
+                    c.flush_charge()
+                    let _ = c.emit(pack_abc(.CallMethod, dst, base, args.len().to_u32()))
+                },
+                .PrivateMember { object, name } => {
+                    let base = c.alloc_temp()
+                    let fn_reg = c.alloc_temp()
+                    c.compile_expr(mut rt, object, base)
+                    let ni = c.add_name(name)
+                    let _ = c.emit(pack_abc(.GetPrivate, fn_reg, base, ni))
                     for a in args {
                         let ar = c.alloc_temp()
                         c.compile_expr(mut rt, a, ar)
@@ -1533,8 +1663,43 @@ priv fn Compiler.compile_update(mut c: Compiler, mut rt: Rt, arg: u32, is_inc: b
             if prefix { let _ = c.emit(pack_abc(.Mov, dst, old, 0)) }
             c.temp_top = saved
         },
+        .PrivateMember { object, name } => {
+            let saved = c.temp_top
+            let or = c.alloc_temp()
+            c.compile_expr(mut rt, object, or)
+            let ni = c.add_name(name)
+            let old = c.alloc_temp()
+            let _ = c.emit(pack_abc(.GetPrivate, old, or, ni))
+            let _ = c.emit(pack_abc(.ToNum, old, old, 0))
+            if !prefix { let _ = c.emit(pack_abc(.Mov, dst, old, 0)) }
+            let _ = c.emit(pack_abc(op, old, 0, 0))
+            let _ = c.emit(pack_abc(.SetPrivate, or, old, ni))
+            if prefix { let _ = c.emit(pack_abc(.Mov, dst, old, 0)) }
+            c.temp_top = saved
+        },
         .Member { object, property, computed } => {
             let saved = c.temp_top
+            if prog.node(object) is .Super {
+                let kr = c.alloc_temp()
+                if computed {
+                    c.compile_expr(mut rt, property, kr)
+                } else if prog.node(property) is .Ident(pk) {
+                    let ci = c.add_const(rt.intern(pk))
+                    let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                } else {
+                    c.abort("update non-ident super member")
+                    return
+                }
+                let old = c.alloc_temp()
+                let _ = c.emit(pack_abc(.GetSuperProp, old, kr, 0))
+                let _ = c.emit(pack_abc(.ToNum, old, old, 0))
+                if !prefix { let _ = c.emit(pack_abc(.Mov, dst, old, 0)) }
+                let _ = c.emit(pack_abc(op, old, 0, 0))
+                let _ = c.emit(pack_abc(.SetSuperProp, kr, old, 0))
+                if prefix { let _ = c.emit(pack_abc(.Mov, dst, old, 0)) }
+                c.temp_top = saved
+                return
+            }
             let or = c.alloc_temp()
             c.compile_expr(mut rt, object, or)
             if computed {
@@ -1597,8 +1762,39 @@ priv fn Compiler.compile_assign(mut c: Compiler, mut rt: Rt, op: str, target: u3
                 c.emit_store_ident(name, dst)
                 c.patch_bx(j, c.chunk.code.len().to_u32())
             },
+            .PrivateMember { object, name } => {
+                let saved = c.temp_top
+                let or = c.alloc_temp()
+                c.compile_expr(mut rt, object, or)
+                let ni = c.add_name(name)
+                let _ = c.emit(pack_abc(.GetPrivate, dst, or, ni))
+                let j = c.emit(pack_abx(jop, dst, 0))
+                c.compile_expr(mut rt, value, dst)
+                let _ = c.emit(pack_abc(.SetPrivate, or, dst, ni))
+                c.patch_bx(j, c.chunk.code.len().to_u32())
+                c.temp_top = saved
+            },
             .Member { object, property, computed } => {
                 let saved = c.temp_top
+                if prog.node(object) is .Super {
+                    let kr = c.alloc_temp()
+                    if computed {
+                        c.compile_expr(mut rt, property, kr)
+                    } else if prog.node(property) is .Ident(pk) {
+                        let ci = c.add_const(rt.intern(pk))
+                        let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                    } else {
+                        c.abort("logical assign non-ident super")
+                        return
+                    }
+                    let _ = c.emit(pack_abc(.GetSuperProp, dst, kr, 0))
+                    let j = c.emit(pack_abx(jop, dst, 0))
+                    c.compile_expr(mut rt, value, dst)
+                    let _ = c.emit(pack_abc(.SetSuperProp, kr, dst, 0))
+                    c.patch_bx(j, c.chunk.code.len().to_u32())
+                    c.temp_top = saved
+                    return
+                }
                 let or = c.alloc_temp()
                 c.compile_expr(mut rt, object, or)
                 if computed {
@@ -1650,8 +1846,55 @@ priv fn Compiler.compile_assign(mut c: Compiler, mut rt: Rt, op: str, target: u3
                 c.abort("unknown assign op")
             }
         },
+        .PrivateMember { object, name } => {
+            let saved = c.temp_top
+            let or = c.alloc_temp()
+            c.compile_expr(mut rt, object, or)
+            let ni = c.add_name(name)
+            if op == "=" {
+                c.compile_expr(mut rt, value, dst)
+                let _ = c.emit(pack_abc(.SetPrivate, or, dst, ni))
+            } else if compound_op(op) is .Some(bo) {
+                let lr = c.alloc_temp()
+                let _ = c.emit(pack_abc(.GetPrivate, lr, or, ni))
+                let rr = c.alloc_temp()
+                c.compile_expr(mut rt, value, rr)
+                let _ = c.emit(pack_abc(bo, dst, lr, rr))
+                let _ = c.emit(pack_abc(.SetPrivate, or, dst, ni))
+            } else {
+                c.abort("unknown private assign op")
+            }
+            c.temp_top = saved
+        },
         .Member { object, property, computed } => {
             let saved = c.temp_top
+            if prog.node(object) is .Super {
+                let kr = c.alloc_temp()
+                if computed {
+                    c.compile_expr(mut rt, property, kr)
+                } else if prog.node(property) is .Ident(pk) {
+                    let ci = c.add_const(rt.intern(pk))
+                    let _ = c.emit(pack_abx(.LoadConst, kr, ci))
+                } else {
+                    c.abort("assign non-ident super member")
+                    return
+                }
+                if op == "=" {
+                    c.compile_expr(mut rt, value, dst)
+                    let _ = c.emit(pack_abc(.SetSuperProp, kr, dst, 0))
+                } else if compound_op(op) is .Some(bo) {
+                    let lr = c.alloc_temp()
+                    let _ = c.emit(pack_abc(.GetSuperProp, lr, kr, 0))
+                    let rr = c.alloc_temp()
+                    c.compile_expr(mut rt, value, rr)
+                    let _ = c.emit(pack_abc(bo, dst, lr, rr))
+                    let _ = c.emit(pack_abc(.SetSuperProp, kr, dst, 0))
+                } else {
+                    c.abort("unknown super assign op")
+                }
+                c.temp_top = saved
+                return
+            }
             let or = c.alloc_temp()
             c.compile_expr(mut rt, object, or)
             if computed {
@@ -1850,13 +2093,9 @@ priv fn Compiler.compile_stmt(mut c: Compiler, mut rt: Rt, id: u32) {
             c.compile_try(mut rt, block, catch_param, catch_body, finally_body)
         },
         .ClassDecl(cd) => {
-            if id >= 65000 || c.class_captures_local(prog, id) {
-                c.abort("class decl captures local")
-                return
-            }
             let r = c.alloc_temp()
             let _ = c.emit(pack_abc(.LoadUndef, r, 0, 0))
-            let _ = c.emit(pack_abx(.EvalClass, r, id))
+            c.emit_eval_class(prog, id, r)
             if c.find_local(cd.name) is .Some(ls) {
                 c.emit_store_local(ls, r, true)
             } else if c.is_script && c.scope_depth == 0 {
@@ -2384,7 +2623,7 @@ priv fn Compiler.compile_try(mut c: Compiler, mut rt: Rt, block: u32, catch_para
 }
 
 /// Inner function compiler, returning (chunk_id, captures) or None on fallback.
-priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: bool, enclosing_caps: Vec<EnclosingCap>) -> Option<(u32, Vec<UpvalCapture>)> {
+priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: bool, derived: bool, enclosing_caps: Vec<EnclosingCap>) -> Option<(u32, Vec<UpvalCapture>)> {
     if g.is_generator || g.is_async { return .None }
     let prog = rt.progs[src.to_u64()]
     // Inspect parameters: simple, default, rest, and destructuring patterns.
@@ -2414,6 +2653,7 @@ priv fn compile_func_inner(mut rt: Rt, src: u32, node_id: u32, g: Func, strict: 
     }
     let scan = scan_func(prog, g.params, g.body)
     if scan.has_direct_eval { return .None }
+    if derived && scan.arrow_uses_this_or_super { return .None }
     // Stage 3B: sloppy mapped arguments (simple params, non-strict) and unmapped arguments
     // (strict, or non-simple params with default/rest/destructuring).
     let needs_args = !g.arrow && scan.mentions_arguments
@@ -2801,7 +3041,7 @@ priv fn inside_sloppy_direct_eval(prog: Program, cur: u32, target: u32, ancestor
 
 /// Compiles a UserFn into Rt.chunks. Returns Some(chunk_id) or None on fallback.
 pub fn compile_user_fn(mut rt: Rt, f: UserFn) -> Option<u32> {
-    if f.is_generator || f.is_async || f.is_class_ctor || f.derived || f.implicit_ctor || f.home_obj is .Some(_) || (f.arrow && f.env != rt.global_env) {
+    if f.is_generator || f.is_async || f.implicit_ctor || (f.arrow && f.env != rt.global_env) {
         rt.vm_fallback_count = rt.vm_fallback_count + 1
         return .None
     }
@@ -2817,7 +3057,7 @@ pub fn compile_user_fn(mut rt: Rt, f: UserFn) -> Option<u32> {
             return .None
         },
     }
-    match compile_func_inner(mut rt, f.source, f.node, g, f.strict, []) {
+    match compile_func_inner(mut rt, f.source, f.node, g, f.strict, f.derived, []) {
         .Some((cid, _)) => {
             rt.vm_compiled_count = rt.vm_compiled_count + 1
             .Some(cid)
@@ -2834,7 +3074,7 @@ pub fn compile_script(mut rt: Rt, src: u32, stmts: Vec<u32>) -> Option<u32> {
     let prog = rt.progs[src.to_u64()]
     let info = ScanInfo {}
     for s in stmts {
-        scan_node(prog, s, mut info)
+        scan_node(prog, s, false, mut info)
         let _ = s
     }
     if info.has_direct_eval {

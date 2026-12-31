@@ -317,6 +317,34 @@ pub fn Interp.put_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
     match rf {
         .Binding { name, env, strict } => {
             if env is .Some(e) {
+                if !it.rt.vm_bridge_cells.is_empty() {
+                    let cid_opt: Option<u32> = .None
+                    if it.rt.vm_bridge_cells.get_view(e) is .Some(pairs) {
+                        for (pn, cid) in pairs {
+                            if pn == name { cid_opt = .Some(cid); break }
+                        }
+                    }
+                    if cid_opt is .Some(cid) {
+                        let cell = it.rt.vm_cells[cid.to_u64()]
+                        if !cell.initialized {
+                            let msg = "cannot access '"
+                            msg.push(name)
+                            msg.push("' before initialization")
+                            fail it.throw_error(mut host, 4, msg)
+                        }
+                        if !cell.mutable {
+                            let msg = "assignment to constant variable '"
+                            msg.push(name)
+                            msg.push("'")
+                            fail it.type_error(mut host, msg)
+                        }
+                        it.rt.vm_cells[cid.to_u64()].value = value
+                        if !it.rt.vm_cell_arg_sync.is_empty() {
+                            it.vm_sync_cell_to_args(mut host, cid, value)
+                        }
+                        return
+                    }
+                }
                 if it.rt.envs[e.to_u64()].vars.get_view(name) is .Some(b) {
                     if !b.initialized {
                         let msg = "cannot access '"

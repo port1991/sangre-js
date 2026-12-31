@@ -250,6 +250,11 @@ priv fn GcState.trace_env(mut st: GcState, rt: Rt, id: u32) {
             for (_, cid) in pairs { st.mark_vm_cell_state(rt, cid) }
         }
     }
+    if !rt.vm_bridge_cells.is_empty() {
+        if rt.vm_bridge_cells.get_view(id) is .Some(pairs) {
+            for (_, cid) in pairs { st.mark_vm_cell_state(rt, cid) }
+        }
+    }
     for (_, pe) in e.priv_names {
         st.mark_val(pe.value)
         st.mark_val(pe.getter)
@@ -385,6 +390,7 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
     for fr in rt.vm_frames {
         st.mark_chunk_state(rt, fr.chunk_id)
         st.mark_val(fr.this_val)
+        if fr.home_obj is .Some(h) { st.mark_o(h) }
         st.mark_val(fr.callee)
         st.mark_val(fr.new_target)
         st.mark_e(fr.outer_env)
@@ -486,6 +492,9 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
             rt.free_envs.push(i.to_u32())
             if !rt.vm_mapped_arg_envs.is_empty() {
                 let _ = rt.vm_mapped_arg_envs.remove(i.to_u32())
+            }
+            if !rt.vm_bridge_cells.is_empty() {
+                let _ = rt.vm_bridge_cells.remove(i.to_u32())
             }
         }
     }
