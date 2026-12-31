@@ -313,6 +313,15 @@ pub fn Interp.set_property<H: sangre_js.binding.Host>(mut it: Interp, mut host: 
     if base is .Obj(so) {
         if it.rt.dom.enabled && it.style_store(mut host, so, key, value)? { return }
     }
+    if base is .Obj(eo) {
+        if it.rt.dom.enabled && key.starts_with("on") && key.len() > 2 {
+            if it.rt.objects[eo.to_u64()].class == .Wrapper || eo == it.rt.global {
+                it.set_handler_property(mut host, eo, key, value)
+                return
+            }
+        }
+    }
+
     if base is .Obj(o) {
         // setter in chain?
         if it.rt.find_prop(o, key) is .Some((_, p)) {

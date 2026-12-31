@@ -1,0 +1,56 @@
+
+namespace sangre_js
+
+test "web location navigator storage" {
+    let (r, h, c) = run_dom("console.log(location.href, location.protocol, location.hostname, location.pathname, navigator.languages[0], typeof self, performance.now() >= 0); localStorage.setItem('a', '1'); sessionStorage.setItem('b', '2'); console.log(localStorage.getItem('a'), sessionStorage.getItem('b'), localStorage.length, localStorage.getItem('missing')); document.cookie = 'x=1'; console.log(document.cookie, document.readyState, document.URL)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "https://example.test/ https: example.test / en-US object true\n1 2 1 null\nx=1 complete https://example.test/\n"
+}
+
+test "web url and encoding" {
+    let (r, h, c) = run_dom("let u = new URL('https://ex.test/a?q=1&q=2#h'); console.log(u.pathname, u.searchParams.get('q'), u.searchParams.getAll('q').length, u.hash, u.toString()); let p = new URLSearchParams('a=1&b=two'); p.append('a', '3'); console.log(p.get('a'), p.toString()); let enc = new TextEncoder().encode('Hi'); console.log(enc.length, enc[0], new TextDecoder().decode(enc)); console.log(atob(btoa('Sangre')), btoa('hi'))")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "/a 1 2 #h https://ex.test/a?q=1&q=2#h\n1 a=1&b=two&a=3\n2 72 Hi\nSangre aGk=\n"
+}
+
+test "web dom mutations and collections" {
+    let (r, h, c) = run_dom("let btn = document.getElementById('btn'); btn.insertAdjacentHTML('afterend', '<span id=s>S</span>'); btn.prepend('P'); document.body.append(document.createElement('i')); let list = document.getElementById('list'); list.className = 'a b'; console.log(document.getElementById('s').textContent, btn.textContent, document.getElementsByTagName('span').length, list.classList.length, list.classList.item(1), btn.nextElementSibling.id, Node.ELEMENT_NODE, document.body instanceof HTMLElement); let ev = new CustomEvent('x', { detail: 7 }); console.log(ev.type, ev.detail); let e = new DOMException('bad', 'SyntaxError'); console.log(e.name)")
+    let _ = h
+    assert c is .Value(_)
+    assert output_of(r) == "S PCount 1 2 b s 1 true\nx 7\nSyntaxError\n"
+}
+
+
+
+test "web onclick property" {
+    let (r, h, c) = run_dom("let b = document.getElementById('btn'); b.onclick = function() { console.log('clicked', event.type) }; console.log(typeof b.onclick)")
+    assert c is .Value(_)
+    let n = h.by_id("btn")
+    if n is .Some(target) {
+        let d = r.dispatch_event(mut h, target, sangre_js.binding.Event { kind: "click" })
+        assert d.errors.len() == 0
+    }
+    assert output_of(r) == "function\nclicked click\n"
+}
+
+fn run_dom_tree(src: str) -> (Realm, FakeHost, sangre_js.binding.Completion) {
+    let h = page_with_button()
+    let r = Realm.create_realm(mut h, sangre_js.binding.RealmConfig { url: "https://example.test/" })
+    r.set_exec_mode(.Tree)
+    let c = r.eval(mut h, src, "test")
+    let _ = r.run_microtasks(mut h)
+    (r, h, c)
+}
+
+test "web apis on tree walker" {
+    let (r, h, c) = run_dom_tree("console.log(location.hostname, navigator.language, typeof localStorage.getItem); localStorage.setItem('k','v'); console.log(localStorage.getItem('k')); let b = document.getElementById('btn'); b.onclick = function() { console.log('tree click') }; console.log(new URL('https://ex.test/a?q=1').searchParams.get('q'))")
+    let _ = c
+    let n = h.by_id("btn")
+    if n is .Some(target) {
+        let d = r.dispatch_event(mut h, target, sangre_js.binding.Event { kind: "click" })
+        let _ = d
+    }
+    assert output_of(r) == "example.test en-US function\nv\n1\ntree click\n"
+}

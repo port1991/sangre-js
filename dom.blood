@@ -80,6 +80,13 @@ pub struct Dom {
     pub tasks: Vec<sangre_js.binding.Task> = [],
     pub limits: sangre_js.binding.Limits = sangre_js.binding.Limits {},
     pub url: str = "",
+    pub location_obj: u32 = 0,
+    pub history_obj: u32 = 0,
+    pub location_override: Option<str> = .None,
+    pub history_state: Value = .Null,
+    pub local_keys: Vec<str> = [],
+    pub session_keys: Vec<str> = [],
+    pub ready_state: str = "complete",
     // prototypes
     pub event_target_proto: u32 = 0,
     pub node_proto: u32 = 0,

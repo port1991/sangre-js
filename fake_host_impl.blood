@@ -1,5 +1,14 @@
 namespace sangre_js
 
+priv fn str_find_cookie(s: str, needle: str) -> Option<u64> {
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        if s[i..i + needle.len()] == needle { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
 
 impl sangre_js.binding.Host for FakeHost {
     fn document(h: FakeHost) -> sangre_js.binding.NodeId { h.id_of(0) }
@@ -322,11 +331,41 @@ impl sangre_js.binding.Host for FakeHost {
         let _ = replace
         h.log.push(url.clone())
     }
-    fn cookie(h: FakeHost) -> str { "" }
-    fn set_cookie(mut h: FakeHost, value: str) { let _ = value }
-    fn storage_get(h: FakeHost, session: bool, key: str) -> Option<str> { let _ = session; let _ = key; .None }
+    fn cookie(h: FakeHost) -> str { h.cookie_jar.clone() }
+    fn set_cookie(mut h: FakeHost, value: str) {
+        let pair = value.clone()
+        if str_find_cookie(pair, ";") is .Some(ci) { pair = pair[0..ci].clone() }
+        let name = pair.clone()
+        if str_find_cookie(pair, "=") is .Some(ci) { name = pair[0..ci].clone() }
+        let kept: Vec<str> = []
+        if h.cookie_jar != "" {
+            for part in h.cookie_jar.split("; ") {
+                let pn = part.clone()
+                if str_find_cookie(part, "=") is .Some(ci) { pn = part[0..ci].clone() }
+                if pn != name { kept.push(part.clone()) }
+            }
+        }
+        if pair.contains("=") { kept.push(pair) }
+        let out = ""
+        let first = true
+        for p in kept {
+            if !first { out.push("; ") }
+            out.push(p)
+            first = false
+        }
+        h.cookie_jar = out
+    }
+    fn storage_get(h: FakeHost, session: bool, key: str) -> Option<str> {
+        let store = if session { h.session_store.clone() } else { h.local_store.clone() }
+        for (k, v) in store { if k == key { return .Some(v.clone()) } }
+        .None
+    }
     fn storage_set(mut h: FakeHost, session: bool, key: str, value: Option<str>) fails { sangre_js.binding.HostError } {
-        let _ = session; let _ = key; let _ = value
+        let store = if session { h.session_store.clone() } else { h.local_store.clone() }
+        let next: Vec<(str, str)> = []
+        for (k, v) in store { if k != key { next.push((k.clone(), v.clone())) } }
+        if value is .Some(val) { next.push((key.clone(), val.clone())) }
+        if session { h.session_store = next } else { h.local_store = next }
     }
     fn console(mut h: FakeHost, level: sangre_js.binding.Level, text: str) {
         let _ = level

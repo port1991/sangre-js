@@ -225,6 +225,8 @@ priv fn Interp.event_stopped_now(it: Interp, o: u32) -> bool {
 /// Listener exceptions are returned and do not stop dispatch.
 pub fn Interp.dispatch_dom_event<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, target: sangre_js.binding.NodeId, eo: u32) -> Vec<Thrown> fails { Thrown } {
     let errors: Vec<Thrown> = []
+    let prev_event = it.rt.own(it.rt.global, "event")
+    it.rt.put_own(it.rt.global, "event", .Obj(eo))
     let path = it.event_path(mut host, target)?
     it.edit_event(eo, 0, .Some(target), 0)
     let kind = it.event_kind(eo)
@@ -249,6 +251,7 @@ pub fn Interp.dispatch_dom_event<H: sangre_js.binding.Host>(mut it: Interp, mut 
         }
     }
     it.edit_event(eo, 2, .None, 0)
+    if prev_event is .Some(p) { it.rt.put_own(it.rt.global, "event", p.value) } else { it.rt.put_own(it.rt.global, "event", .Undefined) }
     errors
 }
 

@@ -187,6 +187,7 @@ pub fn Interp.install_dom<H: sangre_js.binding.Host>(mut it: Interp, mut host: H
     let doc = host.document()
     let dw = it.wrap_node(mut host, doc)
     it.rt.define(g, "document", Property { value: dw, enumerable: false })
+    it.install_web(mut host)
 }
 
 /// Returns the wrapper for a node, creating it on first use.

@@ -309,6 +309,7 @@ pub fn Interp.dom_native<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
     if id >= D_CL_ADD && id <= D_CL_CONTAINS { return it.class_list_native(mut host, id, this_val, args)? }
     if (id >= D_ADD_LISTENER && id <= D_DISPATCH) || (id >= D_EV_PREVENT && id <= D_EV_GET) { return it.event_native(mut host, id, fo, this_val, args)? }
     if id >= D_SET_TIMEOUT && id <= D_RESP_GET { return it.async_native(mut host, id, fo, this_val, args)? }
+    if id >= D_WEB && id <= D_WEB_SET { return it.web_native(mut host, id, fo, this_val, args)? }
     fail it.type_error(mut host, "unknown DOM function")
 }
 
