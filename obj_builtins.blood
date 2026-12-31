@@ -529,6 +529,7 @@ pub fn Interp.define_own_property_key<H: sangre_js.binding.Host>(mut it: Interp,
         p.configurable = d.has_configurable && d.configurable
         it.rt.define_key(o, key, p)
         it.array_index_grew(mut host, o, arr_index)
+        if key is .Str(ak) { it.args_after_define(o, ak, d) }
         return
     }
     let cur = Property {}
@@ -574,6 +575,7 @@ pub fn Interp.define_own_property_key<H: sangre_js.binding.Host>(mut it: Interp,
     if d.has_configurable { p.configurable = d.configurable }
     it.rt.define_key(o, key, p)
     it.array_index_grew(mut host, o, arr_index)
+    if key is .Str(ak) { it.args_after_define(o, ak, d) }
 }
 
 /// After defining an array index, raise length to index + 1 if needed.

@@ -324,6 +324,7 @@ pub fn Interp.put_ref<H: sangre_js.binding.Host>(mut it: Interp, mut host: H, rf
                         fail it.type_error(mut host, msg)
                     }
                     let _ = it.rt.envs[e.to_u64()].vars.insert(name.clone(), Binding { value, mutable: b.mutable, initialized: true })
+                    it.sync_param_to_args(mut host, e, name)
                 }
                 return
             }

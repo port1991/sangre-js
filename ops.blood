@@ -263,7 +263,12 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
         let rf = it.eval_ref(mut host, arg, env)?
         match rf {
             .Prop { base, key } => {
-                if base is .Obj(o) { return .Bool(it.rt.delete_own_key(o, key)) }
+                if base is .Obj(o) {
+                    let ok = it.rt.delete_own_key(o, key)
+                    if !ok && it.in_strict(mut host, env) { fail it.type_error(mut host, "cannot delete non-configurable property") }
+                    if ok { if key is .Str(dk) { it.args_after_delete(o, dk) } }
+                    return .Bool(ok)
+                }
                 if base is .Undefined || base is .Null {
                     let d = it.describe(mut host, base)
                     let msg = "cannot convert "
@@ -274,7 +279,12 @@ pub fn Interp.eval_unary<H: sangre_js.binding.Host>(mut it: Interp, mut host: H,
                 return .Bool(true)
             },
             .StaticProp { base, key } => {
-                if base is .Obj(o) { return .Bool(it.rt.delete_own(o, key)) }
+                if base is .Obj(o) {
+                    let ok = it.rt.delete_own(o, key)
+                    if !ok && it.in_strict(mut host, env) { fail it.type_error(mut host, "cannot delete non-configurable property") }
+                    if ok { it.args_after_delete(o, key) }
+                    return .Bool(ok)
+                }
                 if base is .Undefined || base is .Null {
                     let d = it.describe(mut host, base)
                     let msg = "cannot convert "
