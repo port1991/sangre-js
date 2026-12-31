@@ -450,7 +450,9 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
         }
     }
 
+    freed_bytes = freed_bytes + rt.release_dead_programs(st.mark_obj, st.mark_gen)
     if freed_bytes >= rt.heap_bytes { rt.heap_bytes = 0 } else { rt.heap_bytes = rt.heap_bytes - freed_bytes }
+    rt.trim_arenas(freed_bytes)
     rt.gc_collections = rt.gc_collections + 1
     let next_thresh = if rt.heap_bytes * 2 > 4194304 { rt.heap_bytes * 2 } else { 4194304 }
     // Clamp to the heap limit so a heap that stays near the limit still collects at safepoints.
@@ -476,4 +478,79 @@ pub fn Rt.collect_gc<H: sangre_js.binding.Host>(mut rt: Rt, host: H) -> sangre_j
     }
 
     sangre_js.binding.Collected { freed_bytes, released: move released }
+}
+
+/// Bytes held by one program's AST nodes, including spare capacity.
+fn program_bytes(p: Program) -> u64 {
+    p.nodes.cap() * std.mem.size_of<Node>()
+}
+
+/// Counts AST memory in heap_bytes and frees programs that no live function,
+/// generator state, or class initializer refers to. The newest program is kept,
+/// because the program currently being evaluated may have no function yet.
+/// Program ids are indexes, so freed slots stay in place as empty programs.
+fn Rt.release_dead_programs(mut rt: Rt, mark_obj: Vec<bool>, mark_gen: Vec<bool>) -> u64 {
+    let n = rt.progs.len()
+    if n == 0 { return 0 }
+    let live: Vec<bool> = [false for _ in 0..n]
+    live[n - 1] = true
+    for i in 0..rt.objects.len() {
+        if i < mark_obj.len() && mark_obj[i] {
+            let o = rt.objects[i]
+            if o.callable is .Some(.User(u)) {
+                if u.source.to_u64() < n { live[u.source.to_u64()] = true }
+            }
+            if o.class_init_id > 0 {
+                let ci = (o.class_init_id - 1).to_u64()
+                if ci < rt.class_inits.len() {
+                    let s = rt.class_inits[ci].source.to_u64()
+                    if s < n { live[s] = true }
+                }
+            }
+        }
+    }
+    for i in 0..rt.gens.len() {
+        if i < mark_gen.len() && mark_gen[i] {
+            let s = rt.gens[i].source.to_u64()
+            if s < n { live[s] = true }
+        }
+    }
+    let total: u64 = 0
+    for p in rt.progs { total = total + program_bytes(p) }
+    if total > rt.ast_bytes { rt.heap_bytes = rt.heap_bytes + (total - rt.ast_bytes) }
+    else if rt.ast_bytes > total {
+        let d = rt.ast_bytes - total
+        if d >= rt.heap_bytes { rt.heap_bytes = 0 } else { rt.heap_bytes = rt.heap_bytes - d }
+    }
+    let freed: u64 = 0
+    let kept: u64 = 0
+    for i in 0..n {
+        let b = program_bytes(rt.progs[i])
+        if !live[i] && rt.progs[i].nodes.len() > 0 {
+            rt.progs[i] = Program { nodes: [], root: 0 }
+            freed = freed + b
+        } else {
+            kept = kept + program_bytes(rt.progs[i])
+        }
+    }
+    rt.ast_bytes = kept
+    freed
+}
+
+/// After a large collection, rebuilds arenas that hold many free slots so spare
+/// capacity can be released. Slots keep their indexes, so ids stay valid and
+/// freed slots stay reusable. Blood has no shrink-to-fit, so the rebuilt Vec
+/// may keep some spare capacity.
+fn Rt.trim_arenas(mut rt: Rt, freed_bytes: u64) {
+    if freed_bytes < 1048576 { return }
+    if rt.free_objects.len() * 2 > rt.objects.len() && rt.objects.cap() > rt.objects.len() {
+        let objs: Vec<Obj> = []
+        for o in rt.objects { objs.push(o.clone()) }
+        rt.objects = objs
+    }
+    if rt.free_envs.len() * 2 > rt.envs.len() && rt.envs.cap() > rt.envs.len() {
+        let envs: Vec<Env> = []
+        for e in rt.envs { envs.push(e.clone()) }
+        rt.envs = envs
+    }
 }

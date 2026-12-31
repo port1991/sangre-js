@@ -3,6 +3,8 @@ namespace sangre_js
 /// The runtime state: programs, strings, objects and environments.
 pub struct Rt {
     pub progs: Vec<Program> = [],
+    /// AST bytes currently counted in heap_bytes.
+    pub ast_bytes: u64 = 0,
     pub strings: Vec<str> = [],
     pub symbols: Vec<SymbolData> = [],
     pub sym_registry: Map<str, u32> = Map.new<str, u32>(),
