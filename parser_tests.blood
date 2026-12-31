@@ -11,7 +11,8 @@ priv fn perr(src: str) -> str {
 test "parser declarations" {
     assert sx("var a = 1, b; let c; const d = 'x'") == r#"(program (decl var (a (num 1)) (b nil)) (decl let (c nil)) (decl const (d (str "x"))))"#
     assert sx("let") == "(program (expr (id let)))"
-    assert sx("let\nx = 1") == "(program (decl let (x (num 1))))"
+    // [no LineTerminator here] after `let`: this is the identifier `let`, then an assignment.
+    assert sx("let\nx = 1") == "(program (expr (id let)) (expr (= (id x) (num 1))))"
 }
 
 test "parser precedence and associativity" {

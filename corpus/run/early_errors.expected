@@ -1,0 +1,20 @@
+{ let f; let f } SyntaxError
+{ let f; var f } SyntaxError
+{ var f; { let f } } ok
+{ function f() {} let f } SyntaxError
+switch (0) { case 1: let f; default: const f = 1 } SyntaxError
+switch (0) { case 1: let f; default: var f } SyntaxError
+try {} catch (e) { let e } SyntaxError
+function g() { let a; var a } SyntaxError
+if (true) const x = 1 SyntaxError
+while (false) let x; SyntaxError
+for (;;) let x; SyntaxError
+label: let x; SyntaxError
+if (true) function f() {} ok
+{ let a } let a ok
+for (let i = 0; i < 1; i++) { let i } ok
+function h() { var a; { let a } } ok
+function k(x) { function x() {} } ok
+{ let a; { let a } } ok
+let\\nx = 1 SyntaxError
+function* f() { let\\n yield 0; } SyntaxError

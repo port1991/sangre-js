@@ -1,0 +1,439 @@
+namespace sangre_js
+
+// Early errors for declarations (ECMA-262 static semantics):
+// - LexicallyDeclaredNames of a block, script, function body, switch or catch
+//   block may not contain duplicates, and may not overlap its VarDeclaredNames.
+// - Lexical declarations and labelled functions are not allowed where a
+//   statement is required (if, loop and with bodies, labelled items in strict code).
+// - "let" is not a binding name in a lexical declaration.
+// This pass only reads the AST; it does not change how code runs.
+
+pub struct EE {
+    pub nodes: Vec<Node>,
+}
+
+pub struct Names {
+    pub lex: Vec<str> = [],
+    pub vars: Vec<str> = [],
+}
+
+priv fn names_contain(list: Vec<str>, n: str) -> bool {
+    for x in list { if x == n { return true } }
+    false
+}
+
+priv fn ee_error(move msg: str) -> SyntaxError {
+    SyntaxError { message: msg, line: 0, column: 0 }
+}
+
+pub fn check_early_errors(prog: Program, strict: bool) -> () fails { SyntaxError } {
+    let ee = EE { nodes: prog.nodes.clone() }
+    let body: Vec<u32> = match ee.nodes[prog.root.to_u64()].clone() {
+        .Program(b) => b,
+        _ => [],
+    }
+    let top_strict = strict || ee.list_use_strict(body)
+    ee.check_list(body, top_strict, true)?
+}
+
+priv fn EE.node(ee: EE, id: u32) -> Node { ee.nodes[id.to_u64()].clone() }
+
+priv fn EE.list_use_strict(ee: EE, body: Vec<u32>) -> bool {
+        for s in body {
+            match ee.node(s) {
+                .ExprStmt(e) => {
+                    match ee.node(e) {
+                        .Str(v) => { if v == "use strict" { return true } },
+                        _ => { return false },
+                    }
+                },
+                _ => { return false },
+            }
+        }
+        false
+    }
+
+    /// Bound names of a binding pattern.
+priv fn EE.pattern_names(ee: EE, id: u32, mut out: Vec<str>) {
+        match ee.node(id) {
+            .PatIdent(n) => out.push(n),
+            .Ident(n) => out.push(n),
+            .PatArray(elems) => {
+                for el in elems {
+                    if el is .Some(a) { ee.pattern_names(a.target, mut out) }
+                }
+            },
+            .PatObject(props) => {
+                for pr in props { ee.pattern_names(pr.target, mut out) }
+            },
+            .Assign { target, .. } => ee.pattern_names(target, mut out),
+            .Spread(t) => ee.pattern_names(t, mut out),
+            _ => {},
+        }
+    }
+
+priv fn EE.decl_names(ee: EE, decls: Vec<Declarator>) -> Vec<str> {
+        let out: Vec<str> = []
+        for d in decls {
+            if d.target != 0 { ee.pattern_names(d.target, mut out) } else if !d.name.is_empty() { out.push(d.name.clone()) }
+        }
+        out
+    }
+
+    /// Names declared by a statement in its own scope (not nested blocks).
+priv fn EE.stmt_names(ee: EE, id: u32, mut n: Names) {
+        match ee.node(id) {
+            .VarDecl { kind, decls } => {
+                let ns = ee.decl_names(decls)
+                if kind == .Var { for x in ns { n.vars.push(x.clone()) } } else { for x in ns { n.lex.push(x.clone()) } }
+            },
+            .Function(f) => n.lex.push(f.name),
+            .ClassDecl(c) => n.lex.push(c.name),
+            .Block(b) => ee.var_names_list(b, mut n),
+            .If { cons, alt, .. } => {
+                ee.var_names_stmt(cons, mut n)
+                if alt is .Some(a) { ee.var_names_stmt(a, mut n) }
+            },
+            .While { body, .. } => ee.var_names_stmt(body, mut n),
+            .DoWhile { body, .. } => ee.var_names_stmt(body, mut n),
+            .For { init, body, .. } => {
+                if init is .Some(i) { ee.var_names_stmt(i, mut n) }
+                ee.var_names_stmt(body, mut n)
+            },
+            .ForIn { left, body, .. } => {
+                ee.var_names_stmt(left, mut n)
+                ee.var_names_stmt(body, mut n)
+            },
+            .Switch { cases, .. } => {
+                for c in cases { ee.var_names_list(c.body, mut n) }
+            },
+            .Try { block, catch_body, finally_body, .. } => {
+                ee.var_names_stmt(block, mut n)
+                if catch_body is .Some(c) { ee.var_names_stmt(c, mut n) }
+                if finally_body is .Some(f) { ee.var_names_stmt(f, mut n) }
+            },
+            .Labeled { body, .. } => ee.var_names_stmt(body, mut n),
+            _ => {},
+        }
+    }
+
+priv fn EE.var_names_list(ee: EE, body: Vec<u32>, mut n: Names) {
+        for s in body { ee.var_names_stmt(s, mut n) }
+    }
+
+// VarDeclaredNames: var declarations, looked up through nested statements
+// but not nested functions.
+priv fn EE.var_names_stmt(ee: EE, id: u32, mut n: Names) {
+    match ee.node(id) {
+        .VarDecl { kind, decls } => {
+            if kind == .Var {
+                for x in ee.decl_names(decls) { n.vars.push(x.clone()) }
+            }
+        },
+        .Block(b) => ee.var_names_list(b, mut n),
+        .If { cons, alt, .. } => {
+            ee.var_names_stmt(cons, mut n)
+            if alt is .Some(a) { ee.var_names_stmt(a, mut n) }
+        },
+        .While { body, .. } => ee.var_names_stmt(body, mut n),
+        .DoWhile { body, .. } => ee.var_names_stmt(body, mut n),
+        .For { init, body, .. } => {
+            if init is .Some(i) { ee.var_names_stmt(i, mut n) }
+            ee.var_names_stmt(body, mut n)
+        },
+        .ForIn { left, body, .. } => {
+            ee.var_names_stmt(left, mut n)
+            ee.var_names_stmt(body, mut n)
+        },
+        .Switch { cases, .. } => {
+            for c in cases { ee.var_names_list(c.body, mut n) }
+        },
+        .Try { block, catch_body, finally_body, .. } => {
+            ee.var_names_stmt(block, mut n)
+            if catch_body is .Some(c) { ee.var_names_stmt(c, mut n) }
+            if finally_body is .Some(f) { ee.var_names_stmt(f, mut n) }
+        },
+        .Labeled { body, .. } => ee.var_names_stmt(body, mut n),
+        _ => {},
+    }
+}
+
+    /// Checks one lexical scope given its declared names, then nested scopes.
+priv fn EE.check_scope_names(ee: EE, n: Names) -> () fails { SyntaxError } {
+        for i in 0..n.lex.len() {
+            if n.lex[i] == "let" { fail ee_error("'let' is not allowed as a lexical binding name") }
+            for j in 0..i {
+                if n.lex[i] == n.lex[j] {
+                    let m = "duplicate lexical declaration '"
+                    m.push(n.lex[i])
+                    m.push("'")
+                    fail ee_error(m)
+                }
+            }
+            if names_contain(n.vars, n.lex[i]) {
+                let m = "lexical declaration '"
+                m.push(n.lex[i])
+                m.push("' conflicts with a var declaration")
+                fail ee_error(m)
+            }
+        }
+    }
+
+    /// A statement list that forms a lexical scope.
+priv fn EE.check_list(ee: EE, body: Vec<u32>, strict: bool, top: bool) -> () fails { SyntaxError } {
+        let n = Names {}
+        for s in body {
+            match ee.node(s) {
+                .VarDecl { kind, decls } => {
+                    let ns = ee.decl_names(decls)
+                    if kind == .Var { for x in ns { n.vars.push(x.clone()) } } else { for x in ns { n.lex.push(x.clone()) } }
+                },
+                .Function(f) => {
+                    // Block-level functions are lexically scoped; in sloppy script
+                    // code a top-level function is var-scoped.
+                    if top && !strict { n.vars.push(f.name) } else { n.lex.push(f.name) }
+                },
+                .ClassDecl(c) => n.lex.push(c.name),
+                _ => ee.stmt_names(s, mut n),
+            }
+        }
+        ee.check_scope_names(n)?
+        for s in body { ee.check_stmt(s, strict)? }
+    }
+
+    /// Statement in a position that requires a Statement: no lexical declarations.
+priv fn EE.check_body(ee: EE, id: u32, strict: bool, allow_fn: bool) -> () fails { SyntaxError } {
+        match ee.node(id) {
+            .VarDecl { kind, .. } => {
+                if kind != .Var { fail ee_error("lexical declaration not allowed in single-statement context") }
+            },
+            .ClassDecl(_) => fail ee_error("class declaration not allowed in single-statement context"),
+            .Function(f) => {
+                let _ = f
+                if !allow_fn || strict { fail ee_error("function declaration not allowed in this context") }
+            },
+            .Labeled { body, .. } => {
+                // A labelled function is a Syntax Error in strict code and in
+                // for/while/do bodies.
+                let b = body
+                loop {
+                    match ee.node(b) {
+                        .Labeled { body: inner, .. } => b = inner,
+                        .Function(_) => {
+                            if strict || !allow_fn { fail ee_error("labelled function declaration not allowed in this context") }
+                            break
+                        },
+                        _ => break,
+                    }
+                }
+            },
+            _ => {},
+        }
+        ee.check_stmt(id, strict)?
+    }
+
+priv fn EE.check_function(ee: EE, f: Func) -> () fails { SyntaxError } {
+        let strict = f.strict
+        let n = Names {}
+        for p in f.params { ee.pattern_names(p.pattern, mut n.vars) }
+        if !f.name.is_empty() && f.arrow { }
+        match ee.node(f.body) {
+            .Block(b) => {
+                for s in b {
+                    match ee.node(s) {
+                        .VarDecl { kind, decls } => {
+                            let ns = ee.decl_names(decls)
+                            if kind == .Var { for x in ns { n.vars.push(x.clone()) } } else { for x in ns { n.lex.push(x.clone()) } }
+                        },
+                        .Function(g) => n.vars.push(g.name.clone()),
+                        .ClassDecl(c) => n.lex.push(c.name),
+                        _ => ee.stmt_names(s, mut n),
+                    }
+                }
+                ee.check_scope_names(n)?
+                for s in b { ee.check_stmt(s, strict)? }
+            },
+            _ => ee.check_expr(f.body, strict)?,
+        }
+        // defaults and computed positions in parameters
+        for p in f.params {
+            if p.default is .Some(d) { ee.check_expr(d, strict)? }
+            ee.check_expr(p.pattern, strict)?
+        }
+    }
+
+priv fn EE.check_stmt(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError } {
+        match ee.node(id) {
+            .Block(b) => ee.check_list(b, strict, false)?,
+            .VarDecl { decls, .. } => {
+                for d in decls {
+                    ee.check_expr(d.target, strict)?
+                    if d.init is .Some(i) { ee.check_expr(i, strict)? }
+                }
+            },
+            .Function(f) => ee.check_function(f)?,
+            .ClassDecl(c) => ee.check_class(c, strict)?,
+            .If { cond, cons, alt } => {
+                ee.check_expr(cond, strict)?
+                ee.check_body(cons, strict, true)?
+                if alt is .Some(a) { ee.check_body(a, strict, true)? }
+            },
+            .While { cond, body } => {
+                ee.check_expr(cond, strict)?
+                ee.check_body(body, strict, false)?
+            },
+            .DoWhile { body, cond } => {
+                ee.check_body(body, strict, false)?
+                ee.check_expr(cond, strict)?
+            },
+            .For { init, cond, update, body } => {
+                if init is .Some(i) {
+                    if ee.node(i) is .VarDecl { .. } { ee.check_stmt(i, strict)? } else { ee.check_expr(i, strict)? }
+                }
+                if cond is .Some(c) { ee.check_expr(c, strict)? }
+                if update is .Some(u) { ee.check_expr(u, strict)? }
+                ee.check_body(body, strict, false)?
+            },
+            .ForIn { left, right, body, .. } => {
+                if ee.node(left) is .VarDecl { .. } { ee.check_stmt(left, strict)? } else { ee.check_expr(left, strict)? }
+                ee.check_expr(right, strict)?
+                ee.check_body(body, strict, false)?
+            },
+            .Switch { cond, cases } => {
+                ee.check_expr(cond, strict)?
+                let n = Names {}
+                for c in cases {
+                    for s in c.body {
+                        match ee.node(s) {
+                            .VarDecl { kind, decls } => {
+                                let ns = ee.decl_names(decls)
+                                if kind == .Var { for x in ns { n.vars.push(x.clone()) } } else { for x in ns { n.lex.push(x.clone()) } }
+                            },
+                            .Function(f) => n.lex.push(f.name),
+                            .ClassDecl(cl) => n.lex.push(cl.name),
+                            _ => ee.stmt_names(s, mut n),
+                        }
+                    }
+                }
+                ee.check_scope_names(n)?
+                for c in cases {
+                    if c.cond is .Some(e) { ee.check_expr(e, strict)? }
+                    for s in c.body { ee.check_stmt(s, strict)? }
+                }
+            },
+            .Try { block, catch_param, catch_body, finally_body } => {
+                ee.check_stmt(block, strict)?
+                if catch_body is .Some(cb) {
+                    let n = Names {}
+                    if catch_param is .Some(cp) { ee.pattern_names(cp, mut n.lex) }
+                    if ee.node(cb) is .Block(b) {
+                        for s in b {
+                            match ee.node(s) {
+                                .VarDecl { kind, decls } => {
+                                    let ns = ee.decl_names(decls)
+                                    if kind == .Var { for x in ns { n.vars.push(x.clone()) } } else { for x in ns { n.lex.push(x.clone()) } }
+                                },
+                                .Function(f) => n.lex.push(f.name),
+                                .ClassDecl(c) => n.lex.push(c.name),
+                                _ => ee.stmt_names(s, mut n),
+                            }
+                        }
+                    }
+                    ee.check_scope_names(n)?
+                    ee.check_stmt(cb, strict)?
+                }
+                if finally_body is .Some(fb) { ee.check_stmt(fb, strict)? }
+            },
+            .Labeled { body, .. } => {
+                if ee.node(body) is .VarDecl { kind, .. } && kind != .Var { fail ee_error("lexical declaration cannot appear in a single-statement context") }
+                if ee.node(body) is .ClassDecl(_) { fail ee_error("class declaration cannot appear in a single-statement context") }
+                if ee.node(body) is .Function(_) && strict { fail ee_error("labelled function declaration not allowed in strict mode") }
+                if ee.node(body) is .Labeled { .. } || true {
+                    ee.check_stmt(body, strict)?
+                }
+            },
+            .Return(e) => { if e is .Some(x) { ee.check_expr(x, strict)? } },
+            .Throw(e) => ee.check_expr(e, strict)?,
+            .ExprStmt(e) => ee.check_expr(e, strict)?,
+            _ => {},
+        }
+    }
+
+priv fn EE.check_class(ee: EE, c: ClassDef, strict: bool) -> () fails { SyntaxError } {
+        let _ = strict
+        if c.super_class is .Some(s) { ee.check_expr(s, true)? }
+        for el in c.body {
+            if el.computed { ee.check_expr(el.key_expr, true)? }
+            if el.kind == .StaticBlock {
+                if ee.node(el.value) is .Block(b) { ee.check_list(b, true, false)? }
+            } else {
+                ee.check_expr(el.value, true)?
+            }
+        }
+    }
+
+    /// Walks an expression, descending into nested functions and classes.
+priv fn EE.check_expr(ee: EE, id: u32, strict: bool) -> () fails { SyntaxError } {
+        match ee.node(id) {
+            .FunctionExpr(f) => ee.check_function(f)?,
+            .ClassExpr(c) => ee.check_class(c, strict)?,
+            .Unary { arg, .. } => ee.check_expr(arg, strict)?,
+            .Update { arg, .. } => ee.check_expr(arg, strict)?,
+            .Spread(a) => ee.check_expr(a, strict)?,
+            .Binary { left, right, .. } => {
+                ee.check_expr(left, strict)?
+                ee.check_expr(right, strict)?
+            },
+            .Assign { target, value, .. } => {
+                ee.check_expr(target, strict)?
+                ee.check_expr(value, strict)?
+            },
+            .Cond { cond, cons, alt } => {
+                ee.check_expr(cond, strict)?
+                ee.check_expr(cons, strict)?
+                ee.check_expr(alt, strict)?
+            },
+            .Member { object, property, computed } => {
+                ee.check_expr(object, strict)?
+                if computed { ee.check_expr(property, strict)? }
+            },
+            .PrivateIn { right, .. } => ee.check_expr(right, strict)?,
+            .Call { callee, args } => {
+                ee.check_expr(callee, strict)?
+                for a in args { ee.check_expr(a, strict)? }
+            },
+            .New { callee, args } => {
+                ee.check_expr(callee, strict)?
+                for a in args { ee.check_expr(a, strict)? }
+            },
+            .Seq(xs) => { for x in xs { ee.check_expr(x, strict)? } },
+            .Template { exprs, .. } => { for x in exprs { ee.check_expr(x, strict)? } },
+            .Array(xs) => {
+                for x in xs { if x is .Some(e) { ee.check_expr(e, strict)? } }
+            },
+            .Object(props) => {
+                for p in props {
+                    if p.computed { ee.check_expr(p.key_expr, strict)? }
+                    ee.check_expr(p.value, strict)?
+                }
+            },
+            .Yield { arg, .. } => { if arg is .Some(a) { ee.check_expr(a, strict)? } },
+            .Await(a) => ee.check_expr(a, strict)?,
+            .PatArray(elems) => {
+                for el in elems {
+                    if el is .Some(a) {
+                        ee.check_expr(a.target, strict)?
+                        if a.default is .Some(d) { ee.check_expr(d, strict)? }
+                    }
+                }
+            },
+            .PatObject(props) => {
+                for p in props {
+                    if p.computed { ee.check_expr(p.key_expr, strict)? }
+                    ee.check_expr(p.target, strict)?
+                    if p.default is .Some(d) { ee.check_expr(d, strict)? }
+                }
+            },
+            _ => {},
+        }
+    }

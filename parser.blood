@@ -1156,6 +1156,12 @@ priv fn Parser.reject_lexical_or_special_decl(p: Parser, id: u32) -> () fails { 
 
 /// `let` starts a declaration when followed by a binding name, '[' or '{'.
 priv fn Parser.let_starts_declaration(p: Parser) -> bool {
+    // [no LineTerminator here]: `let` followed by a line break is an identifier.
+    if p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].newline_before {
+        // In a generator, `yield` cannot start a statement after an expression,
+        // so `let` before a line break and `yield` is still a declaration.
+        if !(p.in_generator && p.toks[p.pos + 1].text == "yield") { return false }
+    }
     let k = p.kind_at(1)
     if k == .Ident { return true }
     if k == .Keyword && (p.text_at(1) == "yield" || p.text_at(1) == "let") { return false }
@@ -1415,7 +1421,9 @@ pub fn parse_with_privs(src: str, outer_privs: Vec<str>) -> Program fails { Synt
     let root = p.add(.Program(body))
     if p.has_cover(root) { fail p.error("invalid shorthand property initializer") }
     p.validate_priv_names(root, outer_privs)?
-    Program { nodes: move p.nodes, root }
+    let prog = Program { nodes: move p.nodes, root }
+    check_early_errors(prog, false)?
+    prog
 }
 
 priv fn Parser.switch_statement(mut p: Parser) -> u32 fails { SyntaxError } {
