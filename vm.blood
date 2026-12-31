@@ -272,10 +272,12 @@ priv fn Interp.vm_pop_frame_iters<H: sangre_js.binding.Host>(mut it: Interp, mut
         let idx = it.rt.vm_iters.len() - 1
         let vi = it.rt.vm_iters[idx]
         it.rt.vm_iters.truncate(idx)
+        let ab: Option<Thrown> = if is_throw { .Some(Thrown { value: .Undefined }) } else { .None }
         if vi.active && vi.kind == 1 {
             let rec = IteratorRecord { iter: vi.obj, next_method: vi.next_method }
-            let ab: Option<Thrown> = if is_throw { .Some(Thrown { value: .Undefined }) } else { .None }
             match try { it.iterator_close(mut host, rec, ab)? } { .Ok(_) => {}, .Err(_) => {} }
+        } else if vi.active && vi.kind == 0 && vi.next_method is .Obj(fio) {
+            match try { it.iterator_close(mut host, IteratorRecord { iter: fio, next_method: .Undefined }, ab)? } { .Ok(_) => {}, .Err(_) => {} }
         }
     }
 }
@@ -1192,7 +1194,9 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                         // Verify Array.prototype[Symbol.iterator] is still array_values_fn
                         if it.rt.own_key(it.rt.array_proto, .Sym(it.rt.sym_iterator)) is .Some(sp) {
                             if sp.kind == .Data && sp.value is .Obj(fn_id) && fn_id == it.rt.array_values_fn {
-                                it.rt.vm_iters.push(VmIter { kind: 0, obj: o, pos: 0, active: true })
+                                // Keep the real iterator object too, so an early exit can call its return().
+                                let frec = it.get_iterator(mut host, rv)?
+                                it.rt.vm_iters.push(VmIter { kind: 0, obj: o, next_method: .Obj(frec.iter), pos: 0, active: true })
                                 return .None
                             }
                         }
@@ -1706,6 +1710,8 @@ priv fn Interp.vm_exec_slow<H: sangre_js.binding.Host>(
                 if vi.active && vi.kind == 1 {
                     let rec = IteratorRecord { iter: vi.obj, next_method: vi.next_method }
                     it.iterator_close(mut host, rec, .None)?
+                } else if vi.active && vi.kind == 0 && vi.next_method is .Obj(fio) {
+                    it.iterator_close(mut host, IteratorRecord { iter: fio, next_method: .Undefined }, .None)?
                 }
             }
         },
